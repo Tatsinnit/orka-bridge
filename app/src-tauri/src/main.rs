@@ -4,9 +4,10 @@ use bridge_engine::agent_folder::{AgentFolder, AgentPair, DocumentId};
 use bridge_engine::agents::Agents;
 use bridge_engine::chat::{ChatError, ChatOwner, ChatSnapshot};
 use bridge_engine::engine::{types::*, EngineState};
+use bridge_engine::first_job::{FirstJobStatus, FirstJobStore};
 use bridge_engine::local_vm::{self, LocalVm, LocalVmStatus};
 use bridge_engine::send::{SendOwner, SendStatus};
-use bridge_engine::setup::{SetupError, SetupSnapshot, SetupStore};
+use bridge_engine::setup::{FirstJobSnapshot, SetupError, SetupSnapshot, SetupStore};
 use bridge_engine::shutdown::TerminalShutdown;
 use std::sync::Arc;
 use tauri::Manager;
@@ -29,29 +30,92 @@ async fn engine_call(
 async fn setup_status(
     state: tauri::State<'_, Arc<SetupStore>>,
     vm: tauri::State<'_, Arc<LocalVm>>,
+    jobs: tauri::State<'_, Arc<FirstJobStore>>,
 ) -> Result<SetupSnapshot, SetupError> {
-    local_vm::setup_status(Arc::clone(state.inner()), vm.inner()).await
+    let snapshot = local_vm::setup_status(Arc::clone(state.inner()), vm.inner()).await?;
+    attach_first_job(snapshot, jobs.inner().clone()).await
 }
 #[tauri::command]
 async fn setup_select_local(
     state: tauri::State<'_, Arc<SetupStore>>,
     vm: tauri::State<'_, Arc<LocalVm>>,
+    jobs: tauri::State<'_, Arc<FirstJobStore>>,
 ) -> Result<SetupSnapshot, SetupError> {
-    local_vm::select_local(Arc::clone(state.inner()), vm.inner()).await
+    let snapshot = local_vm::select_local(Arc::clone(state.inner()), vm.inner()).await?;
+    attach_first_job(snapshot, jobs.inner().clone()).await
 }
 #[tauri::command]
 async fn setup_cancel_local(
     state: tauri::State<'_, Arc<SetupStore>>,
     vm: tauri::State<'_, Arc<LocalVm>>,
+    jobs: tauri::State<'_, Arc<FirstJobStore>>,
 ) -> Result<SetupSnapshot, SetupError> {
-    local_vm::cancel_local(Arc::clone(state.inner()), vm.inner()).await
+    let snapshot = local_vm::cancel_local(Arc::clone(state.inner()), vm.inner()).await?;
+    attach_first_job(snapshot, jobs.inner().clone()).await
 }
 #[tauri::command]
 async fn setup_change_local(
     state: tauri::State<'_, Arc<SetupStore>>,
     vm: tauri::State<'_, Arc<LocalVm>>,
+    jobs: tauri::State<'_, Arc<FirstJobStore>>,
 ) -> Result<SetupSnapshot, SetupError> {
-    local_vm::change_local(Arc::clone(state.inner()), vm.inner()).await
+    let snapshot = local_vm::change_local(Arc::clone(state.inner()), vm.inner()).await?;
+    attach_first_job(snapshot, jobs.inner().clone()).await
+}
+
+async fn attach_first_job(
+    snapshot: SetupSnapshot,
+    jobs: Arc<FirstJobStore>,
+) -> Result<SetupSnapshot, SetupError> {
+    let first_job = tauri::async_runtime::spawn_blocking(move || jobs.status())
+        .await
+        .map_err(|_| SetupError::storage())?
+        .map_err(|_| SetupError::storage())?;
+    Ok(attach_first_job_status(snapshot, first_job))
+}
+
+fn attach_first_job_status(snapshot: SetupSnapshot, first_job: FirstJobStatus) -> SetupSnapshot {
+    match first_job {
+        FirstJobStatus::Absent => snapshot,
+        FirstJobStatus::Saved(job) => snapshot.with_first_job(Some(job)),
+        FirstJobStatus::Unreadable { token } => snapshot.with_first_job_unreadable(token),
+    }
+}
+
+#[tauri::command]
+async fn first_job_begin(
+    prompt: String,
+    state: tauri::State<'_, Arc<FirstJobStore>>,
+) -> Result<FirstJobSnapshot, &'static str> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.begin(prompt))
+        .await
+        .map_err(|_| "The job could not be saved.")?
+        .map_err(|_| "The job could not be saved. Check the text and try again.")
+}
+
+#[tauri::command]
+async fn first_job_discard(
+    id: bridge_runtime_protocol::Uuid,
+    state: tauri::State<'_, Arc<FirstJobStore>>,
+) -> Result<(), &'static str> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.discard(id))
+        .await
+        .map_err(|_| "The saved job could not be discarded.")?
+        .map_err(|_| "The saved job could not be discarded.")
+}
+
+#[tauri::command]
+async fn first_job_discard_unreadable(
+    token: bridge_runtime_protocol::Uuid,
+    state: tauri::State<'_, Arc<FirstJobStore>>,
+) -> Result<(), &'static str> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.discard_unreadable(token))
+        .await
+        .map_err(|_| "The unreadable job could not be discarded.")?
+        .map_err(|_| "The unreadable job could not be discarded.")
 }
 #[tauri::command]
 fn setup_requirements() -> Option<bridge_engine::setup::SetupRequirements> {
@@ -432,20 +496,40 @@ async fn job_run_start(
     id: DocumentId,
     prompt: String,
     agents: tauri::State<'_, Arc<Agents>>,
+    jobs: tauri::State<'_, Arc<FirstJobStore>>,
     state: tauri::State<'_, Arc<bridge_engine::example_run::ExampleRun>>,
     vm: tauri::State<'_, Arc<LocalVm>>,
 ) -> Result<bridge_engine::example_run::RunSnapshot, &'static str> {
     if !vm.model_connected() {
         return Err("Connect the AI before running the job.");
     }
-    // A job's id never names an agent, so it can't take over an agent's results.
-    if document_folder(agents.inner().clone(), id).await.is_ok() {
-        return Err("The job is invalid.");
-    }
-    state.start_job(
-        vm.inner().clone(),
-        bridge_engine::example_run::JobInput { id, prompt },
-    )
+    let agents = agents.inner().clone();
+    let jobs = jobs.inner().clone();
+    let state = state.inner().clone();
+    let vm = vm.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // A job's id never names an agent. Registry failures cannot prove that.
+        if agents
+            .list()
+            .map_err(|_| "The job is invalid.")?
+            .iter()
+            .any(|agent| agent.id == id)
+        {
+            return Err("The job is invalid.");
+        }
+        jobs.with_saved_job(id, &prompt, |job| {
+            state.start_job(
+                vm,
+                bridge_engine::example_run::JobInput {
+                    id,
+                    prompt: job.prompt,
+                },
+            )
+        })
+        .map_err(|_| "The job is invalid.")?
+    })
+    .await
+    .map_err(|_| "The job could not be started.")?
 }
 
 #[tauri::command]
@@ -862,6 +946,9 @@ fn main() {
             });
             app.manage(store.clone());
             app.manage(vm.clone());
+            app.manage(Arc::new(FirstJobStore::new(
+                app.path().app_local_data_dir().ok(),
+            )));
             let chat = ChatOwner::new(tauri::async_runtime::handle().inner().clone());
             app.manage(chat.clone());
             let session = bridge_engine::clusters::commands::ClusterSession::with_storage(
@@ -911,6 +998,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             engine_call,
             setup_status,
+            first_job_begin,
+            first_job_discard,
+            first_job_discard_unreadable,
             setup_select_local,
             setup_cancel_local,
             quit_bridge,
@@ -1043,6 +1133,23 @@ mod upgrade_ipc_tests {
                 invoke_key: INVOKE_KEY.into(),
             },
         )
+    }
+
+    #[test]
+    fn setup_snapshot_surfaces_an_unreadable_job_without_claiming_it_is_absent() {
+        let data = tempfile::tempdir().unwrap();
+        let snapshot = SetupStore::new(Some(data.path().to_owned()))
+            .status()
+            .unwrap();
+        let token = bridge_runtime_protocol::Uuid::new_v4();
+        let value = serde_json::to_value(attach_first_job_status(
+            snapshot,
+            FirstJobStatus::Unreadable { token },
+        ))
+        .unwrap();
+
+        assert_eq!(value["firstJobUnreadable"], json!(token));
+        assert!(value.get("firstJob").is_none());
     }
 
     fn upgrade_app(native: &std::path::Path, vm: Arc<LocalVm>) -> tauri::App<MockRuntime> {
