@@ -9,11 +9,11 @@ import { armFirstTest, firstTestAttempted, firstTestPending, retireFirstTest } f
 import Model, { type ModelState } from './Model';
 import Preflight from './Preflight';
 import { canQueueModel, setupView } from './progress';
-import { setupNeeds, type WorkspaceRequirements, workspaceRequirements } from './requirements';
+import { diskDetail, setupNeeds, type WorkspaceRequirements, workspaceRequirements } from './requirements';
 import { type CheckStepState, Meet, SetupProgress } from './Steps';
 import { cancelLocal, type LocalVmState, type SetupStatus, selectLocal, setupStatus } from './state';
 import Welcome, { hasSeenWelcome, welcomePreference } from './Welcome';
-import { beginFirstJob, discardFirstJob } from './first-job';
+import { beginFirstJob, discardFirstJob, discardUnreadableFirstJob } from './first-job';
 import Workspace from './Workspace';
 import Upgrade, { UpgradeObservation, type UpgradeObservationState } from './Upgrade';
 import { upgradeCall, type UpgradeStatus } from './upgrade-api';
@@ -113,7 +113,8 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   const [providerChange, setProviderChange] = useState(0);
   const [discardingJob, setDiscardingJob] = useState(false);
   const [jobError, setJobError] = useState<string>();
-  const view = panel ?? (status?.firstJob || status?.selected === 'localVm' && status.localVm !== 'ready' ? 'local' : 'places');
+  const pendingJob = !!status?.firstJob || !!status?.firstJobUnreadable;
+  const view = panel ?? (pendingJob || status?.selected === 'localVm' && status.localVm !== 'ready' ? 'local' : 'places');
   const displayError = error ?? (view === 'local' && retryUpgradeStatus ? upgradeError : undefined);
   useEffect(() => {
     if (!panel && status?.selected === 'localVm' && status.localVm !== 'ready') setPanel('local');
@@ -138,7 +139,8 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   const heading = useRef<HTMLHeadingElement>(null);
   const focusChoice = useRef(false);
   const firstJob = status?.firstJob;
-  const welcome = !seen && !firstJob && !!status && !error && status.selected !== 'localVm';
+  const firstJobUnreadable = status?.firstJobUnreadable;
+  const welcome = !seen && !pendingJob && !!status && !error && status.selected !== 'localVm';
   useLayoutEffect(() => { onWelcome?.(welcome); }, [welcome, onWelcome]);
   const readSnapshot = active && !welcome && (seen || !!error || !!status);
   useEffect(() => {
@@ -181,7 +183,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
       if (result.ok) {
         if (initialStatus.current) {
           // A saved choice also exists mid-setup. Only a retired first-test intent proves a returning session.
-          setWorkspace(result.status.selected === 'localVm' && result.status.localVm !== 'notIntegrated' && returning && !result.status.firstJob); initialStatus.current = false;
+          setWorkspace(result.status.selected === 'localVm' && result.status.localVm !== 'notIntegrated' && returning && !result.status.firstJob && !result.status.firstJobUnreadable); initialStatus.current = false;
         }
         workspaceReplaced.current ||= !!result.status.workspaceReplaced;
         if (workspaceReplaced.current) result.status.workspaceReplaced = true;
@@ -283,18 +285,18 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
     return undefined;
   }
   async function discardJob() {
-    if (!firstJob || discardingJob || mutation.current) return;
+    if (!pendingJob || discardingJob || mutation.current) return;
     clearTimeout(timer.current);
     ++epoch.current;
     mutation.current = true;
     setDiscardingJob(true); setJobError(undefined);
-    const result = await discardFirstJob(firstJob.id);
+    const result = firstJob ? await discardFirstJob(firstJob.id) : firstJobUnreadable ? await discardUnreadableFirstJob(firstJobUnreadable) : { ok: false as const, message: 'The unreadable job could not be discarded.' };
     mutation.current = false;
     if (!mounted.current) return;
     setDiscardingJob(false);
     setCheck(value => value + 1);
     if (!result.ok) { setJobError(result.message); return; }
-    const next = { ...status, firstJob: undefined };
+    const next = { ...status, firstJob: undefined, firstJobUnreadable: undefined };
     setStatus(next); onStatus?.(next);
     if (status?.selected === 'localVm') { focusChoice.current = true; setPanel('places'); }
     else {
@@ -311,7 +313,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   function chooseComputer() { publishPlace({ kind: 'thisComputer' }); }
   function openExample() { if (firstPass) setPayoffDismissed(true); chooseComputer(); onOpenExample(); }
   function back() { focusChoice.current = true; setPanel('places'); }
-  function openLocal() { focusChoice.current = true; if (!firstJob && status?.selected === 'localVm' && status.localVm !== 'notIntegrated' && firstCheck && !firstTestPending() && (!firstPass || payoffDismissed)) setWorkspace(true); setLocation('local'); setPreflightBlocked(true); setPanel('local'); }
+  function openLocal() { focusChoice.current = true; if (!pendingJob && status?.selected === 'localVm' && status.localVm !== 'notIntegrated' && firstCheck && !firstTestPending() && (!firstPass || payoffDismissed)) setWorkspace(true); setLocation('local'); setPreflightBlocked(true); setPanel('local'); }
   function removed(key: string, targetId: string | undefined, navigate: boolean) {
     const current = currentPlaceRef.current;
     if (targetId && current.kind === 'cluster' && current.target?.id === targetId) publishPlace({ kind: 'cluster' });
@@ -329,7 +331,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
     if (action === 'start' && status.selected === 'localVm' && !['cancelled', 'closed', 'failed'].includes(status.localVm)) return;
     // Observation must not invalidate an explicit selection awaiting its reply.
     const firstStart = action === 'start' && status.selected !== 'localVm';
-    if (firstStart && !firstJob) armFirstTest();
+    if (firstStart && !pendingJob) armFirstTest();
     clearTimeout(timer.current);
     ++epoch.current;
     mutation.current = true;
@@ -361,6 +363,15 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   const titleId = active ? 'page-title' : undefined;
   if (!status && !error) return <><h1 id={titleId}>Clusters</h1><p role="status">Checking the workspace…</p></>;
   if (welcome && status) return <Welcome titleId={titleId} onStart={startJob} onCluster={() => chooseCluster()} onExample={() => { start(); openExample(); }} unavailable={status.localVm === 'notIntegrated' ? runtimeCopy.notIntegrated : undefined} requirements={requirements} />;
+  if (firstJobUnreadable) return <div className="places-workspace">
+    <div className="workspace-heading places-heading"><h1 ref={heading} tabIndex={-1} id={titleId}>Saved job needs attention</h1></div>
+    <section className="card first-job-unreadable" aria-label="Unreadable saved job">
+      <p role="alert">Bridge cannot read the saved job. It may have been written by a newer version or its file may be damaged.</p>
+      <p className="muted">Discarding removes only this unreadable saved job. The workspace and agent files are kept.</p>
+      <Button type="button" kind="secondary" disabled={discardingJob} onClick={() => { void discardJob(); }}>{discardingJob ? 'Discarding…' : 'Discard unreadable job'}</Button>
+      {jobError && <p role="alert">{jobError}</p>}
+    </section>
+  </div>;
   const selected = status?.selected === 'localVm';
   const modelRecovery = ['failed', 'resetFailed', 'removalFailed', 'resetting'].includes(modelState);
   const aiHeadings: Partial<Record<ModelState, string>> = {
@@ -371,17 +382,19 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
     connected: firstJob ? 'Run your job' : 'Run your first agent',
   };
   const aiHeading = aiHeadings[modelState] ?? 'Connect the AI';
+  const localStage = status?.localVm === 'ready' ? aiHeading : status?.localVm === 'failed'
+    ? status.preflightFailure ? 'Check this computer' : workspaceRecovery(status.workspaceFailure).heading : status?.localVm === 'cancelled' ? 'Setup paused'
+    : status?.localVm === 'closed' ? 'Workspace stopped' : status?.localVm === 'closing' ? 'Stopping the workspace' : 'Getting your workspace ready';
+  const firstJobHeading = localStage;
   const presentation = setupView(error ? undefined : status, { stopping: sending && pendingAction !== 'start', starting: sending && pendingAction === 'start', workspace, model: modelState, check: firstCheck, initialAutomatic, job: !!firstJob });
   const upgradeAttention = !error && (upgrading || !!notice && (notice !== 'unknown' || status?.workspaceReplaced));
   const upgradeLine = upgrading ? 'Updating workspace' : upgradeObservation.pending ? 'Checking workspace files' : occupied ? 'Workspace is busy' : notice === 'recovery' ? 'Workspace recovery needs attention' : 'Workspace update needs attention';
   const placesView = upgradeAttention ? { ...presentation, line: upgradeLine, detail: 'Your agent files are kept.', status: upgrading || occupied || upgradeObservation.pending ? 'running' as const : 'needs-you' as const, done: false, action: 'Manage' } : presentation;
   const showPayoff = !workspace && !payoffDismissed && eligiblePayoff;
-  const localStage = status?.localVm === 'ready' ? aiHeading : status?.localVm === 'failed'
-    ? status.preflightFailure ? 'Check this computer' : workspaceRecovery(status.workspaceFailure).heading : 'Getting your workspace ready';
   return <div className="places-workspace">
     {view === 'cluster' && <Button type="button" kind="quiet" className="places-back" onClick={back}>Back to clusters</Button>}
     <div className="workspace-heading places-heading" hidden={!!showPayoff}>
-       <h1 ref={heading} tabIndex={-1} id={showPayoff ? undefined : titleId}>{view === 'places' ? 'Clusters' : view === 'cluster' ? clusterName ? <code>{clusterName}</code> : entry?.remembered ? 'Use a cluster' : 'Add a cluster' : firstJob ? 'Getting your workspace ready' : workspace || selected ? 'This computer' : 'Where should your agents run?'}</h1>
+       <h1 ref={heading} tabIndex={-1} id={showPayoff ? undefined : titleId}>{view === 'places' ? 'Clusters' : view === 'cluster' ? clusterName ? <code>{clusterName}</code> : entry?.remembered ? 'Use a cluster' : 'Add a cluster' : firstJob ? firstJobHeading : workspace || selected ? 'This computer' : 'Where should your agents run?'}</h1>
       {view === 'local' && !workspace && selected && !presentation.done && <p className="muted">{localStage}</p>}
       {view === 'local' && firstJob && <div className="first-job-summary"><p><b>Job</b><span>{firstJob.prompt}</span></p><Button type="button" kind="quiet" disabled={discardingJob || sending} onClick={() => { void discardJob(); }}>{discardingJob ? 'Discarding…' : 'Discard job'}</Button>{jobError && <p role="alert">{jobError}</p>}</div>}
       {view === 'places' && <p className="muted">Choose where agents run</p>}
@@ -394,7 +407,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
       <div className={workspace ? 'setup workspace-setup-grid' : selected ? `setup workspace-setup-grid${status?.localVm === 'failed' || modelRecovery ? ' workspace-setup-failed' : ''}` : 'workspace-choice local-preflight'}>
         {!selected && !workspace && <>
           <section className="card">
-             <p className="workspace-choice-step muted">{firstJob ? 'Job saved; execution runtime not included yet' : 'Step 1 of 4'}</p>
+             <p className="workspace-choice-step muted">{firstJob ? 'Job saved; setup comes first' : 'Step 1 of 4'}</p>
             <fieldset className="workspace-options">
               <legend className="workspace-sr-only">{firstJob ? 'Local workspace' : 'Where agents run'}</legend>
               <div className={`workspace-option${location === 'local' ? ' workspace-selected' : ''}`}>
@@ -406,6 +419,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
                   <Disclosure label="What's inside" open={inside} controls="workspace-inside" onOpenChange={setInside}>
                     <div id="workspace-inside" hidden={!inside}>
                       <p>The workspace includes Orka and the tools your agents use. Bridge checks the download before starting it.</p>
+                      {requirements && <p>{diskDetail(requirements)}</p>}
                     </div>
                   </Disclosure>
                 </div>

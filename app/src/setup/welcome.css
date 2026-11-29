@@ -22,6 +22,7 @@
 .first-job-summary > p { display: flex; gap: var(--space-2); }
 .first-job-summary b { flex: none; }
 .first-job-summary [role="alert"] { flex-basis: 100%; color: var(--color-status-failed); }
+.first-job-unreadable { max-width: 640px; display: grid; justify-items: start; gap: var(--space-3); }
 .workspace-heading { display: grid; gap: 8px; margin-bottom: 16px; }
 .workspace-heading h1 { font: var(--type-title); }
 .workspace-heading p { font: var(--type-body); }

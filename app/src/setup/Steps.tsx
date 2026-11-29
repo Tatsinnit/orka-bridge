@@ -48,7 +48,7 @@ function stepRows({ status, stopping, updating, updateBlocked, error, modelState
     : connected ? ['needs-you', 'Needs you'] : ['not-started', 'Waiting'];
   const names = job ? ['Set up', 'Connect the AI', 'Run your job'] : ['Where agents run', 'Get your workspace ready', 'Connect the AI', 'Run your first agent'];
   // After an unreadable poll the snapshot is last known, not observed: keep the words but nothing runs or is current.
-  const jobRun: [Status, string] = connected ? ['not-started', 'Runtime needed'] : ['not-started', 'Waiting'];
+  const jobRun: [Status, string] = connected ? ['not-started', 'Not run yet'] : ['not-started', 'Waiting'];
   const values = job ? [workspace, model, jobRun] : [['passed', 'On this computer'] as [Status, string], workspace, model, test];
   const rows = values.map(([state, result], i) => ({ name: names[i], state: error ? 'not-started' as Status : state, result: error ? `Last known: ${result}` : result }));
   return { view, failed, paused, infra, rows };
@@ -91,8 +91,8 @@ export function SetupProgress(props: Props) {
     <p role="status" className={paused || error || status.localVm === 'notIntegrated' ? undefined : 'sr-only'}>{view.done || paused || error || ready || stopping || status.localVm === 'notIntegrated' ? stateLine : failed ? 'Setup needs attention' : view.line}</p>
     <SetupSteps {...props} workspaceDetails={workspaceDetails} />
     {props.job && ready && props.modelState === 'connected' && !error && <div className="first-job-runtime" role="status">
-      <p><b>Your job is saved.</b> The local coding and review runtime is not included in this build yet, so Bridge has not run it.</p>
-      <p className="muted">The workspace and AI connection are ready. You can use the separate example while job execution is being added.</p>
+      <p><b>Your job is saved.</b> This setup screen has not started it yet.</p>
+      <p className="muted">The workspace and AI connection are ready. The run screen is being added separately.</p>
       <Button type="button" kind="secondary" onClick={onOpenExample}>See an example first</Button>
     </div>}
     {ready && !error && props.onChooseProvider && props.modelState === 'connected' && needsModel && <div className="first-test-recovery">

@@ -16,14 +16,14 @@ export function prepareFirstJobPrompt(value: string): { ok: true; prompt: string
   return { ok: true, prompt };
 }
 
-const uuid = (value: unknown) => typeof value === 'string'
+export const isFirstJobId = (value: unknown): value is string => typeof value === 'string'
   && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
   && value !== '00000000-0000-0000-0000-000000000000';
 
 export function isFirstJob(value: unknown): value is FirstJob {
   if (!(typeof value === 'object' && value !== null && !Array.isArray(value)
     && Object.keys(value).sort().join(',') === 'id,phase,prompt'
-    && 'id' in value && uuid(value.id)
+    && 'id' in value && isFirstJobId(value.id)
     && 'prompt' in value && typeof value.prompt === 'string'
     && 'phase' in value && value.phase === 'setup')) return false;
   const prepared = prepareFirstJobPrompt(value.prompt);
@@ -42,7 +42,13 @@ export async function beginFirstJob(prompt: string): Promise<{ ok: true; job: Fi
 }
 
 export async function discardFirstJob(id: string): Promise<{ ok: true } | { ok: false; message: string }> {
-  if (!isTauri() || !uuid(id)) return { ok: false, message: 'The saved job could not be discarded.' };
+  if (!isTauri() || !isFirstJobId(id)) return { ok: false, message: 'The saved job could not be discarded.' };
   try { await invoke('first_job_discard', { id }); return { ok: true }; }
   catch { return { ok: false, message: 'The saved job could not be discarded.' }; }
+}
+
+export async function discardUnreadableFirstJob(token: string): Promise<{ ok: true } | { ok: false; message: string }> {
+  if (!isTauri() || !isFirstJobId(token)) return { ok: false, message: 'The unreadable job could not be discarded.' };
+  try { await invoke('first_job_discard_unreadable', { token }); return { ok: true }; }
+  catch { return { ok: false, message: 'The unreadable job could not be discarded.' }; }
 }

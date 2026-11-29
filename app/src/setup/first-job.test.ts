@@ -1,6 +1,6 @@
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { afterEach, expect, test, vi } from 'vitest';
-import { beginFirstJob, discardFirstJob, prepareFirstJobPrompt } from './first-job';
+import { beginFirstJob, discardFirstJob, discardUnreadableFirstJob, prepareFirstJobPrompt } from './first-job';
 
 afterEach(() => { clearMocks(); vi.unstubAllGlobals(); });
 
@@ -45,4 +45,14 @@ test('discard sends only the native job identity and sanitizes failures', async 
   expect(ipc).toHaveBeenCalledExactlyOnceWith('first_job_discard', { id });
   mockIPC(() => Promise.reject('SECRET_MARKER'));
   expect(await discardFirstJob(id)).toEqual({ ok: false, message: 'The saved job could not be discarded.' });
+});
+
+test('unreadable discard sends only the opaque native token and sanitizes failures', async () => {
+  vi.stubGlobal('isTauri', true);
+  const token = '12345678-1234-4abc-8def-123456789abc';
+  const ipc = vi.fn(() => undefined); mockIPC(ipc);
+  expect(await discardUnreadableFirstJob(token)).toEqual({ ok: true });
+  expect(ipc).toHaveBeenCalledExactlyOnceWith('first_job_discard_unreadable', { token });
+  mockIPC(() => Promise.reject('SECRET_MARKER'));
+  expect(await discardUnreadableFirstJob(token)).toEqual({ ok: false, message: 'The unreadable job could not be discarded.' });
 });

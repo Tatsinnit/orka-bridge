@@ -47,7 +47,7 @@ export default function Welcome({ titleId, onStart, onCluster, onExample, unavai
     <ol className="welcome-journey" aria-label="What happens next">
       <li><span className="journey-number" aria-hidden="true">1</span><b>Set up</b><span>Download and start a private workspace.</span></li>
       <li><span className="journey-number" aria-hidden="true">2</span><b>Connect AI</b><span>Choose GitHub Copilot or your own key.</span></li>
-      <li><span className="journey-number" aria-hidden="true">3</span><b>Run your job</b><span>Needs the coding and review runtime, which is not included in this build yet.</span></li>
+      <li><span className="journey-number" aria-hidden="true">3</span><b>Run your job</b><span>The run screen is being added separately.</span></li>
     </ol>
     <div className="job-starters"><span className="muted">Or try</span>{starters.map(starter => <Button key={starter} size="small" type="button" disabled={busy || !!unavailable} onClick={() => { setPrompt(starter); setError(undefined); field.current?.focus(); }}>{starter}</Button>)}</div>
     <Button kind="quiet" type="button" disabled={busy} onClick={onExample}>See an example first</Button>

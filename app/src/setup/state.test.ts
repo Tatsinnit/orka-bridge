@@ -64,6 +64,18 @@ test('preserves one exact native-owned first job across setup observations', asy
   mockIPC(() => value);
   expect(await setupStatus()).toEqual({ ok: true, status: value });
 });
+test('preserves only the native unreadable-job marker', async () => {
+  vi.stubGlobal('isTauri', true);
+  const value = { ...snapshot, firstJobUnreadable: '12345678-1234-4abc-8def-123456789abc' };
+  mockIPC(() => value);
+  expect(await setupStatus()).toEqual({ ok: true, status: value });
+  for (const firstJobUnreadable of [false, true, null, 'true', '00000000-0000-0000-0000-000000000000', {}]) {
+    mockIPC(() => ({ ...snapshot, firstJobUnreadable }));
+    expect((await setupStatus()).ok).toBe(false);
+  }
+  mockIPC(() => ({ ...value, firstJob: { id: '12345678-1234-4abc-8def-123456789abc', prompt: 'job', phase: 'setup' } }));
+  expect((await setupStatus()).ok).toBe(false);
+});
 test.each([
   null,
   { id: '12345678-1234-4abc-8def-123456789abc', prompt: '', phase: 'setup' },

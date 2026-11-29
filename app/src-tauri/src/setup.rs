@@ -70,6 +70,8 @@ pub struct SetupSnapshot {
     pub workspace_replaced: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_job: Option<FirstJobSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_job_unreadable: Option<bridge_runtime_protocol::Uuid>,
 }
 
 impl SetupSnapshot {
@@ -88,6 +90,10 @@ impl SetupSnapshot {
     }
     pub fn with_first_job(mut self, first_job: Option<FirstJobSnapshot>) -> Self {
         self.first_job = first_job;
+        self
+    }
+    pub fn with_first_job_unreadable(mut self, token: bridge_runtime_protocol::Uuid) -> Self {
+        self.first_job_unreadable = Some(token);
         self
     }
 }
@@ -481,6 +487,7 @@ fn snapshot(root: &Path) -> Result<SetupSnapshot, SetupError> {
         workspace_failure: None,
         workspace_replaced: false,
         first_job: None,
+        first_job_unreadable: None,
     })
 }
 

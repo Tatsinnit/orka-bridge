@@ -31,10 +31,16 @@ function native(initial: object = unselected, sizing: unknown = requirements) {
       delete (status as { firstJob?: unknown }).firstJob;
       return;
     }
+    if (command === 'first_job_discard_unreadable') {
+      status = { ...status };
+      delete (status as { firstJobUnreadable?: unknown }).firstJobUnreadable;
+      return;
+    }
     if (command === 'setup_select_local') {
       status = { ...status, selected: 'localVm', localVm: 'starting', model: 'locked' };
       return status;
     }
+    if (command === 'setup_connect_model') return { ready: true, connection: { kind: 'copilot', model: 'gpt-5.6-terra' } };
     throw new Error('Unsupported command');
   });
   mockIPC(ipc);
@@ -46,6 +52,9 @@ afterEach(() => { cleanup(); clearMocks(); vi.restoreAllMocks(); vi.unstubAllGlo
 test('job intake saves native intent before setup and restores it without the renderer preference', async () => {
   const ipc = native(); const user = userEvent.setup(); const first = render(<App />);
   expect(await screen.findByRole('heading', { name: 'What do you want done?' })).toBeTruthy();
+  const journey = screen.getByRole('list', { name: 'What happens next' });
+  expect(within(journey).getByText('The run screen is being added separately.')).toBeTruthy();
+  expect(journey.textContent).not.toMatch(/\bruntime\b/i);
   expect(screen.queryByRole('navigation', { name: 'Main' })).toBeNull();
   expect(screen.queryByRole('contentinfo')).toBeNull();
   const field = screen.getByRole('textbox', { name: 'What do you want done?' });
@@ -82,6 +91,7 @@ test('job setup keeps preflight authoritative and never arms the bundled first t
   await user.type(await screen.findByRole('textbox', { name: 'What do you want done?' }), 'Summarize https://example.com');
   await user.click(screen.getByRole('button', { name: 'Save job and set up' }));
   expect(await screen.findByRole('group', { name: 'Local workspace' })).toBeTruthy();
+  expect(screen.getByText('Job saved; setup comes first')).toBeTruthy();
   expect(screen.queryByRole('radio', { name: 'On a cluster you already have' })).toBeNull();
   expect(screen.getByRole('region', { name: 'Computer requirements' })).toBeTruthy();
   const next = screen.getByRole('button', { name: 'Continue setup' });
@@ -93,7 +103,7 @@ test('job setup keeps preflight authoritative and never arms the bundled first t
   expect(within(screen.getByRole('navigation')).getByText('Setting up, step 1 of 3')).toBeTruthy();
   expect(localStorage.getItem('bridge.firstTest.v1')).toBeNull();
   expect(ipc.mock.calls.filter(([command]) => command === 'setup_select_local')).toHaveLength(1);
-  expect(ipc.mock.calls.some(([command]) => ['setup_example', 'agent_run'].includes(command))).toBe(false);
+  expect(ipc.mock.calls.some(([command]) => ['setup_example', 'agent_run', 'job_run_start'].includes(command))).toBe(false);
 });
 
 test('a failed native save keeps the typed job and starts no setup side effect', async () => {
@@ -132,17 +142,47 @@ test('discard removes only the saved job and returns to intake without changing 
   expect(ipc.mock.calls.some(([command]) => ['setup_select_local', 'setup_change_local'].includes(command))).toBe(false);
 });
 
+test('unreadable saved job does not block setup status and can be discarded with its opaque native token', async () => {
+  const ipc = native({ ...unselected, firstJobUnreadable: jobId }); const user = userEvent.setup(); render(<App />);
+  expect(await screen.findByRole('heading', { name: 'Saved job needs attention' })).toBeTruthy();
+  expect(screen.getByRole('alert').textContent).toContain('newer version');
+  expect(screen.queryByRole('heading', { name: 'What do you want done?' })).toBeNull();
+  await user.click(screen.getByRole('button', { name: 'Discard unreadable job' }));
+  expect(await screen.findByRole('heading', { name: 'What do you want done?' })).toBeTruthy();
+  expect(ipc.mock.calls.filter(([command]) => command === 'first_job_discard_unreadable')).toEqual([['first_job_discard_unreadable', { token: jobId }]]);
+});
+
 test('reopening local setup keeps the saved job steps instead of returning-workspace mode', async () => {
   const firstJob = { id: jobId, prompt: 'Keep this job visible', phase: 'setup' };
-  native({ selected: 'localVm', localVm: 'ready', model: 'available', firstJob });
+  const ipc = native({ selected: 'localVm', localVm: 'ready', model: 'available', firstJob });
   const user = userEvent.setup(); render(<SetupHarness onOpenExample={() => {}} firstCheck="passed" />);
   expect(await screen.findByText('Keep this job visible')).toBeTruthy();
+  expect(screen.getByRole('heading', { level: 1, name: 'Connect the AI' })).toBeTruthy();
+  expect(screen.queryByRole('heading', { level: 1, name: 'Getting your workspace ready' })).toBeNull();
   await user.click(screen.getByRole('button', { name: 'Clusters' }));
   const local = await screen.findByRole('region', { name: 'This computer' });
   await user.click(within(local).getByRole('button', { name: 'Connect the AI' }));
+  await user.click(await screen.findByRole('button', { name: 'Connect the AI' }));
+  expect(await screen.findByRole('heading', { level: 1, name: 'Run your job' })).toBeTruthy();
+  expect(screen.queryByRole('heading', { level: 1, name: 'Getting your workspace ready' })).toBeNull();
   expect(await screen.findByRole('list', { name: 'Setup steps' })).toBeTruthy();
   expect(screen.getByText('Run your job', { selector: 'li b' })).toBeTruthy();
   expect(screen.queryByRole('region', { name: 'Workspace' })).toBeNull();
+  expect(ipc.mock.calls.some(([command]) => command === 'job_run_start')).toBe(false);
+});
+
+test.each([
+  ['closing', 'Stopping the workspace'],
+  ['closed', 'Workspace stopped'],
+  ['cancelled', 'Setup paused'],
+  ['failed', "The workspace couldn't start"],
+] as const)('a saved job uses the %s workspace heading instead of claiming setup is still active', async (localVm, heading) => {
+  const firstJob = { id: jobId, prompt: 'Keep the state truthful', phase: 'setup' };
+  native({ selected: 'localVm', localVm, model: 'locked', firstJob });
+  render(<SetupHarness onOpenExample={() => {}} />);
+
+  expect(await screen.findByRole('heading', { level: 1, name: heading })).toBeTruthy();
+  expect(screen.queryByRole('heading', { level: 1, name: 'Getting your workspace ready' })).toBeNull();
 });
 
 test('a late status reply cannot erase an acknowledged saved job', async () => {
@@ -243,11 +283,12 @@ test('keyboard disclosure and opening local setup are inert; only Continue start
 test('requirements render the native build values rather than fixed memory or disk sizes', async () => {
   localStorage.setItem(preference, '1'); native(unselected, { memoryBytes: 8589934592, stateDiskBytes: 68719476736, downloadBytes: 2380070756, setupDiskBytes: null, freeDiskBytes: null, readySeconds: null });
   render(<App />); await openLocalSetup();
-  expect(screen.getByText('Downloads about 2.4 GB. Needs virtualization and 8.6 GB of memory. Data disk can grow to 68.7 GB.')).toBeTruthy();
+  expect(screen.getByText('Downloads about 2.4 GB. Needs virtualization and 8.6 GB of memory.')).toBeTruthy();
   expect(screen.getByText('Use Orka on a Kubernetes cluster you already have.')).toBeTruthy();
   expect(screen.getAllByText(/step 1 of 4/i)).toHaveLength(1);
   expect(within(screen.getByRole('contentinfo')).queryByText(/step 1/)).toBeNull();
   await userEvent.setup().click(screen.getByRole('button', { name: "What's inside" }));
+  expect(screen.getByText('Data disk can grow to 68.7 GB.')).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Continue' }).matches(':disabled')).toBe(false);
   expect(screen.queryByText(/GiB|free disk|after installation/)).toBeNull();
 });
@@ -255,7 +296,7 @@ test('requirements render the native build values rather than fixed memory or di
 test('debug requirements without a download retain RAM checks and disk facts without inventing a transfer', async () => {
   localStorage.setItem(preference, '1'); native(unselected, { ...requirements, downloadBytes: null });
   render(<App />); await openLocalSetup();
-  expect(await screen.findByText('Needs virtualization and 6.4 GB of memory. Data disk can grow to 34.4 GB.')).toBeTruthy();
+  expect(await screen.findByText('Needs virtualization and 6.4 GB of memory.')).toBeTruthy();
   expect(screen.queryByText(/Downloads about/)).toBeNull();
   expect(screen.getByRole('region', { name: 'Computer requirements' })).toBeTruthy();
   await waitFor(() => expect(screen.getByRole('button', { name: 'Continue' }).matches(':disabled')).toBe(false));
@@ -338,7 +379,9 @@ test('a measured image shows its setup time on Welcome and its free and kept dis
   expect(await screen.findByText(/Mostly a 2.4 GB download, then about 2 minutes to start/)).toBeTruthy();
   await user.type(screen.getByRole('textbox', { name: 'What do you want done?' }), 'Summarize a page');
   await user.click(screen.getByRole('button', { name: 'Save job and set up' }));
-  expect(await screen.findByText('Downloads about 2.4 GB. Needs virtualization, 6.4 GB of memory and 24.3 GB of free disk; about 7.0 GB stays in use. Data disk can grow to 34.4 GB.')).toBeTruthy();
+  expect(await screen.findByText('Downloads about 2.4 GB. Needs virtualization, 6.4 GB of memory and 24.3 GB of free disk.')).toBeTruthy();
+  await user.click(screen.getByRole('button', { name: "What's inside" }));
+  expect(screen.getByText('About 7.0 GB stays in use after setup. Data disk can grow to 34.4 GB.')).toBeTruthy();
 });
 
 test('Welcome claims no time or size it was not given', async () => {
