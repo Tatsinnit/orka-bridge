@@ -82,23 +82,65 @@ fn release_context_embeds_fonts_and_all_license_notices() {
     }
 }
 
-fn allowed_commands(permission: &str, identifier: &str) -> Vec<String> {
-    let file: tauri::utils::acl::manifest::PermissionFile =
-        toml::from_str(permission).expect("permission must be valid TOML");
-    let permission = file
-        .permission
-        .into_iter()
-        .find(|permission| permission.identifier == identifier)
-        .unwrap_or_else(|| panic!("permission {identifier} is missing"));
-    assert!(
-        permission.commands.deny.is_empty(),
-        "app permission must not mix allowed and denied commands"
+fn allowed_commands(permission_files: &[&str]) -> Result<Vec<String>, String> {
+    use std::collections::BTreeSet;
+
+    let mut identifiers = BTreeSet::new();
+    let mut commands = Vec::new();
+    for source in permission_files {
+        let file: tauri::utils::acl::manifest::PermissionFile =
+            toml::from_str(source).map_err(|_| "permission must be valid TOML".to_owned())?;
+        for permission in file.permission {
+            if !identifiers.insert(permission.identifier.clone()) {
+                return Err(format!(
+                    "permission {} is duplicated",
+                    permission.identifier
+                ));
+            }
+            if !permission.commands.deny.is_empty() {
+                return Err(format!(
+                    "permission {} must not deny app commands",
+                    permission.identifier
+                ));
+            }
+            if permission.commands.allow.is_empty() {
+                return Err(format!(
+                    "permission {} has no allowed commands",
+                    permission.identifier
+                ));
+            }
+            commands.extend(permission.commands.allow);
+        }
+    }
+    let expected = BTreeSet::from(["engine".to_owned(), "setup".to_owned()]);
+    if identifiers != expected {
+        return Err("app permissions must define engine and setup exactly once".to_owned());
+    }
+    Ok(commands)
+}
+
+#[test]
+fn duplicate_app_permission_identifiers_are_rejected() {
+    let permissions = r#"
+[[permission]]
+identifier = "engine"
+description = "Engine commands."
+commands.allow = ["engine_call"]
+
+[[permission]]
+identifier = "setup"
+description = "Setup commands."
+commands.allow = ["setup_status"]
+
+[[permission]]
+identifier = "setup"
+description = "A later definition that widens setup."
+commands.allow = ["setup_status", "plugin:dialog|message"]
+"#;
+    assert_eq!(
+        allowed_commands(&[permissions]).unwrap_err(),
+        "permission setup is duplicated"
     );
-    assert!(
-        !permission.commands.allow.is_empty(),
-        "permission has no allowed commands"
-    );
-    permission.commands.allow
 }
 
 #[test]
@@ -106,11 +148,11 @@ fn app_commands_are_granted_only_to_local_main_window() {
     use tauri::ipc::Origin;
     let mut context: tauri::Context<tauri::Wry> = tauri::generate_context!();
     let authority = context.runtime_authority_mut();
-    let mut commands = allowed_commands(include_str!("../permissions/engine.toml"), "engine");
-    commands.extend(allowed_commands(
+    let mut commands = allowed_commands(&[
+        include_str!("../permissions/engine.toml"),
         include_str!("../permissions/setup.toml"),
-        "setup",
-    ));
+    ])
+    .unwrap_or_else(|error| panic!("{error}"));
     let command_count = commands.len();
     commands.sort_unstable();
     commands.dedup();
