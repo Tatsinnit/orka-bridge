@@ -179,7 +179,7 @@ assert.throws(() => checkQueued({ ...queuedState, cancel: true }, 'setup-transfe
 const welcomeGuard = source.split('\n').find(line => line.includes('if (!welcome.primary'));
 assert.ok(welcomeGuard);
 const checkWelcome = Function('welcome', welcomeGuard);
-const welcomeState = { primary: true, disabled: true, expert: true, example: true, textbox: true, text: 'Set up Connect AI Run your job run screen is being added separately NOTHING LEAVES THIS COMPUTER DURING SETUP' };
+const welcomeState = { primary: true, disabled: true, expert: true, example: true, textbox: true, text: 'Set up Connect AI Run your job Your connected AI starts it and reviews the result. NOTHING LEAVES THIS COMPUTER DURING SETUP' };
 assert.doesNotThrow(() => checkWelcome(welcomeState));
 assert.throws(() => checkWelcome({ ...welcomeState, primary: false }));
 // Exercise the real layout gate with measurements, without pretending to render a native window.

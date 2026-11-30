@@ -78,7 +78,7 @@ export default function Run({ tests, documentId = SAMPLE_DOCUMENT_ID, onSnapshot
       {!workspaceReady && <p className="muted">Waiting for the workspace to start.</p>}
       <p className="sr-only test-announcement" role="status" aria-live="polite" aria-atomic="true">{!running ? cancellationLine ?? (!outdated ? uncertain ? 'Test result unknown.' : resultAnnouncement(snapshot?.report) : undefined) : undefined}</p>
       <CardSection title={snapshot?.report || running ? "What happened" : "Tests"}>
-        {snapshot?.busy && snapshot.busy.documentId !== documentId && <p role="status">{snapshot.busy.name} is running a test.</p>}
+        {snapshot?.busy && snapshot.busy.documentId !== documentId && <p role="status">{snapshot.busy.name === 'Your job' ? 'Your job is running.' : `${snapshot.busy.name} is running a test.`}</p>}
         {outdated && <p role="status">{changedFiles(source, snapshot?.source, stale)}</p>}
         {running && <TestProgress stage={cancelling ? 'Cancelling tests · waiting for the test worker to stop' : snapshot?.stage && snapshot.stage !== 'done' ? stage[snapshot.stage] : 'Starting your tests'} />}
         {running && !cancelling && snapshot?.canCancel && <p>Stop ends the tests on this computer and keeps answers that already finished.</p>}
