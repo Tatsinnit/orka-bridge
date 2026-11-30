@@ -3,6 +3,235 @@ use crate::runtime::{image_install::open_installed_image, types::WorkspaceCause}
 use sha2::{Digest, Sha256};
 use std::fs;
 
+#[tokio::test]
+async fn merge256_forced_projection_preserves_cache_and_revision() {
+    for stopped in [None, Some(false)] {
+        for initial in ["fresh", "consumed", "stopUnconfirmed", "forcedStop"] {
+            let vm = LocalVm::unavailable();
+            let mut cached = UpgradeStatusDto::none();
+            cached.state = if matches!(initial, "fresh" | "consumed") {
+                initial
+            } else {
+                "conflict"
+            };
+            cached.error = (!matches!(initial, "fresh" | "consumed")).then_some(initial);
+            cached.transaction = Some(bridge_runtime_protocol::Uuid::new_v4());
+            cached.can_replace = true;
+            cached.can_restore = true;
+            vm.cache_upgrade_status(cached);
+            vm.upgrading
+                .store(true, std::sync::atomic::Ordering::Release);
+            vm.inner.fail(
+                "forced cleanup".into(),
+                &RuntimeError::ShutdownForced,
+                WorkspaceOperation::Stop,
+                true,
+            );
+            vm.inner.state.lock().unwrap().stopped = stopped;
+            assert!(
+                vm.try_authoring().is_none(),
+                "forced state must refuse authoring even before stop publication"
+            );
+            let before = serde_json::to_value(vm.upgrade_cache.lock().unwrap().clone()).unwrap();
+            let revision = vm
+                .upgrade_cache_revision
+                .load(std::sync::atomic::Ordering::Relaxed);
+            for _ in 0..2 {
+                let dto = vm
+                    .upgrade_status("unused-data".into(), "unused-local".into())
+                    .await;
+                assert_eq!(dto.error, Some("forcedStop"), "{stopped:?}/{initial}");
+                assert_eq!(dto.state, "conflict");
+                assert!(!dto.busy && !dto.can_replace && !dto.can_restore && !dto.can_cancel);
+                assert!(dto.transaction.is_none());
+                assert_eq!(
+                    serde_json::to_value(vm.upgrade_cache.lock().unwrap().clone()).unwrap(),
+                    before
+                );
+                assert_eq!(
+                    vm.upgrade_cache_revision
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    revision
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn facade_recorded_stop_failure_projects_quarantine_before_stop() {
+    for forced in [false, true] {
+        for contextual in [false, true] {
+            let vm = LocalVm::unavailable();
+            assert!(vm.try_authoring().is_some());
+            vm.inner.state.lock().unwrap().stopped = Some(true);
+            assert!(vm.try_authoring().is_some());
+            vm.inner.state.lock().unwrap().stopped = None;
+            let mut cached = UpgradeStatusDto::none();
+            cached.state = "consumed";
+            cached.transaction = Some(bridge_runtime_protocol::Uuid::new_v4());
+            cached.can_restore = true;
+            vm.cache_upgrade_status(cached);
+            let error = if forced {
+                RuntimeError::ShutdownForced
+            } else {
+                RuntimeError::StopUnconfirmed("fixture".into())
+            };
+            let error = if contextual {
+                RuntimeError::Startup(Box::new(crate::runtime::types::StartupFailure {
+                    error,
+                    operation: WorkspaceOperation::Stop,
+                    diagnostic: "fixture".into(),
+                }))
+            } else {
+                error
+            };
+            vm.inner
+                .fail("fixture".into(), &error, WorkspaceOperation::Start, true);
+            assert_eq!(vm.inner.state.lock().unwrap().stopped, None);
+            let before = serde_json::to_value(vm.upgrade_cache.lock().unwrap().clone()).unwrap();
+            let revision = vm
+                .upgrade_cache_revision
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let dto = vm.upgrade_status("unused".into(), "unused".into()).await;
+            assert_eq!(
+                dto.error,
+                Some(if forced {
+                    "forcedStop"
+                } else {
+                    "stopUnconfirmed"
+                })
+            );
+            assert_eq!(dto.state, "conflict");
+            assert!(!dto.busy && !dto.can_replace && !dto.can_restore && !dto.can_cancel);
+            assert!(dto.transaction.is_none());
+            assert!(vm.try_authoring().is_none());
+            assert_eq!(
+                serde_json::to_value(vm.upgrade_cache.lock().unwrap().clone()).unwrap(),
+                before
+            );
+            assert_eq!(
+                vm.upgrade_cache_revision
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                revision
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn merge256_owned_startup_quarantines_direct_and_contextual_stop_failures() {
+    struct FailedFactory {
+        forced: bool,
+        contextual: bool,
+        consumed: Option<bool>,
+    }
+    impl LocalFactory for FailedFactory {
+        fn creation_consumed(&self) -> Option<bool> {
+            self.consumed
+        }
+        fn launch(
+            &self,
+            _: watch::Receiver<bool>,
+            _: Arc<dyn Fn(LocalProgress) + Send + Sync>,
+        ) -> StartFuture<'_> {
+            Box::pin(async move {
+                let error = if self.forced {
+                    RuntimeError::ShutdownForced
+                } else {
+                    RuntimeError::StopUnconfirmed("held".into())
+                };
+                Err(if self.contextual {
+                    RuntimeError::Startup(Box::new(crate::runtime::types::StartupFailure {
+                        error,
+                        operation: WorkspaceOperation::Stop,
+                        diagnostic: "startup cleanup".into(),
+                    }))
+                } else {
+                    error
+                })
+            })
+        }
+    }
+    for forced in [true, false] {
+        for contextual in [false, true] {
+            for consumed in [Some(true), Some(false), None] {
+                for initial in [None, Some("fresh"), Some("consumed")] {
+                    let vm = LocalVm::new(Arc::new(FailedFactory {
+                        forced,
+                        contextual,
+                        consumed,
+                    }));
+                    let transaction = bridge_runtime_protocol::Uuid::new_v4();
+                    if let Some(state) = initial {
+                        let mut dto = UpgradeStatusDto::none();
+                        dto.state = state;
+                        dto.transaction = Some(transaction);
+                        dto.can_replace = true;
+                        dto.can_restore = true;
+                        vm.cache_upgrade_status(dto);
+                    }
+                    vm.start();
+                    let startup = vm.inner.state.lock().unwrap().startup.take().unwrap();
+                    assert!(
+                        !tokio::time::timeout(std::time::Duration::from_secs(3), startup)
+                            .await
+                            .unwrap()
+                            .unwrap(),
+                        "unclean cleanup must not release original creation custody"
+                    );
+                    assert_eq!(vm.status(), LocalVmStatus::Failed);
+                    assert_eq!(vm.inner.state.lock().unwrap().stopped, None);
+                    assert!(
+                        vm.try_authoring().is_none(),
+                        "unclean startup must refuse authoring before any separate stop: forced={forced}, contextual={contextual}"
+                    );
+                    let cached = vm
+                        .upgrade_cache
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .expect("startup must publish quarantine");
+                    assert_eq!(
+                        cached.error,
+                        Some(if forced {
+                            "forcedStop"
+                        } else {
+                            "stopUnconfirmed"
+                        })
+                    );
+                    assert_eq!(cached.state, "conflict");
+                    assert_eq!(cached.transaction, initial.map(|_| transaction));
+                    assert!(
+                        !cached.busy
+                            && !cached.can_replace
+                            && !cached.can_restore
+                            && !cached.can_cancel
+                    );
+                    assert!(vm.upgrading.load(std::sync::atomic::Ordering::Acquire));
+                    let before = serde_json::to_value(Some(cached)).unwrap();
+                    let revision = vm
+                        .upgrade_cache_revision
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    vm.clear_upgrade_busy();
+                    vm.publish_startup_consumption(Some(true), None);
+                    vm.publish_startup_consumption(Some(true), Some("stopUnconfirmed"));
+                    assert!(vm.upgrading.load(std::sync::atomic::Ordering::Acquire));
+                    assert_eq!(
+                        serde_json::to_value(vm.upgrade_cache.lock().unwrap().clone()).unwrap(),
+                        before
+                    );
+                    assert_eq!(
+                        vm.upgrade_cache_revision
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                        revision
+                    );
+                }
+            }
+        }
+    }
+}
+
 mod infrastructure_tests {
     use super::*;
     use bridge_runtime_protocol::*;
@@ -20,6 +249,9 @@ mod infrastructure_tests {
         drops: AtomicUsize,
         releases: AtomicUsize,
         fail_stop: bool,
+        forced_stop: bool,
+        stop_barrier:
+            std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
         version_refusal: bool,
         reentry: std::sync::Mutex<Option<std::sync::Weak<LocalVm>>>,
     }
@@ -87,7 +319,13 @@ mod infrastructure_tests {
         }
         fn stop(&mut self) -> Result<(), RuntimeError> {
             self.0.stops.fetch_add(1, Ordering::SeqCst);
-            if self.0.fail_stop {
+            if let Some((entered, release)) = self.0.stop_barrier.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                release.recv().unwrap();
+            }
+            if self.0.forced_stop {
+                Err(RuntimeError::ShutdownForced)
+            } else if self.0.fail_stop {
                 Err(io::Error::other("stop detail").into())
             } else {
                 Ok(())
@@ -289,6 +527,88 @@ mod infrastructure_tests {
         phase(vm, LocalVmStatus::Ready).await;
     }
     #[tokio::test]
+    async fn recovery_blocked_fresh_vm_can_quiesce_without_enabling_launch() {
+        let vm = LocalVm::recovery_blocked();
+        let quiesced = vm.quiesce_for_upgrade().await.unwrap();
+        assert!(vm.choice.try_lock().is_err());
+        assert!(vm.upgrading.load(Ordering::Acquire));
+        assert!(vm.inner.session.lock().await.is_none());
+        assert!(vm.inner.state.lock().unwrap().startup.is_none());
+        vm.start();
+        assert_eq!(vm.status(), LocalVmStatus::Cancelled);
+        assert!(vm.with_client(|_, _| ()).await.is_err());
+        drop(quiesced);
+        assert!(vm.choice.try_lock().is_ok());
+        vm.start();
+        assert_eq!(vm.status(), LocalVmStatus::Cancelled);
+        assert!(!vm.model_connected());
+    }
+    #[tokio::test]
+    async fn configured_recovery_factory_is_retained_but_cannot_resume_ordinary_startup() {
+        let probe = Arc::new(Probe::default());
+        let vm = LocalVm::new(Arc::new(Factory(probe.clone())));
+        vm.block_for_recovery();
+        vm.start();
+        tokio::task::yield_now().await;
+        assert_eq!(probe.starts.load(Ordering::SeqCst), 0);
+        let quiesced = vm.quiesce_for_upgrade().await.unwrap();
+        assert_eq!(probe.releases.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.stops.load(Ordering::SeqCst), 0);
+        drop(quiesced);
+        vm.start();
+        tokio::task::yield_now().await;
+        assert_eq!(probe.starts.load(Ordering::SeqCst), 0);
+    }
+    #[tokio::test]
+    async fn absent_factory_without_recovery_provenance_cannot_quiesce() {
+        let vm = LocalVm::unavailable();
+        // A failure phase alone does not establish a safely absent recovery factory.
+        vm.inner.fail(
+            "recovery required".into(),
+            &RuntimeError::RetainedState,
+            WorkspaceOperation::Verify,
+            false,
+        );
+        assert!(matches!(
+            vm.quiesce_for_upgrade().await,
+            Err(RuntimeError::Unavailable)
+        ));
+        assert!(vm.upgrading.load(Ordering::Acquire));
+    }
+    #[tokio::test]
+    async fn quiesce_for_upgrade_after_confirmed_stop_still_releases_factory_custody() {
+        let probe = Arc::new(Probe::default());
+        let vm = LocalVm::new(Arc::new(Factory(probe.clone())));
+        ready(&probe, &vm).await;
+        vm.cancel().await.unwrap();
+        assert_eq!(probe.releases.load(Ordering::SeqCst), 0);
+        let _quiesced = vm.quiesce_for_upgrade().await.unwrap();
+        assert_eq!(probe.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.releases.load(Ordering::SeqCst), 1);
+    }
+    #[tokio::test]
+    async fn quiesce_for_upgrade_unconfirmed_startup_never_releases_factory_custody() {
+        let probe = Arc::new(Probe {
+            state: AtomicU8::new(2),
+            fail_stop: true,
+            ..Probe::default()
+        });
+        let vm = LocalVm::new(Arc::new(Factory(probe.clone())));
+        vm.start();
+        phase(&vm, LocalVmStatus::Failed).await;
+        assert!(vm.inner.session.lock().await.is_none());
+        assert!(matches!(
+            vm.quiesce_for_upgrade().await,
+            Err(RuntimeError::Unavailable)
+        ));
+        assert_eq!(probe.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.drops.load(Ordering::SeqCst), 0);
+        assert_eq!(probe.releases.load(Ordering::SeqCst), 0);
+        vm.start();
+        assert_eq!(probe.starts.load(Ordering::SeqCst), 1);
+    }
+    #[tokio::test]
     async fn quiesce_for_upgrade_confirms_stop_then_releases_native_custody_once() {
         let probe = Arc::new(Probe::default());
         let vm = LocalVm::new(Arc::new(Factory(probe.clone())));
@@ -322,10 +642,321 @@ mod infrastructure_tests {
         tokio::task::yield_now().await;
         assert_eq!(vm.status(), LocalVmStatus::Failed);
         assert_eq!(probe.starts.load(Ordering::SeqCst), 1, "retry stays gated");
+        let home = tempfile::tempdir().unwrap();
+        let dto = vm
+            .upgrade_status(home.path().join("data"), home.path().join("local"))
+            .await;
+        assert!(
+            !dto.busy,
+            "quarantined stop failure is not work still in progress"
+        );
+        assert_eq!(dto.error, Some("stopUnconfirmed"));
+        assert!(!dto.can_replace && !dto.can_restore);
     }
     #[tokio::test]
-    async fn restore_workspace_stops_and_releases_before_storage_and_failed_stop_never_enters_it() {
-        for fail_stop in [false, true] {
+    async fn forced_stop_during_upgrade_keeps_its_observed_outcome_and_blocks_retry() {
+        let probe = Arc::new(Probe {
+            forced_stop: true,
+            ..Probe::default()
+        });
+        let vm = LocalVm::new(Arc::new(Factory(probe.clone())));
+        ready(&probe, &vm).await;
+        assert!(vm.quiesce_for_upgrade().await.is_err());
+        assert_eq!(
+            vm.inner
+                .state
+                .lock()
+                .unwrap()
+                .workspace_failure
+                .as_ref()
+                .unwrap()
+                .cause,
+            WorkspaceCause::ForcedStop
+        );
+        let home = tempfile::tempdir().unwrap();
+        let dto = vm
+            .upgrade_status(home.path().join("data"), home.path().join("local"))
+            .await;
+        assert_eq!(dto.error, Some("forcedStop"));
+        assert!(!dto.busy && !dto.can_replace && !dto.can_restore);
+        let before = serde_json::to_vec(&*vm.upgrade_cache.lock().unwrap()).unwrap();
+        let revision = vm
+            .upgrade_cache_revision
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let current = vm.upgrade_status("unused".into(), "unused".into()).await;
+        assert_eq!(current.error, Some("forcedStop"));
+        assert!(!current.busy);
+        assert_eq!(
+            serde_json::to_vec(&*vm.upgrade_cache.lock().unwrap()).unwrap(),
+            before
+        );
+        assert_eq!(
+            vm.upgrade_cache_revision
+                .load(std::sync::atomic::Ordering::Relaxed),
+            revision
+        );
+        vm.start();
+        assert_eq!(vm.status(), LocalVmStatus::Failed);
+        assert_eq!(
+            probe.starts.load(Ordering::SeqCst),
+            1,
+            "restart stays gated"
+        );
+        assert_eq!(probe.releases.load(Ordering::SeqCst), 0);
+    }
+    #[tokio::test]
+    async fn contextual_forced_startup_error_blocks_native_restart() {
+        struct ForcedFactory(AtomicUsize);
+        impl LocalFactory for ForcedFactory {
+            fn launch(
+                &self,
+                _: watch::Receiver<bool>,
+                _: Arc<dyn Fn(LocalProgress) + Send + Sync>,
+            ) -> StartFuture<'_> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Err(RuntimeError::Startup(Box::new(
+                        crate::runtime::types::StartupFailure {
+                            error: RuntimeError::ShutdownForced,
+                            operation: WorkspaceOperation::Stop,
+                            diagnostic: "original handshake failed; native hard cleanup confirmed"
+                                .into(),
+                        },
+                    )))
+                })
+            }
+        }
+        let factory = Arc::new(ForcedFactory(AtomicUsize::new(0)));
+        let vm = LocalVm::new(factory.clone());
+        vm.start();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while vm.status() != LocalVmStatus::Failed {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            vm.inner
+                .state
+                .lock()
+                .unwrap()
+                .workspace_failure
+                .as_ref()
+                .unwrap()
+                .cause,
+            WorkspaceCause::ForcedStop
+        );
+        vm.start();
+        assert_eq!(
+            vm.status(),
+            LocalVmStatus::Failed,
+            "native restart bypassed forced-stop gate"
+        );
+        assert_eq!(factory.0.load(Ordering::SeqCst), 1);
+    }
+    #[test]
+    fn close_origin_is_stored_before_the_close_receiver_can_observe_true() {
+        let vm = LocalVm::unavailable();
+        let closed = vm.inner.state.lock().unwrap().cancelled.subscribe();
+        let held = vm.close_origin.lock().unwrap();
+        let (started, ready) = std::sync::mpsc::channel();
+        let closing = vm.clone();
+        let publisher = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            closing.request_close();
+        });
+        ready.recv().unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        while !*closed.borrow() && std::time::Instant::now() < end {
+            std::thread::yield_now();
+        }
+        let published_without_origin = *closed.borrow();
+        drop(held);
+        publisher.join().unwrap();
+        assert!(!published_without_origin);
+        let first = *vm.close_origin.lock().unwrap();
+        assert!(first.is_some());
+        vm.request_close();
+        assert_eq!(*vm.close_origin.lock().unwrap(), first);
+    }
+    #[tokio::test]
+    async fn cancellation_records_close_origin_and_new_start_resets_the_epoch() {
+        let probe = Arc::new(Probe::default());
+        let vm = LocalVm::new(Arc::new(Factory(probe.clone())));
+        ready(&probe, &vm).await;
+        vm.cancel().await.unwrap();
+        assert!(vm.close_origin.lock().unwrap().is_some());
+        vm.start();
+        assert!(vm.close_origin.lock().unwrap().is_none());
+        assert!(!*vm.inner.state.lock().unwrap().cancelled.borrow());
+        phase(&vm, LocalVmStatus::Ready).await;
+        vm.shutdown().await.unwrap();
+        assert!(vm.close_origin.lock().unwrap().is_some());
+    }
+    #[test]
+    fn upgrade_quarantine_cannot_overwrite_a_concurrently_confirmed_forced_stop() {
+        let vm = LocalVm::unavailable();
+        let gate = std::sync::Barrier::new(3);
+        let mut overwritten = false;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..2000 {
+                    gate.wait();
+                    vm.quarantine_upgrade();
+                    gate.wait();
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..2000 {
+                    gate.wait();
+                    vm.inner.fail(
+                        "forced".into(),
+                        &RuntimeError::ShutdownForced,
+                        WorkspaceOperation::Stop,
+                        true,
+                    );
+                    gate.wait();
+                }
+            });
+            for _ in 0..2000 {
+                vm.inner.state.lock().unwrap().workspace_failure = None;
+                gate.wait();
+                gate.wait();
+                overwritten |= vm
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap()
+                    .workspace_failure
+                    .as_ref()
+                    .unwrap()
+                    .cause
+                    != WorkspaceCause::ForcedStop;
+            }
+        });
+        assert!(!overwritten, "quarantine replaced a confirmed outcome");
+    }
+    #[tokio::test]
+    async fn late_forced_stop_reconciles_upgrade_quarantine_without_reopening_admission() {
+        let probe = Arc::new(Probe {
+            forced_stop: true,
+            ..Probe::default()
+        });
+        let vm = LocalVm::new(Arc::new(Factory(probe.clone())));
+        ready(&probe, &vm).await;
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *probe.stop_barrier.lock().unwrap() = Some((entered, release_rx));
+        let stopping = vm.clone();
+        let waiter = tokio::spawn(async move {
+            let _guard = stopping.quiesce_for_upgrade().await;
+        });
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        waiter.abort();
+        let _ = waiter.await; // Guard quarantines before stop completion.
+        assert_eq!(
+            vm.upgrade_cache.lock().unwrap().as_ref().unwrap().error,
+            Some("stopUnconfirmed")
+        );
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while vm.inner.state.lock().unwrap().stopped.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let dto = vm
+            .upgrade_status(home.path().join("data"), home.path().join("local"))
+            .await;
+        assert_eq!(dto.error, Some("forcedStop"));
+        assert!(!dto.busy && !dto.can_replace && !dto.can_restore);
+        vm.start();
+        assert_eq!(vm.status(), LocalVmStatus::Failed);
+        assert_eq!(probe.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.releases.load(Ordering::SeqCst), 0);
+    }
+    #[tokio::test]
+    async fn infrastructure_failure_preserves_forced_stop_and_drops_confirmed_session() {
+        let probe = Arc::new(Probe {
+            state: AtomicU8::new(2),
+            forced_stop: true,
+            ..Probe::default()
+        });
+        let vm = LocalVm::new(Arc::new(Factory(probe.clone())));
+        vm.start();
+        phase(&vm, LocalVmStatus::Failed).await;
+        assert_eq!(
+            vm.inner
+                .state
+                .lock()
+                .unwrap()
+                .workspace_failure
+                .as_ref()
+                .unwrap()
+                .cause,
+            WorkspaceCause::ForcedStop
+        );
+        assert_eq!(
+            probe.drops.load(Ordering::SeqCst),
+            1,
+            "confirmed session leaked"
+        );
+        assert!(vm.inner.session.lock().await.is_none());
+        vm.start();
+        assert_eq!(vm.status(), LocalVmStatus::Failed);
+        assert_eq!(
+            probe.starts.load(Ordering::SeqCst),
+            1,
+            "unclean startup must stay gated"
+        );
+    }
+    #[tokio::test]
+    async fn cancelled_quiescence_is_quarantined_without_an_endless_busy_projection() {
+        let probe = Arc::new(Probe::default());
+        let vm = LocalVm::new(Arc::new(Factory(probe.clone())));
+        ready(&probe, &vm).await;
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *probe.stop_barrier.lock().unwrap() = Some((entered, release_rx));
+        let stopping = vm.clone();
+        let waiter = tokio::spawn(async move {
+            let _guard = stopping.quiesce_for_upgrade().await;
+        });
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        waiter.abort();
+        release.send(()).unwrap();
+        let _ = waiter.await;
+        let home = tempfile::tempdir().unwrap();
+        let dto = vm
+            .upgrade_status(home.path().join("data"), home.path().join("local"))
+            .await;
+        assert_eq!(dto.error, Some("stopUnconfirmed"));
+        assert!(!dto.busy && !dto.can_replace && !dto.can_restore);
+        assert_eq!(probe.releases.load(Ordering::SeqCst), 0);
+        vm.start();
+        assert_eq!(probe.starts.load(Ordering::SeqCst), 1);
+    }
+    #[tokio::test]
+    async fn foreign_upgrade_operations_never_stop_or_release_the_existing_vm() {
+        for (fail_stop, operation) in [false, true]
+            .into_iter()
+            .flat_map(|fail| ["restore", "transfer", "remove"].map(|operation| (fail, operation)))
+        {
             let probe = Arc::new(Probe {
                 fail_stop,
                 ..Probe::default()
@@ -336,16 +967,27 @@ mod infrastructure_tests {
             let data = home.path().join("data");
             let local = home.path().join("local");
             std::fs::create_dir(&local).unwrap();
-            assert!(vm
-                .restore_workspace(data, local.clone(), Uuid::new_v4())
-                .await
-                .is_err());
-            assert_eq!(probe.stops.load(Ordering::SeqCst), 1);
-            assert_eq!(
-                probe.releases.load(Ordering::SeqCst),
-                usize::from(!fail_stop)
-            );
-            assert_eq!(local.join("workspace-upgrades-v1").exists(), !fail_stop);
+            let transaction = Uuid::new_v4();
+            let failed = match operation {
+                "restore" => vm
+                    .restore_workspace(data, local.clone(), transaction)
+                    .await
+                    .is_err(),
+                "transfer" => vm
+                    .transfer_workspace_credential(data, local.clone(), transaction)
+                    .await
+                    .is_err(),
+                "remove" => vm
+                    .remove_workspace_credential(data, local.clone(), transaction)
+                    .await
+                    .is_err(),
+                _ => unreachable!(),
+            };
+            assert!(failed, "{operation}");
+            assert_eq!(probe.stops.load(Ordering::SeqCst), 0);
+            assert_eq!(probe.releases.load(Ordering::SeqCst), 0);
+            assert!(!local.join("workspace-upgrades-v1").exists());
+            assert_eq!(vm.status(), LocalVmStatus::Ready);
             assert!(!vm.model_connected());
         }
     }
@@ -1676,6 +2318,122 @@ mod release_image_tests {
         }
     }
 
+    #[tokio::test]
+    async fn invalid_replacement_after_cancel_preserves_original_creator() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // Portable adapter for NativeFactory's retained-journal boundary; no VM
+        // process is launched, but start must retain real creation permission.
+        struct Factory {
+            pending: Mutex<JournalCustody>,
+            releases: AtomicUsize,
+            started_with_creator: AtomicBool,
+            installation: bridge_runtime_protocol::Uuid,
+        }
+        impl LocalFactory for Factory {
+            fn preflight_replacement(&self, target: &UpgradeTarget) -> Result<(), RuntimeError> {
+                self.pending.lock().unwrap().preflight_replacement(target)
+            }
+            fn release_stopped(&self) -> Result<(), RuntimeError> {
+                self.releases.fetch_add(1, Ordering::SeqCst);
+                self.pending.lock().unwrap().0.take();
+                Ok(())
+            }
+            fn launch(
+                &self,
+                closed: watch::Receiver<bool>,
+                _: Arc<dyn Fn(LocalProgress) + Send + Sync>,
+            ) -> StartFuture<'_> {
+                Box::pin(async move {
+                    let journal = self.pending.lock().unwrap().take_for_launch(&closed)?;
+                    assert_eq!(journal.record().installation_id, self.installation);
+                    journal.require_fresh_creation()?;
+                    self.started_with_creator.store(true, Ordering::SeqCst);
+                    Err(RuntimeError::Closed)
+                })
+            }
+        }
+
+        let (temp, profile, _) = profile();
+        let source = source(profile);
+        let local = temp.path().join("local");
+        let data = temp.path().join("data");
+        fs::create_dir(&local).unwrap();
+        fs::create_dir(&data).unwrap();
+        let root = local.join("local-vm-v1");
+        let journal = Journal::create(&root, BackendKind::Qemu, vec![1]).unwrap();
+        let installation = journal.record().installation_id;
+        fs::create_dir(temp.path().join("source")).unwrap();
+        let verified =
+            image_fixture::verified(&temp.path().join("source"), ImageTarget::WindowsAmd64);
+        let (cancel, closed) = watch::channel(false);
+        crate::runtime::image_install::materialize_image(
+            &verified,
+            &journal.image_target(source.compatibility()).unwrap(),
+            closed.clone(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let mut custody = JournalCustody(Some(journal));
+        // Ordinary setup cancelled after binding, before its first native launch.
+        cancel.send_replace(true);
+        assert!(matches!(
+            custody.take_for_launch(&closed),
+            Err(RuntimeError::Closed)
+        ));
+        assert!(matches!(
+            source.upgrade_eligibility(custody.0.as_ref().unwrap()),
+            Err(RuntimeError::Image(ImageError::WorkspaceVersionUnsupported))
+        ));
+        let factory = Arc::new(Factory {
+            pending: Mutex::new(custody),
+            releases: AtomicUsize::new(0),
+            started_with_creator: AtomicBool::new(false),
+            installation,
+        });
+        let vm = LocalVm::new(factory.clone());
+        vm.cancel().await.unwrap();
+        assert_eq!(vm.status(), LocalVmStatus::Cancelled);
+        assert!(!local.join("workspace-upgrades-v1").exists());
+        let record = fs::read(root.join("record.json")).unwrap();
+        let binding = fs::read(root.join("image-binding.json")).unwrap();
+        let result = vm
+            .replace_workspace(
+                data,
+                local.clone(),
+                UpgradeTarget {
+                    source,
+                    machine_id: vec![2],
+                },
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(RuntimeError::Image(ImageError::WorkspaceVersionUnsupported))
+        ));
+        assert!(
+            factory.pending.lock().unwrap().0.is_some(),
+            "invalid replacement discarded the original creator journal"
+        );
+        assert_eq!(factory.releases.load(Ordering::SeqCst), 0);
+        assert_eq!(vm.status(), LocalVmStatus::Cancelled);
+        assert!(!vm.workspace_replaced());
+        assert!(vm.inner.state.lock().unwrap().upgrade_cancel.is_none());
+        assert!(!local.join("workspace-upgrades-v1").exists());
+        assert_eq!(fs::read(root.join("record.json")).unwrap(), record);
+        assert_eq!(fs::read(root.join("image-binding.json")).unwrap(), binding);
+        assert!(matches!(Journal::open(&root), Err(RuntimeError::Busy)));
+        vm.start();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !factory.started_with_creator.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn cancelled_pinned_startup_retains_original_owner() {
         let (temp, profile, _) = profile();
@@ -1759,7 +2517,12 @@ fn release_factory_does_not_activate_from_existing_state() {
     fs::create_dir(&root).unwrap();
     fs::write(root.join("record.json"), b"not an approved image").unwrap();
     assert_eq!(
-        configured(Some(data.path().into()), Some(data.path().into())).status(),
+        configured(
+            Some(data.path().into()),
+            Some(data.path().into()),
+            Some(data.path().into())
+        )
+        .status(),
         if crate::catalog::IMAGE_AVAILABLE {
             LocalVmStatus::Idle
         } else {
@@ -1789,8 +2552,12 @@ async fn native_factory_releases_retained_handles_before_identity_preserving_ren
     let identity = file_identity(&dir.into_std_file()).unwrap();
     fs::write(root.join("efi.vars"), b"stand-in firmware bytes").unwrap();
     let state = file_identity(&fs::File::open(root.join("state.disk")).unwrap()).unwrap();
+    let close_origin = Arc::new(Mutex::new(None));
     let factory = Arc::new(NativeFactory {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        close_origin: close_origin.clone(),
         resources: temp.path().into(),
+        data: temp.path().into(),
         root: root.clone(),
         cache: temp.path().join("cache"),
         source: image::ImageSource::Pinned {
@@ -1803,7 +2570,9 @@ async fn native_factory_releases_retained_handles_before_identity_preserving_ren
         },
         pending: Arc::new(Mutex::new(JournalCustody(Some(journal)))),
     });
-    let vm = LocalVm::new(factory);
+    let vm = LocalVm::make_with_close_origin(Some(factory), false, close_origin);
+    vm.cancel().await.unwrap();
+    // Stop alone retains the native factory's owner lock.
     assert!(matches!(Journal::open(&root), Err(RuntimeError::Busy)));
     let _quiesced = vm.quiesce_for_upgrade().await.unwrap();
     let parent = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
@@ -1824,7 +2593,7 @@ async fn native_factory_releases_retained_handles_before_identity_preserving_ren
 #[test]
 fn factory_configuration_without_native_paths_cannot_activate_a_session() {
     assert_eq!(
-        configured(None, None).status(),
+        configured(None, None, None).status(),
         LocalVmStatus::NotIntegrated
     );
 }

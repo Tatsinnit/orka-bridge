@@ -29,26 +29,36 @@ setup. The VM runs locally, but model requests go to Copilot over the internet.
   with an account that has Copilot access. In a terminal, run
   `gh auth login --hostname github.com`, then check the account with
   `gh auth status --hostname github.com`. Bridge doesn't sign you in itself.
+- Mac: if GitHub CLI isn't installed, download the `.pkg` from the
+  [GitHub CLI releases page](https://github.com/cli/cli/releases/latest).
+  macOS can't verify that installer either, so open it once, then choose
+  **Open Anyway** in **Privacy & Security**. On an account that isn't an
+  administrator, both that step and the install ask for an administrator's
+  name and password.
 - Internet access to GitHub downloads and Copilot. Images download anonymously
   from public GitHub assets; only model connection uses your token.
 
 ### Disk space
 
-Budget **60 GiB free on Windows** or **75 GiB on Mac** on the drive holding
+Budget **60 GiB free on Windows** or **65 GiB on Mac** on the drive holding
 your user profile. This includes room for the app, cached image, private VM
 copy, disk growth and working space. If you download the app to another drive,
 that drive also needs room for its archive and extraction.
+
+Setup itself checks for about 23 GiB free on a Mac, or 13 GiB on Windows,
+before it writes the image. The choice screen shows the figure for your build.
 
 Approximate sizes, rounded from measured packages:
 
 | Item | Windows | Mac |
 | --- | ---: | ---: |
 | Image download | 1.84 GiB | 2.23 GiB |
-| Image cache and private copy, before VM writes | 8.91 GiB | 34.30 GiB |
+| Image cache and private copy, before VM writes | 8.80 GiB | 6.52 GiB |
 | App archive / unpacked files | 53 / 425 MiB | 9 / 29 MiB |
 
 The sparse 32 GiB state disk grows as used. Windows's system disk can grow
-to 16 GiB; Mac's is already 16 GiB. Budgets allow for this growth.
+to 16 GiB. Mac's starts as a clone that shares the cached image's blocks and
+grows as the VM writes, up to 16 GiB. Budgets allow for this growth.
 Use the app release's budget if revised there.
 
 ## Open the app
@@ -79,6 +89,8 @@ you meant to download from this repository; keep system protections enabled.
 2. Open the app. If blocked as unidentified or unnotarized, open **System
    Settings > Privacy & Security**, find Bridge and choose **Open Anyway**.
    Confirm **Open** and authenticate if asked; wording varies by macOS version.
+   If your account isn't an administrator, macOS asks for an administrator's
+   name and password: ask whoever manages your Mac, or your IT team.
 3. If no exception is offered, or macOS reports malware or a damaged app,
    [ask for help](#report-a-problem). Don't remove quarantine or disable Gatekeeper.
 
@@ -105,13 +117,14 @@ describe these prompts.
 
 ## Stop and reopen
 
-Closing the window hides Bridge; the workspace keeps running. Use the tray or
-menu-bar icon's **Open Bridge**, or launch the app again, to reopen the window.
-Choose **Stop the local cluster and quit** from that icon's menu to stop it completely.
+When the workspace is running, closing the window hides Bridge and keeps it running.
+Use the tray or menu-bar icon's **Open Bridge**, or launch the app again, to reopen the window.
+When no workspace is running, closing the window quits Bridge.
+Choose **Quit Bridge** from that icon's menu to stop it completely.
 Wait for quitting to finish before moving or deleting files.
 
 Quitting keeps VM files and your saved sign-in. On reopening, Bridge reuses
-its workspace; **Use GitHub sign-in** reuses Bridge's saved copy.
+its workspace and starts it automatically; **Use GitHub sign-in** reuses Bridge's saved copy.
 
 ## Remove Bridge
 
@@ -120,7 +133,7 @@ its workspace; **Use GitHub sign-in** reuses Bridge's saved copy.
    stays signed in.** This stops the model connection and clears the VM and
    OS-store copies. If it fails, retry the same button. If it still fails,
    ask for help before deleting the VM or its metadata.
-2. Choose **Stop the local cluster and quit**; closing the window isn't enough.
+2. Choose **Quit Bridge**; closing a running workspace's window isn't enough.
 3. Delete the extracted Windows app folder, or move `Bridge.app` to Trash.
    Remove the downloaded archive too if you no longer need it.
 4. Open the following folder in File Explorer's address bar, or Finder's

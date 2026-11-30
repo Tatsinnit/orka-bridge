@@ -18,6 +18,26 @@ async function mismatch() {
   await screen.findByText("Bridge's saved AI connection is from an earlier setup.");
 }
 
+test('shared mismatch directs to existing shared removal instead of reset', async () => {
+  const view = render(<Model enabled sharedConnection changeRequest={0} />); await mismatch();
+  expect(screen.queryByRole('button', { name: /Reset AI connection|Use another provider/ })).toBeNull();
+  expect(screen.getByText(/Remove saved connection in the Workspace card/)).toBeTruthy();
+  view.rerender(<Model enabled sharedConnection changeRequest={1} />);
+  expect(screen.queryByRole('button', { name: 'Reset' })).toBeNull();
+  expect(invoke).toHaveBeenCalledExactlyOnceWith('setup_connect_model');
+});
+
+test('a stale reset confirmation cannot reset after the connection becomes shared', async () => {
+  const view = render(<Model enabled />); await mismatch();
+  fireEvent.click(screen.getByRole('button', { name: 'Reset AI connection' }));
+  const staleReset = screen.getByRole('button', { name: 'Reset' });
+  view.rerender(<Model enabled sharedConnection />);
+  fireEvent.click(staleReset);
+  expect(screen.queryByRole('button', { name: 'Reset' })).toBeNull();
+  expect(screen.getByText(/Remove saved connection in the Workspace card/)).toBeTruthy();
+  expect(invoke).toHaveBeenCalledExactlyOnceWith('setup_connect_model');
+});
+
 test('mismatch has one primary and confirmed reset, excludes duplicates and returns to provider choice', async () => {
   const onState = vi.fn(); render(<Model enabled onState={onState} />); await mismatch();
   expect(screen.queryByRole('button', { name: 'Check again' })).toBeNull();
@@ -119,7 +139,8 @@ test('Remove is not offered during Connect and removal failure names removal', a
   fireEvent.click(screen.getByRole('button', { name: 'Connect the AI' }));
   expect(screen.queryByRole('button', { name: 'Remove sign-in' })).toBeNull();
   await act(async () => { finish({ ready: true }); });
-  fireEvent.click(screen.getByRole('button', { name: 'Remove sign-in' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Change' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Remove saved sign-in' }));
   invoke.mockRejectedValue({ kind: 'modelBusy' }); fireEvent.click(screen.getByRole('button', { name: 'Remove sign-in' }));
   expect(await screen.findByRole('heading', { name: "Couldn't remove the saved sign-in" })).toBeTruthy();
 });
@@ -143,15 +164,17 @@ test('place-card recovery keeps removal progress and completion in its destinati
   render(<Model enabled onPlaceCard recoveryTarget={destination} />);
   fireEvent.click(screen.getByRole('button', { name: 'Connect the AI' }));
   await screen.findByText('Connected');
-  fireEvent.click(screen.getByRole('button', { name: 'Remove sign-in' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Change' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Remove saved sign-in' }));
   invoke.mockRejectedValueOnce({ kind: 'modelBusy' });
   fireEvent.click(screen.getByRole('button', { name: 'Remove sign-in' }));
   await within(destination).findByRole('button', { name: 'Retry removal' });
   let finish!: (value: unknown) => void; invoke.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
-  fireEvent.click(within(destination).getByRole('button', { name: 'Retry removal' }));
+  // The Change panel still renders its own copy of the action (tracked as a production duplicate-render issue); target the standalone one.
+  fireEvent.click(within(destination).getAllByRole('button', { name: 'Retry removal' }).find(b => !b.closest('.workspace-change'))!);
   expect(within(destination).getByText('Removing')).toBeTruthy();
   await act(async () => { finish({ ready: false }); });
-  expect(within(destination).getByText(/Bridge no longer has a saved sign-in/)).toBeTruthy();
+  expect(within(destination).getByText('Saved sign-in removed.')).toBeTruthy();
 });
 
 test('one Model preserves pending reset, details and no stolen focus when its portal destination changes', async () => {

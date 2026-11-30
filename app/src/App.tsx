@@ -2,6 +2,7 @@ import { type ComponentProps, useCallback, useEffect, useRef, useState } from 'r
 import mark from './assets/orka-mark.svg';
 import { selectCluster, type SelectedPlace } from './clusters/api';
 import { sendAgentFocus } from './clusters/send-api';
+import { useSendSettlement } from './clusters/use-send-settlement';
 import { Button } from './components/Button';
 import { agentInfo, SAMPLE_DOCUMENT_ID, type SaveState, type SourceId, sameSource } from './designer/agent-api';
 import { selectedDocument } from './designer/documents-api';
@@ -13,7 +14,7 @@ import type { ModelState } from './setup/Model';
 import { preflightRecovery } from './setup/preflight-state';
 import { setupView, workspaceView } from './setup/progress';
 import { workspaceRecovery } from './setup/recovery-info';
-import Setup, { type LocalClusterControl } from './setup/Setup';
+import Setup, { type LocalClusterControl, type UpgradeNotice } from './setup/Setup';
 import type { ExamplePair, SetupStatus } from './setup/state';
 
 const pages = ['Overview', 'Designer', 'Clusters'] as const;
@@ -66,6 +67,9 @@ export default function App() {
   const [documentId, setDocumentId] = useState(SAMPLE_DOCUMENT_ID);
   const [newAgentRequest, setNewAgentRequest] = useState(0);
   const [agentsRevision, setAgentsRevision] = useState(0);
+  const [placesRevision, setPlacesRevision] = useState(0);
+  const observeSendSettled = useCallback(() => setPlacesRevision(value => value + 1), []);
+  const startSend = useSendSettlement(observeSendSettled);
   const [persistInitialSelection, setPersistInitialSelection] = useState(false);
   const [openDocumentRequest, setOpenDocumentRequest] = useState(0);
   const openRequest = useRef(0);
@@ -89,12 +93,14 @@ export default function App() {
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
   const [returningWorkspace, setReturningWorkspace] = useState(false);
   const [workspaceStopping, setWorkspaceStopping] = useState(false);
+  const [workspaceUpdating, setWorkspaceUpdating] = useState(false);
+  const [upgradeNotice, setUpgradeNotice] = useState<UpgradeNotice>();
   const localCluster = useRef<LocalClusterControl>(null);
   const [localSetupView, setLocalSetupView] = useState(false);
   const catalogContext = useRef('');
   const observeModel = useCallback((value: ModelState) => { setModel(value); setCatalogEpoch(epoch => epoch + 1); }, []);
-  const observeWorkspaceAction = useCallback((pending: boolean, stopping = false) => {
-    setWorkspaceBusy(pending); setWorkspaceStopping(pending && stopping);
+  const observeWorkspaceAction = useCallback((pending: boolean, stopping = false, updating = false, notice?: UpgradeNotice) => {
+    setWorkspaceBusy(pending); setWorkspaceStopping(pending && stopping); setWorkspaceUpdating(pending && updating); setUpgradeNotice(notice);
     if (pending) setCatalogEpoch(epoch => epoch + 1);
   }, []);
   const choosePlace = useCallback((value: SelectedPlace) => { overviewOpenRequest.current++; setPlace(value); setCatalogEpoch(epoch => epoch + 1); }, []);
@@ -105,15 +111,19 @@ export default function App() {
   const [exampleState, setExampleState] = useState<'loading' | 'loaded' | 'failed'>('loading');
   const [run, setRun] = useState<RunSnapshot>();
   const [runUnavailable, setRunUnavailable] = useState(false);
+  const [overviewAiConnected, setOverviewAiConnected] = useState(false);
   // Setup keeps the sample's latest evidence even while Designer shows another document.
   const [sampleResult, setSampleResult] = useState<{ snapshot?: RunSnapshot }>();
   const [firstPass, setFirstPass] = useState<RunSnapshot>();
+  const replacementObserved = useRef(false);
+  const [sampleRetired, setSampleRetired] = useState(false);
   // null records an unsuccessful sample open; a retained run report cannot prove its files readable.
   const [sampleSource, setSampleSource] = useState<SourceId | null>();
   const [sampleStale, setSampleStale] = useState(false);
   const [sampleDirty, setSampleDirty] = useState(false);
   const [sampleRevision, setSampleRevision] = useState(0);
   const observeSampleRun = useCallback((snapshot: RunSnapshot | undefined) => {
+    if (replacementObserved.current) return;
     // Observed sample completion consumes held setup intent; a later unreadable poll must not re-arm it.
     if (snapshot?.state === 'complete' && snapshot.report) retireFirstTest();
     setSampleResult({ snapshot });
@@ -121,7 +131,7 @@ export default function App() {
   const sampleObserved = sampleResult !== undefined;
   const [sampleCheck, setSampleCheck] = useState(0);
   useEffect(() => {
-    if (!sampleObserved && sampleCheck === 0) return;
+    if (sampleRetired || !sampleObserved && sampleCheck === 0) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout>;
     const observe = async () => {
@@ -132,7 +142,7 @@ export default function App() {
     };
     void observe();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [sampleObserved, sampleCheck, observeSampleRun]);
+  }, [sampleObserved, sampleCheck, observeSampleRun, sampleRetired]);
   const nativeConnection = useRef<boolean | undefined>(undefined);
   const observeRun = useCallback((snapshot: RunSnapshot | undefined, id: string) => {
     if (nativeConnection.current !== snapshot?.modelConnected) { nativeConnection.current = snapshot?.modelConnected; setCatalogEpoch(epoch => epoch + 1); }
@@ -150,6 +160,14 @@ export default function App() {
     if (id === SAMPLE_DOCUMENT_ID) setSampleDirty(value !== 'saved');
   }, []);
   const observeSetup = useCallback((status: SetupStatus | undefined) => {
+    if (status?.workspaceReplaced) {
+      retireFirstTest();
+      setFirstPass(undefined);
+      if (!replacementObserved.current) { setSampleResult(undefined); setSampleStale(false); }
+      replacementObserved.current = true;
+      setSampleRetired(true);
+    }
+    if (status && replacementObserved.current) status = { ...status, workspaceReplaced: true };
     setSetup(status); setChecking(false);
     const context = `${status?.selected}/${status?.localVm}/${status?.model}`;
     if (context !== catalogContext.current) { catalogContext.current = context; setCatalogEpoch(epoch => epoch + 1); }
@@ -177,10 +195,11 @@ export default function App() {
     ? `${cases.filter(check => check.verdict === 'passed').length} of ${cases.length} passed` : undefined;
   const checks = remote && localChecks ? `This computer: ${localChecks}` : localChecks;
   const firstTest = useFirstTest({
-    ready: setup?.selected === 'localVm' && setup.localVm === 'ready' && model === 'connected' && !workspaceBusy && !remote,
+    retired: !!setup?.workspaceReplaced,
+    ready: !setup?.firstJob && !setup?.firstJobUnreadable && !upgradeNotice && !setup?.workspaceReplaced && setup?.selected === 'localVm' && setup.localVm === 'ready' && model === 'connected' && !workspaceBusy && !remote,
     canOpen: page === 'Clusters' && localSetupView && setup?.localVm === 'ready' && !workspaceBusy && !remote,
     sampleDirty,
-    onOpen: () => openDesigner(SAMPLE_DOCUMENT_ID),
+    onOpen: () => { if (!replacementObserved.current) openDesigner(SAMPLE_DOCUMENT_ID); },
     onPrepared: () => setSampleRevision(value => value + 1),
     onSource: setSampleSource,
     onSnapshot: observeSampleRun,
@@ -188,25 +207,49 @@ export default function App() {
     onUnavailable: () => setFirstPass(undefined),
   });
   const sample = sampleResult?.snapshot;
-  const firstCheck = sampleSource === null ? 'unknown' : firstTest === 'running' ? 'running' : sampleResult ? sampleStale || sample?.sourceCurrent === false || (sameSource(sampleSource, sample?.source) === false && !!sample?.report) ? 'stale'
+  const firstCheck = setup?.workspaceReplaced ? undefined : sampleSource === null ? 'unknown' : firstTest === 'running' ? 'running' : sampleResult ? sampleStale || sample?.sourceCurrent === false || (sameSource(sampleSource, sample?.source) === false && !!sample?.report) ? 'stale'
     : !sample || sample.state === 'unknown' ? 'unknown' : sample.state === 'running' ? 'running' : sample.state === 'complete' ? sample.report?.verdict === 'cancelled' ? 'unknown' : sample.report?.verdict : undefined
     : firstTest;
   // Tab, footer and Setup share the stage. The chip names the place, not AI or test health.
   const initialAutomatic = firstTest === 'running' || (model === 'connected' && firstTestPending() && (!sample || sample.state === 'idle'));
-  const firstTestResult = sampleSource !== null && sample?.report ? { failed: sample.report.cases.filter(check => check.verdict === 'failed').length } : undefined;
-  const view = setupView(setup, { checking, stopping: workspaceStopping, starting: workspaceBusy && !workspaceStopping, workspace: returningWorkspace, model, check: firstCheck, initialAutomatic });
+  const firstTestResult = !setup?.workspaceReplaced && sampleSource !== null && sample?.report ? { failed: sample.report.cases.filter(check => check.verdict === 'failed').length } : undefined;
+  const ordinaryView = setupView(setup, { checking, stopping: workspaceStopping, starting: workspaceBusy && !workspaceStopping, workspace: returningWorkspace, model, check: firstCheck, initialAutomatic, job: !!setup?.firstJob });
+  const updating = workspaceUpdating && !!setup;
+  const recovery = upgradeNotice === 'recovery' && !!setup;
+  const required = upgradeNotice === 'required' && !!setup;
+  const upgradeAttention = updating || !!upgradeNotice && !!setup && (upgradeNotice !== 'unknown' || !!setup.workspaceReplaced);
+  const refreshing = upgradeNotice === 'checking';
+  const occupied = upgradeNotice === 'busy';
+  const upgradeLine = updating ? 'Updating workspace' : refreshing ? 'Checking workspace files' : occupied ? 'Workspace is busy' : recovery ? 'Workspace recovery needs attention' : 'Workspace update needs attention';
+  const upgradeDetail = refreshing || occupied ? 'Showing last observed workspace information.' : recovery && !updating ? 'Finish recovery before using the local workspace.' : 'Your agent files are kept.';
+  const view = upgradeAttention ? { ...ordinaryView, line: upgradeLine, tabLine: upgradeLine, footerLine: upgradeLine, detail: upgradeDetail, tone: updating || refreshing || occupied ? 'busy' as const : 'needs-you' as const, status: updating || refreshing || occupied ? 'running' as const : 'needs-you' as const, done: false } : ordinaryView;
   const { line: setupLine, detail } = view;
-  const hostWorkspace = setup?.selected === 'localVm' && setup.localVm !== 'notIntegrated'
+  const hostWorkspace = upgradeAttention ? { tone: view.tone, detail: `${upgradeLine}. ${upgradeDetail}` } : setup?.selected === 'localVm' && setup.localVm !== 'notIntegrated'
     ? workspaceView(setup, { stopping: workspaceStopping, starting: workspaceBusy && !workspaceStopping }) : undefined;
   const hostTone = hostWorkspace?.tone ?? view.tone;
-  const workspaceReady = setup?.localVm === 'ready';
+  const workspaceReady = setup?.localVm === 'ready' && !recovery && !required && !(setup.workspaceReplaced && upgradeNotice === 'unknown');
+  useEffect(() => {
+    setOverviewAiConnected(false);
+    if (page !== 'Overview' || !workspaceReady || workspaceBusy || setup?.model !== 'available') return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    // Native connection state is workspace-wide; no Designer or saved-file selection is needed.
+    const observe = async () => {
+      const result = await runCall('agent_run_status');
+      if (cancelled) return;
+      setOverviewAiConnected(result.ok && (result.snapshot.modelConnected ?? model === 'connected'));
+      timer = setTimeout(() => { void observe(); }, 500);
+    };
+    void observe();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [page, workspaceReady, workspaceBusy, setup?.model, model]);
   const workspaceTransition = !!setup && ['preparing', 'installing', 'starting', 'closing', 'failed'].includes(setup.localVm);
-  const overviewWorkspaceNote = workspaceStopping ? 'Stopping the local cluster'
+  const overviewWorkspaceNote = !setup ? setupLine : upgradeAttention ? upgradeLine : workspaceStopping ? 'Stopping the workspace'
     : workspaceBusy && (!workspaceTransition || setup?.localVm === 'failed') ? 'Getting your workspace ready…'
       : workspaceTransition ? setupLine : undefined;
   const placeName = remote ? place.target?.context_name ?? 'Choose a cluster'
     : { local: 'This computer', none: 'This computer', checking: 'Checking…', unavailable: 'Status unavailable' }[view.place];
-  const setupDetail = setup?.localVm === 'failed' ? (setup.preflightFailure ? preflightRecovery(setup.preflightFailure) : workspaceRecovery(setup.workspaceFailure)).summary : detail;
+  const setupDetail = upgradeAttention ? `${upgradeLine}. ${upgradeDetail}` : setup?.localVm === 'failed' ? (setup.preflightFailure ? preflightRecovery(setup.preflightFailure) : workspaceRecovery(setup.workspaceFailure)).summary : detail;
   const hostDetail = setup?.localVm === 'failed' ? setupDetail : hostWorkspace?.detail ?? detail;
   const failedChecks = cases?.filter(check => check.verdict === 'failed').length ?? 0;
   const agentStatus = checksStale ? 'tests need running' : runUnavailable ? 'test status unavailable' : run?.cancellation === 'unconfirmed' ? 'cancellation not confirmed' : run?.state === 'unknown' ? 'test result unknown'
@@ -220,7 +263,7 @@ export default function App() {
     : cases ? 'tests passing' : 'ready to edit';
   const agentStateWord = agentStatus.match(/\b(passing|failing|running|cancelled|cancelling|unknown|unavailable|unconfirmed|not confirmed|ready)\b/);
   const tabStatus: Record<Page, string> = {
-    Overview: overviewCounts,
+    Overview: welcome ? '' : overviewCounts,
     Designer: agentName ? `${agentName}, ${agentStatus}` : !exampleOpen ? exampleReadOnly ? 'Ready after setup' : 'No agent open'
       : exampleState === 'failed' ? 'Example unavailable' : exampleState === 'loaded' ? 'Agent file' : 'Opening example…',
     Clusters: remote ? place.target ? 'Access confirmed' : 'Choose a cluster' : welcome ? 'Start here' : view.tabLine,
@@ -266,7 +309,7 @@ export default function App() {
       setDocumentAction({ id: ++actionSequence.current, documentId: id, action: action === 'run' ? 'send' : 'open' });
       return;
     }
-    // Local tests stay local; Chat needs the local cluster, while Open keeps the selected Send destination.
+    // Local tests stay local; Chat needs the workspace, while Open keeps the selected Send destination.
     if (remote && action === 'chat') choosePlace({ kind: 'thisComputer' });
     openDesigner(id);
     setDocumentAction({ id: ++actionSequence.current, documentId: id, action });
@@ -281,8 +324,8 @@ export default function App() {
     if (sampleSource === null) openDesigner(SAMPLE_DOCUMENT_ID);
   };
   return (
-    <div className="app-shell">
-      <header className="tab-bar">
+    <div className={`app-shell${welcome ? ' welcome-mode' : ''}`}>
+      <header className="tab-bar" hidden={welcome}>
         <span className="brand"><img src={mark} width="32" height="32" alt="Orka" /><b>Bridge</b></span>
         <nav className="page-nav" aria-label="Main">
           {pages.map(name => (
@@ -301,7 +344,7 @@ export default function App() {
           ))}
         </nav>
         <div className="chrome-tools">
-          <span className="host-chip" title={remote ? placeName : hostDetail}><span className={`live-dot ${remote ? place.target ? 'ready' : 'wait' : hostTone}`} aria-hidden="true" /><span className="host-label">{placeName}</span><span className="sr-only">: {remote ? place.target ? 'Access confirmed' : 'Not connected' : hostDetail}</span></span>
+          <span className="host-chip" title={remote ? placeName : hostDetail}><span className={`live-dot ${remote ? place.target ? 'ready' : 'wait' : hostTone}`} aria-hidden="true" /><span className="host-label">{placeName}</span>{remote && place.target && <span className="chip">In use</span>}<span className="sr-only">: {remote ? place.target ? 'Access confirmed' : 'Not connected' : hostDetail}</span></span>
         </div>
       </header>
       <main ref={content} className="page-content" aria-labelledby="page-title">
@@ -317,8 +360,8 @@ export default function App() {
             onOpenExample={() => openDesigner(SAMPLE_DOCUMENT_ID)} onOpenAgent={() => openDesigner()} />
         </div>
         {page === 'Designer' && overviewNotice && <p className="muted" role="status">{overviewNotice}</p>}
-        {exampleOpen && <div hidden={page !== 'Designer'}><Example key={exampleAttempt} sampleRevision={sampleRevision} actionRequest={documentAction} onActionHandled={handleDocumentAction} agentsRevision={agentsRevision} onRegistered={() => setAgentsRevision(value => value + 1)} documentId={documentId} persistInitialSelection={persistInitialSelection} openDocumentRequest={openDocumentRequest} newAgentRequest={newAgentRequest} onNewAgentHandled={() => setNewAgentRequest(0)} onDocument={setDocumentId} remote={remote} catalogPaused={!remote && automaticTestPending} catalogKey={catalogReady ? catalogEpoch : undefined} place={place} onChooseCluster={() => setPage('Clusters')} onStopLocalCluster={() => { setPage('Clusters'); localCluster.current?.stop(); }} setupPending={exampleReadOnly} active={page === 'Designer'} onPair={observePair} onRun={observeRun} onSaveState={observeSave} onStale={observeStale} onSeeInOverview={seeInOverview} /></div>}
-        <Overview onNewAgent={() => openDesigner(undefined, true)} active={page === 'Overview'} runBusy={firstTest === 'running' || !!run?.busy} activeDocumentId={firstTest === 'running' ? SAMPLE_DOCUMENT_ID : run?.busy?.documentId} workspaceKey={`${setup?.localVm ?? 'unknown'}/${workspaceBusy}`} workspaceNote={overviewWorkspaceNote} filesRevision={agentsRevision} onCounts={setOverviewCounts}
+        {exampleOpen && <div hidden={page !== 'Designer'}><Example key={exampleAttempt} sampleRevision={sampleRevision} actionRequest={documentAction} onActionHandled={handleDocumentAction} agentsRevision={agentsRevision} onRegistered={() => setAgentsRevision(value => value + 1)} documentId={documentId} persistInitialSelection={persistInitialSelection} openDocumentRequest={openDocumentRequest} newAgentRequest={newAgentRequest} onNewAgentHandled={() => setNewAgentRequest(0)} onDocument={setDocumentId} remote={remote} catalogPaused={!remote && automaticTestPending} catalogKey={catalogReady ? catalogEpoch : undefined} place={place} onChooseCluster={() => setPage('Clusters')} workspaceReady={workspaceReady && !workspaceBusy} setupPending={exampleReadOnly} active={page === 'Designer'} onPair={observePair} onRun={observeRun} onSaveState={observeSave} onStale={observeStale} onSeeInOverview={seeInOverview} startSend={startSend} /></div>}
+        <Overview onNewAgent={() => openDesigner(undefined, true)} localAiConnected={overviewAiConnected} active={page === 'Overview'} runBusy={firstTest === 'running' || !!run?.busy} activeDocumentId={firstTest === 'running' ? SAMPLE_DOCUMENT_ID : run?.busy?.documentId} workspaceKey={`${setup?.localVm ?? 'unknown'}/${workspaceBusy}`} workspaceNote={overviewWorkspaceNote} filesRevision={agentsRevision} placesRevision={placesRevision} onCounts={setOverviewCounts}
           onOpenDocument={(id, key) => { void openOverviewDocument(id, 'open', key); }}
           onChatDocument={id => openOverviewDocument(id, 'chat')}
           onRunDocument={(id, key) => { void openOverviewDocument(id, 'run', key); }}
@@ -327,11 +370,11 @@ export default function App() {
           onChooseWorkspace={() => setPage('Clusters')} />
         {page === 'Designer' && !exampleOpen && <p role="status">Opening your agent…</p>}
       </main>
-      <footer className="status-bar">
+      <footer className="status-bar" hidden={welcome}>
         {footer.map((part, index) => <span key={index}>{index > 0 && <span aria-hidden="true"> · </span>}<span aria-live={index > 0 ? 'polite' : undefined}>{part}</span></span>)}
         {checks && <span className="checks-status">{checks}</span>}
         <span className="sr-only" role="status" aria-atomic="true">{[
-          page !== 'Clusters' || !localSetupView ? `Local cluster: ${setupDetail === setupLine ? setupLine : `${setupLine} · ${setupDetail}`}` : undefined,
+          page !== 'Clusters' || !localSetupView ? `Workspace: ${setupDetail === setupLine ? setupLine : `${setupLine} · ${setupDetail}`}` : undefined,
           page !== 'Designer' && checks ? `Checks: ${checks}` : undefined,
         ].filter(Boolean).join(' · ')}</span>
       </footer>

@@ -9,7 +9,9 @@ permissions:
 
 concurrency:
   group: app-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Main publishes the shared Rust caches; let it finish while superseded PR
+  # and branch runs still stop promptly.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   shared-cluster-rbac:
@@ -57,6 +59,7 @@ jobs:
           - os: windows-2022
             artifact: windows-release-checks
             suite: release-checks
+            timeout: 45
             rust-cache: app-windows-2022-release-rust-1.98.1
           - os: windows-2022
             artifact: windows-x64
@@ -104,19 +107,22 @@ jobs:
             rust-cache: app-macos-15-model-fixtures-rust-1.98.1
             rust-cache-legacy: app-macos-15-fixtures-rust-1.98.1
             rust-cache-restore: app-macos-15-bundle-rust-1.98.1
-          # Each GUI theme has its own existing 30m job budget.
+          # Cold bundle builds and their native walks need the longer budget;
+          # all other rows keep the 30-minute default below.
           - os: macos-15
             artifact: macos-arm64-light
             suite: bundle
             theme: light
+            timeout: 45
             rust-cache: app-macos-15-bundle-rust-1.98.1
           - os: macos-15
             artifact: macos-arm64-dark
             suite: bundle
             theme: dark
+            timeout: 45
             rust-cache: app-macos-15-bundle-rust-1.98.1
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.timeout || 30 }}
     defaults:
       run:
         shell: bash
@@ -142,13 +148,13 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             app/src-tauri/target
-          key: ${{ matrix.rust-cache }}-${{ hashFiles('app/src-tauri/Cargo.lock', 'app/src-tauri/Cargo.toml') }}
+          # Rotate away from existing PR-scoped caches so they cannot shadow
+          # the default branch's newly owned entries on old pull requests.
+          key: ${{ matrix.rust-cache }}-shared-v2-${{ hashFiles('app/src-tauri/Cargo.lock', 'app/src-tauri/Cargo.toml') }}
           restore-keys: |
-            ${{ matrix.rust-cache }}-
-            ${{ matrix.rust-cache-legacy || matrix.rust-cache }}-
-            ${{ matrix.rust-cache-restore || matrix.rust-cache }}-
-            app-${{ matrix.os }}-rust-1.98.1-${{ hashFiles('app/src-tauri/Cargo.lock', 'app/src-tauri/Cargo.toml') }}
-            app-${{ matrix.os }}-rust-1.98.1-
+            ${{ matrix.rust-cache }}-shared-v2-
+            ${{ matrix.rust-cache-legacy || matrix.rust-cache }}-shared-v2-
+            ${{ matrix.rust-cache-restore || matrix.rust-cache }}-shared-v2-
       - run: npm ci
       - run: npm run build
       - name: Clean Intel Mac shell resource check
@@ -157,12 +163,36 @@ jobs:
           test ! -e src-tauri/gen/apple-helper/BridgeVM
           rustup target add x86_64-apple-darwin --toolchain 1.98.1
           cargo +1.98.1 check --manifest-path src-tauri/Cargo.toml --locked --target x86_64-apple-darwin --features custom-protocol
-      - name: Apple helper build and tests
+      - name: Apple helper and app open tests
         if: runner.os == 'macOS' && matrix.suite == 'debug-checks'
         run: |
           bash ../scripts/build-vm-helper-macos.sh
           bash ../scripts/test-vm-helper-macos.sh
+          bash ../scripts/test-app-opens-macos.sh
           cargo +1.98.1 test --manifest-path ../runtime/Cargo.toml --locked -p bridge-runtime-protocol --test runtime_core --test windows_backend --test agents
+      - name: Build opt-in physical Mac shutdown driver (no VM)
+        if: runner.os == 'macOS' && matrix.suite == 'release-checks'
+        run: |
+          cargo +1.98.1 test --release --manifest-path src-tauri/Cargo.toml --locked --test native_vm_shutdown --features custom-protocol --no-run --message-format=json > native-vm-build.jsonl
+          python3 - <<'PY'
+          import json, pathlib, shutil
+          rows = [json.loads(line) for line in pathlib.Path('native-vm-build.jsonl').read_text().splitlines()]
+          binary, = [r['executable'] for r in rows if r.get('reason') == 'compiler-artifact' and r.get('target', {}).get('name') == 'native_vm_shutdown' and r.get('executable')]
+          root = pathlib.Path('native-vm-driver')
+          (root / 'resources/native').mkdir(parents=True)
+          shutil.copy2(binary, root / 'native-vm-shutdown')
+          shutil.copy2('src-tauri/gen/apple-helper/BridgeVM', root / 'resources/native/BridgeVM')
+          PY
+          git rev-parse HEAD > native-vm-driver/head.txt
+          tar -czf native-vm-shutdown-driver.tar.gz.tmp -C native-vm-driver .
+          mv native-vm-shutdown-driver.tar.gz.tmp native-vm-shutdown-driver.tar.gz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && runner.os == 'macOS' && matrix.suite == 'release-checks'
+        with:
+          name: mac-native-shutdown-driver
+          path: app/native-vm-shutdown-driver.tar.gz
+          retention-days: 3
+          if-no-files-found: error
       - name: Mac deferred termination (no VM or host logout)
         if: runner.os == 'macOS' && matrix.suite == 'debug-checks'
         run: cargo +1.98.1 test --manifest-path src-tauri/Cargo.toml --locked --test native_termination --features custom-protocol
@@ -172,16 +202,20 @@ jobs:
           cargo +1.98.1 fmt --manifest-path src-tauri/Cargo.toml --all -- --check
           cargo +1.98.1 test --manifest-path src-tauri/Cargo.toml --locked --test engine
           cargo +1.98.1 test --manifest-path src-tauri/Cargo.toml --locked --lib --test dev_image_profile
+          cargo +1.98.1 test --manifest-path src-tauri/Cargo.toml --locked --lib native_store_all_phases -- --ignored
+          cargo +1.98.1 test --manifest-path src-tauri/Cargo.toml --locked --lib native_credential_process_death -- --ignored
           cargo +1.98.1 test --manifest-path src-tauri/Cargo.toml --locked --bin orka-bridge --features custom-protocol
           cargo +1.98.1 clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
       - name: Release Rust checks
         if: matrix.suite == 'release-checks'
         run: |
           cargo +1.98.1 test --release --manifest-path src-tauri/Cargo.toml --locked --features custom-protocol
+          cargo +1.98.1 test --release --manifest-path src-tauri/Cargo.toml --locked --features custom-protocol --lib native_store_all_phases -- --ignored
+          cargo +1.98.1 test --release --manifest-path src-tauri/Cargo.toml --locked --features custom-protocol --lib native_credential_process_death -- --ignored
           cargo +1.98.1 clippy --release --manifest-path src-tauri/Cargo.toml --locked --all-targets --features custom-protocol -- -D warnings
       # Keep successful compilation/tests even if the later desktop walk fails.
       - name: Preserve verified Rust cache
-        if: (matrix.suite == 'debug-checks' || matrix.suite == 'release-checks') && steps.rust-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (matrix.suite == 'debug-checks' || matrix.suite == 'release-checks') && steps.rust-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -236,6 +270,15 @@ jobs:
           New-Item -ItemType Directory $env:BRIDGE_DEV_IMAGE_DIR | Out-Null
           node ../scripts/native-recovery-windows.mjs src-tauri/target/debug/orka-bridge.exe windows-artifact/native-chat-agent-clusters chat-agent-clusters
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Windows workspace upgrade renderer fixtures (no VM or credentials)
+        if: runner.os == 'Windows' && matrix.suite == 'bundle'
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $env:BRIDGE_DEV_IMAGE_DIR = Join-Path $env:RUNNER_TEMP "upgrade-empty-$([Guid]::NewGuid().ToString('N'))"
+          New-Item -ItemType Directory $env:BRIDGE_DEV_IMAGE_DIR | Out-Null
+          node ../scripts/native-recovery-windows.mjs src-tauri/target/debug/orka-bridge.exe windows-artifact/native-workspace-upgrade workspace-upgrade
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       # Restored targets do not include generated helper resources. Warm debug
       # dependencies outside the lifecycle walk's six-minute desktop deadline.
       - name: Prepare Mac lifecycle build
@@ -243,6 +286,8 @@ jobs:
         run: |
           bash ../scripts/build-vm-helper-macos.sh
           cargo +1.98.1 build --manifest-path src-tauri/Cargo.toml --locked --features custom-protocol
+          cargo +1.98.1 build --manifest-path src-tauri/Cargo.toml --locked --features custom-protocol --example model_walk
+          swift ../scripts/native-model-macos.swift --self-test
       - name: Prepare Mac model build
         if: runner.os == 'macOS' && matrix.suite == 'model-fixtures'
         run: |
@@ -279,6 +324,34 @@ jobs:
           osascript -e "tell application \"System Events\" to tell appearance preferences to set dark mode to $dark"
           test "$(osascript -e 'tell application "System Events" to tell appearance preferences to get dark mode')" = "$dark"
           swift ../scripts/native-lifecycle-macos.swift "native-lifecycle/$theme" "$bundle" "$theme"
+      - name: Mac destination and workspace fixtures (no VM or credentials)
+        if: runner.os == 'macOS' && matrix.suite == 'lifecycle-fixtures'
+        run: |
+          prior_dark="$(osascript -e 'tell application "System Events" to tell appearance preferences to get dark mode')"
+          prior_style="$(defaults read -g AppleInterfaceStyle 2>/dev/null || true)"
+          prior_auto="$(defaults read -g AppleInterfaceStyleSwitchesAutomatically 2>/dev/null || true)"
+          prior="$(defaults read -g AppleKeyboardUIMode 2>/dev/null || true)"
+          restore_model_theme() {
+            local status=0
+            if [[ -n "$prior" ]]; then defaults write -g AppleKeyboardUIMode -int "$prior" || status=$?
+            else defaults delete -g AppleKeyboardUIMode 2>/dev/null || true; fi
+            osascript -e "tell application \"System Events\" to tell appearance preferences to set dark mode to $prior_dark" || status=$?
+            if [[ -n "$prior_style" ]]; then defaults write -g AppleInterfaceStyle -string "$prior_style" || status=$?
+            else defaults delete -g AppleInterfaceStyle 2>/dev/null || true; fi
+            if [[ -n "$prior_auto" ]]; then defaults write -g AppleInterfaceStyleSwitchesAutomatically -bool "$prior_auto" || status=$?
+            else defaults delete -g AppleInterfaceStyleSwitchesAutomatically 2>/dev/null || true; fi
+            return "$status"
+          }
+          trap restore_model_theme EXIT
+          defaults write -g AppleKeyboardUIMode -int 3
+          theme="${{ matrix.theme }}"
+          scope_output="native-lifecycle/$theme/destinations-workspace"
+          mkdir -p "$scope_output"
+          git rev-parse HEAD > "$scope_output/head.txt"
+          if [[ "$theme" = dark ]]; then dark=true; else dark=false; fi
+          osascript -e "tell application \"System Events\" to tell appearance preferences to set dark mode to $dark"
+          test "$(osascript -e 'tell application "System Events" to tell appearance preferences to get dark mode')" = "$dark"
+          swift ../scripts/native-model-macos.swift "$scope_output" "$PWD/src-tauri/target/debug/examples/model_walk" "$theme" destinations-workspace
       - name: Mac native model renderer fixtures (no VM or credentials)
         if: runner.os == 'macOS' && matrix.suite == 'model-fixtures'
         run: |
@@ -305,7 +378,7 @@ jobs:
           if [[ "$theme" = dark ]]; then dark=true; else dark=false; fi
           osascript -e "tell application \"System Events\" to tell appearance preferences to set dark mode to $dark"
           test "$(osascript -e 'tell application "System Events" to tell appearance preferences to get dark mode')" = "$dark"
-          swift ../scripts/native-model-macos.swift "native-model/$theme" "$PWD/src-tauri/target/debug/examples/model_walk" "$theme"
+          swift ../scripts/native-model-macos.swift "native-model/$theme" "$PWD/src-tauri/target/debug/examples/model_walk" "$theme" model
       - name: Mac app bundle and native walk
         if: runner.os == 'macOS' && matrix.suite == 'bundle'
         run: |
@@ -313,12 +386,15 @@ jobs:
           bundle=src-tauri/target/release/bundle/macos/Bridge.app
           bash ../scripts/check-vm-helper-bundle-macos.sh "$bundle"
           test "$(lipo -archs "$bundle/Contents/MacOS/orka-bridge")" = arm64
-          codesign --verify --ignore-resources "$bundle/Contents/MacOS/orka-bridge"
+          # Seal the finished bundle ad hoc. Without a seal, a browser download is
+          # "damaged" with no Open Anyway. No --deep: the helper keeps its own signature.
+          codesign --force --sign - "$bundle"
           tar -czf bridge-macos-arm64.tar.gz -C src-tauri/target/release/bundle/macos Bridge.app
           mkdir smoke-app
           tar -xzf bridge-macos-arm64.tar.gz -C smoke-app
           test -x smoke-app/Bridge.app/Contents/MacOS/orka-bridge
           bash ../scripts/check-vm-helper-bundle-macos.sh smoke-app/Bridge.app
+          bash ../scripts/check-app-opens-macos.sh smoke-app/Bridge.app
           cmp "$bundle/Contents/MacOS/orka-bridge" smoke-app/Bridge.app/Contents/MacOS/orka-bridge
           for notice in public/licenses/*.txt; do cmp "$notice" "smoke-app/Bridge.app/Contents/Resources/licenses/${notice##*/}"; done
           # The matrix covers both themes and keyboard navigation; restore preferences.
@@ -352,24 +428,6 @@ jobs:
           osascript -e "tell application \"System Events\" to tell appearance preferences to set dark mode to $dark"
           test "$(osascript -e 'tell application "System Events" to tell appearance preferences to get dark mode')" = "$dark"
           swift ../scripts/native-smoke.swift "native-walk/$theme" "$PWD/smoke-app/Bridge.app" "$theme"
-      - name: Preserve native bundle cache
-        if: (matrix.suite == 'bundle' || matrix.suite == 'lifecycle-fixtures' || matrix.suite == 'model-fixtures') && steps.rust-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            app/src-tauri/target
-          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
-      - name: Preserve compiled dependencies after a failed native check
-        if: failure() && matrix.suite != 'lifecycle-fixtures' && matrix.suite != 'model-fixtures' && steps.rust-cache.outcome == 'success' && steps.rust-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            app/src-tauri/target
-          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && runner.os == 'Windows' && matrix.suite == 'bundle'
         with:
@@ -393,6 +451,15 @@ jobs:
           path: app/${{ matrix.capture }}/
           retention-days: 3
           if-no-files-found: error
+      - name: Preserve native bundle cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (matrix.suite == 'bundle' || matrix.suite == 'lifecycle-fixtures' || matrix.suite == 'model-fixtures') && steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/src-tauri/target
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
   gate:
     name: App gate

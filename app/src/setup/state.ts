@@ -1,11 +1,12 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { isPreflightFailure, type PreflightFailure } from './preflight-state';
 import { isWorkspaceFailure, type WorkspaceFailure } from './recovery-info';
+import { isFirstJob, isFirstJobId, type FirstJob } from './first-job';
 
 const localStates = ['notIntegrated', 'idle', 'preparing', 'installing', 'starting', 'ready', 'closing', 'closed', 'cancelled', 'failed'] as const;
 export type LocalVmState = (typeof localStates)[number];
 export type WorkspaceProgress = { phase: 'verifying' | 'materializing' | 'starting'; bytes: number | null; totalBytes: number | null; elapsedMs: number; remainingMs: number | null };
-export type SetupStatus = { selected: 'localVm' | null; localVm: LocalVmState; localVmError?: string | null; model: 'locked' | 'available'; modelSupported?: boolean; preflightFailure?: PreflightFailure; workspaceFailure?: WorkspaceFailure; workspaceProgress?: WorkspaceProgress | null };
+export type SetupStatus = { selected: 'localVm' | null; localVm: LocalVmState; localVmError?: string | null; model: 'locked' | 'available'; modelSupported?: boolean; workspaceReplaced?: boolean; firstJob?: FirstJob; firstJobUnreadable?: string; preflightFailure?: PreflightFailure; workspaceFailure?: WorkspaceFailure; workspaceProgress?: WorkspaceProgress | null };
 function isProgress(value: unknown): value is WorkspaceProgress | null {
   if (value === null) return true;
   if (typeof value !== 'object' || Array.isArray(value)
@@ -22,15 +23,19 @@ function isLocalState(value: unknown): value is LocalVmState {
 type Result = { ok: true; status: SetupStatus } | { ok: false; message: string };
 
 async function call(command: 'setup_status' | 'setup_select_local' | 'setup_cancel_local' | 'setup_change_local'): Promise<Result> {
-  if (!isTauri()) return { ok: false, message: 'Local cluster setup is not available in this preview.' };
+  if (!isTauri()) return { ok: false, message: 'Workspace setup is not available in this preview.' };
   try {
     const value = await invoke<unknown>(command);
     if (typeof value !== 'object' || value === null || Array.isArray(value)
-      || Object.keys(value).some(key => !['localVm', 'localVmError', 'model', 'modelSupported', 'selected', 'workspaceProgress', 'preflightFailure', 'workspaceFailure'].includes(key))
+      || Object.keys(value).some(key => !['localVm', 'localVmError', 'model', 'modelSupported', 'selected', 'workspaceProgress', 'preflightFailure', 'workspaceFailure', 'workspaceReplaced', 'firstJob', 'firstJobUnreadable'].includes(key))
       || !('selected' in value) || (value.selected !== null && value.selected !== 'localVm')
       || !('localVm' in value) || !isLocalState(value.localVm)
       || ('localVmError' in value && value.localVmError !== null && typeof value.localVmError !== 'string')
       || ('modelSupported' in value && typeof value.modelSupported !== 'boolean')
+      || ('workspaceReplaced' in value && typeof value.workspaceReplaced !== 'boolean')
+      || ('firstJob' in value && !isFirstJob(value.firstJob))
+      || ('firstJobUnreadable' in value && !isFirstJobId(value.firstJobUnreadable))
+      || ('firstJob' in value && 'firstJobUnreadable' in value)
       || ('workspaceProgress' in value && !isProgress(value.workspaceProgress))
       || ('preflightFailure' in value && (!isPreflightFailure(value.preflightFailure) || value.localVm !== 'failed'))
       || ('workspaceFailure' in value && (!isWorkspaceFailure(value.workspaceFailure) || value.localVm !== 'failed'))
@@ -45,6 +50,9 @@ async function call(command: 'setup_status' | 'setup_select_local' | 'setup_canc
       status.localVmError = value.localVmError;
     }
     if ('modelSupported' in value && typeof value.modelSupported === 'boolean') status.modelSupported = value.modelSupported;
+    if ('workspaceReplaced' in value && typeof value.workspaceReplaced === 'boolean') status.workspaceReplaced = value.workspaceReplaced;
+    if ('firstJob' in value && isFirstJob(value.firstJob)) status.firstJob = value.firstJob;
+    if ('firstJobUnreadable' in value && isFirstJobId(value.firstJobUnreadable)) status.firstJobUnreadable = value.firstJobUnreadable;
     if ('preflightFailure' in value && isPreflightFailure(value.preflightFailure)) status.preflightFailure = value.preflightFailure;
     if ('workspaceProgress' in value && isProgress(value.workspaceProgress)) status.workspaceProgress = value.workspaceProgress;
     if ('workspaceFailure' in value && isWorkspaceFailure(value.workspaceFailure)) status.workspaceFailure = value.workspaceFailure;
@@ -70,7 +78,7 @@ export async function loadExample(prepare = false): Promise<{ ok: true; pair: Ex
       return { ok: true, pair: { agent: value.agent, tests: value.tests } };
     }
   } catch (error) {
-    if (prepare && error === 'exampleBusy') return { ok: false, message: 'The local cluster is busy.', retryable: true };
+    if (prepare && error === 'exampleBusy') return { ok: false, message: 'The workspace is busy.', retryable: true };
   }
   return { ok: false, message: 'The example could not be opened.' };
 }

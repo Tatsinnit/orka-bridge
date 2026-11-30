@@ -1,5 +1,8 @@
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { Button } from '../components/Button';
 import mark from '../assets/orka-mark.svg';
+import { prepareFirstJobPrompt } from './first-job';
+import { setupTime, type WorkspaceRequirements } from './requirements';
 
 export const welcomePreference = 'bridge.welcomeSeen.v1';
 export function hasSeenWelcome() {
@@ -7,21 +10,47 @@ export function hasSeenWelcome() {
   catch { return false; }
 }
 
-export default function Welcome({ titleId, onStart, onCluster, unavailable }: { titleId?: string; onStart: () => void; onCluster: () => void; unavailable?: string }) {
+const starters = ['Summarize a web page', 'Compare two approaches', 'Draft a release checklist'];
+
+export default function Welcome({ titleId, onStart, onCluster, onExample, unavailable, requirements }: { titleId?: string; onStart: (prompt: string) => Promise<string | undefined>; onCluster: () => void; onExample: () => void; unavailable?: string; requirements?: WorkspaceRequirements | null }) {
+  const [prompt, setPrompt] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const field = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => { if (error && !busy) field.current?.focus(); }, [busy, error]);
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (busy || unavailable) return;
+    const prepared = prepareFirstJobPrompt(prompt);
+    if (!prepared.ok) { setError(prepared.message); return; }
+    setBusy(true); setError(undefined);
+    const failure = await onStart(prepared.prompt);
+    setBusy(false); setError(failure);
+  }
   return <section className="welcome-screen">
-    <img className="welcome-mark" src={mark} width="44" height="44" alt="" />
-    <h1 id={titleId}>Build an AI agent that does a real job</h1>
-    <p className="welcome-lede">Tell it what to do in plain words, watch it work, and check that it got it right. When you're happy, share the same agent with your team. Bridge sets up everything it needs on this computer; you don't need to know Kubernetes.</p>
-    <ol className="welcome-journey">
-      <li><span className="journey-number" aria-hidden="true">1</span><b>Write it</b><span>Instructions in your own words, and the tools it may use.</span></li>
-      <li><span className="journey-number" aria-hidden="true">2</span><b>Test it</b><span>Bridge runs it for real and checks each answer.</span></li>
-      <li><span className="journey-number" aria-hidden="true">3</span><b>Share it</b><span>Send the same agent to your team's cluster. Team clusters are early in this preview.</span></li>
-    </ol>
-    <div className="welcome-actions">
-      <Button kind="primary" type="button" onClick={onStart}>Get started</Button>
-      <span className="muted">About 5 minutes, mostly a download</span>
-      {unavailable && <p className="muted">{unavailable}</p>}
+    <div className="welcome-topline">
+      <span className="welcome-brand"><img className="welcome-mark" src={mark} width="32" height="32" alt="" /><b>Bridge</b></span>
+      <Button kind="quiet" type="button" className="welcome-expert" disabled={busy} onClick={onCluster}>I already run Orka on a cluster</Button>
     </div>
-    <Button kind="quiet" type="button" className="welcome-expert" onClick={onCluster}>I already run Orka on a cluster</Button>
+    <h1 id={titleId}>What do you want done?</h1>
+    <form className="job-intake" onSubmit={event => { void submit(event); }}>
+      <label className="sr-only" htmlFor="first-job-prompt">What do you want done?</label>
+      <textarea ref={field} id="first-job-prompt" rows={4} maxLength={8192} value={prompt} disabled={busy || !!unavailable}
+        aria-invalid={!!error} onChange={event => { setPrompt(event.currentTarget.value); setError(undefined); }} />
+      <div className="job-intake-actions">
+        <span className="muted">Runs in a private workspace on this computer. {setupTime(requirements)}.</span>
+        <Button kind="primary" type="submit" aria-label={busy ? 'Saving job' : 'Save job and set up'} disabled={busy || !!unavailable || !prompt.trim()}>{busy ? 'Saving job…' : 'Save job and set up'} <span aria-hidden="true">→</span></Button>
+      </div>
+      {error && <p role="alert">{error}</p>}
+      {unavailable && <p className="muted">{unavailable}</p>}
+    </form>
+    <ol className="welcome-journey" aria-label="What happens next">
+      <li><span className="journey-number" aria-hidden="true">1</span><b>Set up</b><span>Download and start a private workspace.</span></li>
+      <li><span className="journey-number" aria-hidden="true">2</span><b>Connect AI</b><span>Choose GitHub Copilot or your own key.</span></li>
+      <li><span className="journey-number" aria-hidden="true">3</span><b>Run your job</b><span>The run screen is being added separately.</span></li>
+    </ol>
+    <div className="job-starters"><span className="muted">Or try</span>{starters.map(starter => <Button key={starter} size="small" type="button" disabled={busy || !!unavailable} onClick={() => { setPrompt(starter); setError(undefined); field.current?.focus(); }}>{starter}</Button>)}</div>
+    <Button kind="quiet" type="button" disabled={busy} onClick={onExample}>See an example first</Button>
+    <p className="welcome-privacy">NOTHING LEAVES THIS COMPUTER DURING SETUP. NO ACCOUNT IS CREATED.</p>
   </section>;
 }

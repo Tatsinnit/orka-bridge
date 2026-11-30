@@ -6,7 +6,7 @@ import type { SetupStatus } from './state';
 
 const status = (localVm: SetupStatus['localVm'], extra: Partial<SetupStatus> = {}): SetupStatus => ({ selected: 'localVm', localVm, model: localVm === 'ready' ? 'available' : 'locked', ...extra });
 const actions = { busy: false, stopping: false, onCancel() {}, onRestart() {}, onChange() {}, onOpenExample() {} };
-const names = ['Where agents run', 'Get your workspace ready', 'Choose the AI your agent uses', 'Run your first test'];
+const names = ['Where agents run', 'Get your workspace ready', 'Connect the AI', 'Run your first agent'];
 afterEach(cleanup);
 
 test('all infrastructure phases and failures share step two, and shell counters follow it', () => {
@@ -66,4 +66,22 @@ test('unreadable status suppresses progress and current step without dropping ro
   expect(screen.queryByRole('progressbar')).toBeNull();
   expect(screen.getAllByRole('listitem')).toHaveLength(4);
   expect(document.querySelector('[aria-current="step"]')).toBeNull();
+});
+
+test('a submitted job projects the same workspace and model states onto three truthful rows', () => {
+  const view = render(<SetupProgress {...actions} job status={status('installing')} />);
+  let list = screen.getByRole('list', { name: 'Setup steps' });
+  expect(within(list).getAllByRole('listitem').map(row => row.querySelector('b')?.textContent)).toEqual(['Set up', 'Connect the AI', 'Run your job']);
+  expect(within(list).getAllByRole('listitem')[0].querySelector('[role="progressbar"]')).toBeTruthy();
+  expect(setupView(status('installing'), { job: true })).toMatchObject({ step: 1, tabLine: 'Setting up, step 1 of 3', footerLine: 'Getting your workspace ready, step 1 of 3' });
+  expect(setupView(status('ready'), { job: true })).toMatchObject({ step: 2, tabLine: 'Setting up, step 2 of 3', action: 'Connect the AI' });
+  expect(setupView(status('ready'), { job: true, model: 'connected' })).toMatchObject({ step: 3, line: 'Run your job', detail: 'The saved job has not started yet.', done: false, status: 'not-started' });
+  view.rerender(<SetupProgress {...actions} job status={status('ready')} modelState="connected" />);
+  list = screen.getByRole('list', { name: 'Setup steps' });
+  expect(within(list).getByText('Run your job', { selector: 'b' }).closest('li')?.textContent).toBe('Run your jobNot run yet');
+  expect(screen.getByText(/setup screen has not started it yet/)).toBeTruthy();
+  expect(screen.getByText(/run screen is being added separately/)).toBeTruthy();
+  expect(screen.queryByText(/\bruntime\b/i)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Open your first agent' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Read its instructions' })).toBeNull();
 });
