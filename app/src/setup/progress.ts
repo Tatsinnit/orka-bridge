@@ -69,7 +69,7 @@ export function setupView(status: SetupStatus | undefined, { checking = false, s
         const detail = { resetting: 'Resetting the AI connection…', connecting: 'Connecting the AI…', removing: 'Removing the AI sign-in…', queued: 'AI queued', idle: 'Connect the AI' }[model];
         return view(place, modelStep, detail, detail, model === 'idle' ? 'needs-you' : model === 'queued' ? 'wait' : 'busy');
       }
-      if (job) return view(place, runStep, 'Run your job', 'The saved job has not started yet.', 'wait');
+      if (job) return view(place, runStep, 'Run your job', 'The saved job is ready to run.', 'wait');
       // Test evidence can need attention after setup; only the initial automatic run is a setup stage.
       const done = !initialAutomatic;
       const tone = check === 'failed' ? 'bad' : check === 'passed' ? 'ready' : check === 'running' ? 'busy' : check === 'stale' || check === 'unknown' ? 'stale' : initialAutomatic ? 'needs-you' : 'wait';

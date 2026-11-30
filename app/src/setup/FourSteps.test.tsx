@@ -75,12 +75,11 @@ test('a submitted job projects the same workspace and model states onto three tr
   expect(within(list).getAllByRole('listitem')[0].querySelector('[role="progressbar"]')).toBeTruthy();
   expect(setupView(status('installing'), { job: true })).toMatchObject({ step: 1, tabLine: 'Setting up, step 1 of 3', footerLine: 'Getting your workspace ready, step 1 of 3' });
   expect(setupView(status('ready'), { job: true })).toMatchObject({ step: 2, tabLine: 'Setting up, step 2 of 3', action: 'Connect the AI' });
-  expect(setupView(status('ready'), { job: true, model: 'connected' })).toMatchObject({ step: 3, line: 'Run your job', detail: 'The saved job has not started yet.', done: false, status: 'not-started' });
+  expect(setupView(status('ready'), { job: true, model: 'connected' })).toMatchObject({ step: 3, line: 'Run your job', detail: 'The saved job is ready to run.', done: false, status: 'not-started' });
   view.rerender(<SetupProgress {...actions} job status={status('ready')} modelState="connected" />);
   list = screen.getByRole('list', { name: 'Setup steps' });
   expect(within(list).getByText('Run your job', { selector: 'b' }).closest('li')?.textContent).toBe('Run your jobNot run yet');
-  expect(screen.getByText(/setup screen has not started it yet/)).toBeTruthy();
-  expect(screen.getByText(/run screen is being added separately/)).toBeTruthy();
+  expect(screen.queryByText(/not started it yet|being added separately/i)).toBeNull();
   expect(screen.queryByText(/\bruntime\b/i)).toBeNull();
   expect(screen.queryByRole('button', { name: 'Open your first agent' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Read its instructions' })).toBeNull();

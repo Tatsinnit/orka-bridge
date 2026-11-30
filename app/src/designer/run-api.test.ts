@@ -35,6 +35,51 @@ test('frozen evidence contract accepts long valid source fields and optional loc
   expect(isRunSnapshot({ ...base, stage: 'done', model: 'm'.repeat(1048577) })).toBe(false);
   expect(isRunSnapshot({ ...base, report: { ...base.report, cases: [{ ...base.report.cases[0], question: 'q'.repeat(1048576), assertions: [{ ...base.report.cases[0].assertions[0], expected: 'e'.repeat(1048576) }] }] } })).toBe(true);
 });
+test('job outcome metadata is validated before the run screen renders model text', () => {
+  const job = { stage: 'review', instructions: 'Return a concise summary.', tools: ['web_fetch'], answer: 'Kept answer', used: ['web_fetch'], review: { verdict: 'done', summary: 'The answer did the job.', gaps: [] }, startedAt: 1, finishedAt: 2 };
+  expect(isRunSnapshot({ ...base, state: 'complete', report: null, error: null, cancellation: 'none', job })).toBe(true);
+  expect(isRunSnapshot({ ...base, state: 'complete', report: null, error: null, cancellation: 'none', job: { ...job, review: { ...job.review, gaps: ['Date missing'] } } })).toBe(true);
+  expect(isRunSnapshot({ ...base, state: 'running', canRun: false, report: null, error: null, cancellation: 'none', stage: 'observe', canCancel: false, documentId: SAMPLE_DOCUMENT_ID, busy: { documentId: SAMPLE_DOCUMENT_ID, name: 'Your job' }, job })).toBe(true);
+  expect(isRunSnapshot({ ...base, state: 'running', canRun: false, report: null, error: null, cancellation: 'none', stage: 'observe', canCancel: true, documentId: SAMPLE_DOCUMENT_ID, busy: { documentId: SAMPLE_DOCUMENT_ID, name: 'Your job' }, job })).toBe(false);
+  expect(isRunSnapshot({ ...base, state: 'running', canRun: false, report: null, error: null, cancellation: 'cancelled', stage: 'observe', canCancel: false, documentId: SAMPLE_DOCUMENT_ID, busy: { documentId: SAMPLE_DOCUMENT_ID, name: 'Your job' }, job: { ...job, stage: 'run', review: null } })).toBe(true);
+  expect(isRunSnapshot({ ...base, state: 'complete', canCancel: true, report: null, error: null, cancellation: 'none', job })).toBe(false);
+  expect(isRunSnapshot({ ...base, state: 'complete', report: null, error: null, cancellation: 'none', job: { ...job, startedAt: 2, finishedAt: 1 } })).toBe(true);
+  expect(isRunSnapshot({ ...base, state: 'complete', report: null, error: null, cancellation: 'none', job: { ...job, stage: 'private-stage' } })).toBe(false);
+  expect(isRunSnapshot({ ...base, state: 'complete', report: null, error: null, cancellation: 'none', job: { ...job, review: { ...job.review, verdict: 'passed' } } })).toBe(false);
+  expect(isRunSnapshot({ ...base, state: 'complete', report: null, error: 'review', job: { ...job, review: null, finishedAt: 2 } })).toBe(true);
+});
+
+test('job snapshots fail closed on malformed stages, evidence and the job display name', () => {
+  const job = { stage: 'run', instructions: 'Use the page.', tools: ['web_fetch'], answer: 'Answer', used: ['web_fetch'], review: null, startedAt: 1, finishedAt: 2 };
+  const snapshot = { ...base, state: 'complete', report: null, error: null, documentId: SAMPLE_DOCUMENT_ID, busy: null, job };
+  expect(isRunSnapshot(snapshot)).toBe(true);
+  expect(isRunSnapshot({ ...snapshot, job: { ...job, answer: 'Pairing 👩‍💻 review.' } })).toBe(true);
+  expect(isRunSnapshot({ ...snapshot, job: { ...job, answer: `Safe ${'\u202e'}Text` } })).toBe(true);
+  const invalidJobs = [
+    { ...job, stage: 'submit' },
+    { ...job, instructions: '' },
+    { ...job, tools: ['shell'] },
+    { ...job, used: ['shell', ...Array(6000).fill('web_fetch')] },
+    { ...job, answer: 'x'.repeat(1048577) },
+    { ...job, startedAt: -1 },
+    { ...job, finishedAt: 1.5 },
+    { ...job, extra: 'private' },
+    { ...job, review: { verdict: 'passed', summary: 'Passed', gaps: [] } },
+    { ...job, review: { verdict: 'done', summary: '', gaps: [] } },
+    { ...job, review: { verdict: 'partly', summary: 'Partly', gaps: Array(6).fill('Missing') } },
+    { ...job, review: { verdict: 'partly', summary: 'é'.repeat(500), gaps: [] } },
+    { ...job, answer: '\u200b\ufe0f' },
+  ];
+  for (const invalid of invalidJobs) expect(isRunSnapshot({ ...snapshot, job: invalid })).toBe(false);
+  expect(isRunSnapshot({ ...snapshot, state: 'running', canRun: false, stage: 'observe', busy: { documentId: SAMPLE_DOCUMENT_ID, name: 'Your job' } })).toBe(true);
+  expect(isRunSnapshot({ ...snapshot, canRun: false, busy: { documentId: '12345678-1234-4abc-8def-123456789abc', name: 'lowercase-agent-name' } })).toBe(true);
+  expect(isRunSnapshot({ ...snapshot, canRun: false, busy: { documentId: SAMPLE_DOCUMENT_ID, name: 'Someone private' } })).toBe(false);
+  expect(isRunSnapshot({ ...snapshot, state: 'unknown', error: 'review', cancellation: 'unconfirmed', canRun: true, job: { ...job, answer: null, finishedAt: null, review: { verdict: 'done', summary: 'Done', gaps: [] } } })).toBe(false);
+  expect(isRunSnapshot({ ...snapshot, job: { ...job, review: { verdict: 'done', summary: '   ', gaps: [] } } })).toBe(false);
+  expect(isRunSnapshot({ ...snapshot, state: 'idle', job })).toBe(false);
+  expect(isRunSnapshot({ ...base, documentId: SAMPLE_DOCUMENT_ID, busy: { documentId: '12345678-1234-4abc-8def-123456789abc', name: 'Your job' }, state: 'idle', canRun: false, report: null })).toBe(true);
+});
+
 test('native cancellation metadata does not make ordinary Run snapshots unreadable', () => {
   const metadata = { canCancel: false, canRetryCancellation: false, canCheckCancellation: false, cancellation: 'none' };
   expect(isRunSnapshot({ ...base, ...metadata })).toBe(true);
