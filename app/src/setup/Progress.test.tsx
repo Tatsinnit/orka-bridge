@@ -321,7 +321,8 @@ test('observed workspace failure and restart preserves an owned draft after a fa
   await user.click(screen.getByRole('button', { name: 'File' }));
   const editor = screen.getByRole('textbox', { name: 'Agent file' }) as HTMLTextAreaElement;
   await user.type(editor, 'Retained draft');
-  await screen.findByText('Your changes could not be saved. Your draft is still here.');
+  // Autosave tries once more before it says so.
+  await screen.findByText('Your changes could not be saved. Your draft is still here.', undefined, { timeout: 3000 });
   await user.click(screen.getByRole('button', { name: 'Clusters' }));
   await user.click(screen.getByRole('button', { name: 'Connect the AI' }));
   fail(); fireEvent.focus(window);

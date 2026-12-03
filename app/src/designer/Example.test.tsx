@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, expect, test, vi } from 'vitest';
 import { useState, type ComponentProps } from 'react';
 import ExampleView from './Example';
+import { REPO_SAVE_CONFLICT } from './agent-api';
 // Exercise the save-state boundary used by App's single status-bar label.
 function Example(props: ComponentProps<typeof ExampleView>) {
   const [state, setState] = useState('');
@@ -168,6 +169,27 @@ test('a failed commit retains the draft and retry saves the latest content', asy
   expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Keep my draft');
   fail = false; await user.click(screen.getByRole('button', { name: 'Try saving again' }));
   await screen.findByText('Saved');
+});
+test('a save that fails for a moment is tried again before the draft is called unsaved', async () => {
+  // On Windows another program can hold the file while it is replaced; the next attempt goes through.
+  const writes: string[] = [];
+  native(content => { writes.push(content); return writes.length === 1 ? Promise.reject('The agent folder could not be read or saved.') : { ...pair, agent: content }; });
+  const user = userEvent.setup(); render(<Example />);
+  await user.click(await screen.findByRole('button', { name: 'File' }));
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Typed while the file was held' } });
+  await screen.findByText('Saved', { selector: 'output' });
+  expect(writes).toEqual(['Typed while the file was held', 'Typed while the file was held']);
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+test('a file changed on disk is reported at once, never saved over by a retry', async () => {
+  const writes: string[] = [];
+  native(content => { writes.push(content); return Promise.reject('The agent file changed on disk.'); });
+  const user = userEvent.setup(); render(<Example />);
+  await user.click(await screen.findByRole('button', { name: 'File' }));
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Mine' } }); fireEvent.blur(screen.getByRole('textbox'));
+  expect((await screen.findByRole('alert')).textContent).toBe(REPO_SAVE_CONFLICT);
+  await act(() => new Promise(resolve => setTimeout(resolve, 800)));
+  expect(writes).toEqual(['Mine']);
 });
 test('preserves CRLF files while editing and does not commit switching views', async () => {
   const crlf = { ...pair, agent: pair.agent.replaceAll('\n', '\r\n') }; const saves: string[] = [];

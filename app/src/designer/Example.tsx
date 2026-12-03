@@ -2,7 +2,7 @@ import { isTauri } from '@tauri-apps/api/core';
 import { Disclosure } from '../components/Disclosure';
 import { Button } from '../components/Button';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { SAMPLE_DOCUMENT_ID, REPO_SAVE_CONFLICT, agentCall, agentInfo, storageCopy, type AgentPair, type SaveState } from './agent-api';
+import { SAMPLE_DOCUMENT_ID, REPO_SAVE_CONFLICT, agentCall, agentInfo, storageCopy, type AgentPair, type SaveState, type SourceId } from './agent-api';
 import Run from './Run';
 import { Details } from '../components/DesignSystem';
 import { DesignerTests } from '../components/DesignerTests';
@@ -21,6 +21,21 @@ import Send, { SendEntry, SendHistory } from '../clusters/Send';
 import type { SendStart } from '../clusters/use-send-settlement';
 
 export type DocumentAction = { id: number; documentId: string; action: 'open' | 'chat' | 'run' | 'send' };
+
+// A save can fail for a moment: on Windows another program reading the agent file can stop Bridge replacing it. Autosave
+// tries once more after a short pause before it says the draft wasn't saved, as Try saving again would; a failed save
+// leaves the files for the next one to reconcile. A file changed on disk is the person's to reconcile, so never retried.
+const saveRetryDelays = [300];
+async function saveAgent(content: string, documentId: string, expectedSource: SourceId | undefined, mounted: () => boolean) {
+  for (let attempt = 0; ; attempt++) {
+    try { return await agentCall('agent_save', content, documentId, expectedSource); }
+    catch (failure) {
+      if (attempt >= saveRetryDelays.length || failure instanceof Error && failure.message === REPO_SAVE_CONFLICT) throw failure;
+      await new Promise(resolve => setTimeout(resolve, saveRetryDelays[attempt]));
+      if (!mounted()) throw failure;
+    }
+  }
+}
 
 export default function Example({ sampleRevision = 0, actionRequest, onActionHandled, agentsRevision = 0, onRegistered, documentId = SAMPLE_DOCUMENT_ID, persistInitialSelection = false, openDocumentRequest = 0, newAgentRequest = 0, onNewAgentHandled, onDocument, active = true, setupPending = false, workspaceReady = true, remote = false, catalogPaused = false, catalogKey, place = { kind: 'thisComputer' }, onChooseCluster, actions, onPair, onRun, onSaveState, onStale, onSeeInOverview, startSend }: {
   actionRequest?: DocumentAction; onActionHandled?: (id: number) => void;
@@ -127,7 +142,7 @@ export default function Example({ sampleRevision = 0, actionRequest, onActionHan
       do {
         const content = latest.current;
         const expectedSource = confirmed.current?.storage === 'repo' ? confirmed.current.source : undefined;
-        const value = await agentCall('agent_save', content, boundDocument, expectedSource);
+        const value = await saveAgent(content, boundDocument, expectedSource, () => mounted.current);
         if (value.agent !== content) throw Error('Save did not confirm the current file.');
         saved.current = content; confirmed.current = value; setPair(value); onPair?.(value, boundDocument);
         // Fingerprinted replies let Run distinguish older results from unsaved edits.

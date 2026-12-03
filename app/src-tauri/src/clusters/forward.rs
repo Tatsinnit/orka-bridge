@@ -11,7 +11,7 @@ mod peer;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -112,7 +112,8 @@ pub struct OrkaStreamTransport {
     connection: Connection,
     namespace: String,
     provider: String,
-    bearer: String,
+    /// The access's own bearer: a renewal during a long Send or conversation reaches it.
+    bearer: Arc<super::bearer::Bearer>,
     creator_bearer: String,
     current: ClusterClient,
     creator: Client,
@@ -123,6 +124,43 @@ pub struct OrkaStreamTransport {
 impl OrkaStreamTransport {
     pub fn peer(&self) -> &ForwardPeer {
         &self.connection.peer
+    }
+    /// Sends with the current bearer. Orka authenticates a request before acting on it, so a
+    /// rejected bearer means nothing was done: it is renewed once and the request sent once
+    /// more, never again. An impossible renewal is reported as the rejection, and a renewed
+    /// bearer rejected again loses the access.
+    async fn authorized<T, F, Fut>(&self, send: F) -> Result<T, ErrorKind>
+    where
+        F: Fn(String) -> Fut,
+        Fut: Future<Output = Result<T, ErrorKind>>,
+    {
+        let bearer = self
+            .bearer
+            .token()
+            .await
+            .map_err(|_| ErrorKind::Authentication)?;
+        match send(bearer.clone()).await {
+            Err(ErrorKind::Authentication) => {
+                let renewed = self
+                    .bearer
+                    .rejected(&bearer)
+                    .await
+                    .map_err(|_| ErrorKind::Authentication)?;
+                let retried = send(renewed.clone()).await;
+                if matches!(retried, Err(ErrorKind::Authentication)) {
+                    self.bearer.rejected_again(&renewed).await;
+                }
+                retried
+            }
+            other => other,
+        }
+    }
+    /// What a reply sent with `bearer` must not carry: that bearer, the creator's credential, and
+    /// every token of this access the server may still accept, a renewed one's predecessor too.
+    fn guarded(&self, bearer: &str) -> Vec<String> {
+        let mut known = vec![bearer.to_owned(), self.creator_bearer.clone()];
+        known.extend(self.bearer.echo_guard());
+        known
     }
 }
 impl RemoteAccess {
@@ -219,18 +257,28 @@ impl RunTransport for OrkaStreamTransport {
                     _ => ErrorKind::Identity,
                 });
             }
-            self.connection
-                .request(
-                    &format!("tasks/{name}/cancel"),
-                    &self.namespace,
-                    &self.bearer,
-                    &[&self.bearer, &self.creator_bearer],
-                    None,
-                    Some(&serde_json::json!({"uid":uid})),
-                    deadline,
-                    false,
-                )
-                .await
+            let path = format!("tasks/{name}/cancel");
+            let body = serde_json::json!({"uid":uid});
+            self.authorized(|bearer| {
+                let (path, body) = (&path, &body);
+                async move {
+                    let guarded = self.guarded(&bearer);
+                    let known: Vec<&str> = guarded.iter().map(String::as_str).collect();
+                    self.connection
+                        .request(
+                            path,
+                            &self.namespace,
+                            &bearer,
+                            &known,
+                            None,
+                            Some(body),
+                            deadline,
+                            false,
+                        )
+                        .await
+                }
+            })
+            .await
         })
     }
     fn update_agent<'a>(
@@ -283,18 +331,26 @@ impl RunTransport for OrkaStreamTransport {
                 }
             }
             let after = after.map(|a| a.to_string());
-            self.connection
-                .request(
-                    path,
-                    &self.namespace,
-                    &self.bearer,
-                    &[&self.bearer, &self.creator_bearer],
-                    after.as_deref(),
-                    body,
-                    deadline,
-                    false,
-                )
-                .await
+            self.authorized(|bearer| {
+                let after = after.as_deref();
+                async move {
+                    let guarded = self.guarded(&bearer);
+                    let known: Vec<&str> = guarded.iter().map(String::as_str).collect();
+                    self.connection
+                        .request(
+                            path,
+                            &self.namespace,
+                            &bearer,
+                            &known,
+                            after,
+                            body,
+                            deadline,
+                            false,
+                        )
+                        .await
+                }
+            })
+            .await
         })
     }
 }
@@ -466,10 +522,9 @@ impl Connection {
                 .map_err(|_| ErrorKind::Transport)?;
             let status = response.status().as_u16();
             let cancel = body.is_some() && path.ends_with("/cancel");
-            match status {
-                401 if !cancel => return Err(ErrorKind::Authentication),
-                403 if !cancel => return Err(ErrorKind::Permission),
-                _ => {}
+            // A 401's bounded body is read so the lease survives for one renewed retry.
+            if status == 403 && !cancel {
+                return Err(ErrorKind::Permission);
             }
             if response
                 .headers()
@@ -678,5 +733,90 @@ mod tests {
         assert!(exited.load(Ordering::SeqCst));
         assert!(connection.drivers.lock().unwrap().http.is_none());
         assert!(connection.sender.lock().await.is_none());
+    }
+    // Orka authenticates a request before acting on it: a renewed bearer rejected at once means
+    // no renewal can help, so the access is lost and nothing is sent a third time.
+    #[tokio::test(start_paused = true)]
+    async fn a_renewed_bearer_rejected_again_loses_the_access_without_another_send() {
+        use super::super::bearer::{Bearer, Mint, MintFuture, Minted};
+        /// Mints the renewed token, as TokenRequest would for the confirmed account.
+        struct Renew;
+        impl Mint for Renew {
+            fn mint(&self) -> MintFuture<'_> {
+                Box::pin(async {
+                    Ok(Minted {
+                        token: "renewed-fixture-token".into(),
+                        expires: Instant::now() + Duration::from_secs(600),
+                    })
+                })
+            }
+        }
+        let bearer = Arc::new(Bearer::minted(
+            Minted {
+                token: "first-fixture-token".into(),
+                expires: Instant::now() + Duration::from_secs(600),
+            },
+            Arc::new(Renew),
+        ));
+        let transport = OrkaStreamTransport {
+            connection: Connection {
+                peer: ForwardPeer {
+                    pod_name: "fixture".into(),
+                    pod_namespace: "fixture".into(),
+                    pod_uid: "fixture".into(),
+                    port: 80,
+                },
+                sender: AsyncMutex::new(None),
+                drivers: Mutex::new(Drivers {
+                    forward: None,
+                    http: None,
+                }),
+                closing: AsyncMutex::new(None),
+                closed: AtomicBool::new(false),
+            },
+            namespace: "agents".into(),
+            provider: String::new(),
+            bearer: bearer.clone(),
+            creator_bearer: "fixture-creator".into(),
+            current: ClusterClient::new(kube::config::Kubeconfig::default(), Arc::new(PodOrkaRead)),
+            creator: Client::try_from(kube::Config::new("https://127.0.0.1:1".parse().unwrap()))
+                .unwrap(),
+            binding: TargetBinding {
+                cluster_identity: "fixture-cluster".into(),
+                context_id: ContextId(Uuid::new_v4()),
+                context_name: "test".into(),
+                server_address: "https://127.0.0.1:1".into(),
+                service_name: "orka".into(),
+                service_namespace: "control".into(),
+                service_uid: "svc".into(),
+                deployment_name: "orka".into(),
+                deployment_namespace: "control".into(),
+                deployment_uid: "dep".into(),
+                watched_namespace: "agents".into(),
+                image: "fixture-image".into(),
+                api_port: 8080,
+            },
+            read_only: true,
+            cancel_only: false,
+        };
+        let sent = Mutex::new(Vec::new());
+        let send = |bearer: String| {
+            sent.lock().unwrap().push(bearer);
+            async { Err::<(), _>(ErrorKind::Authentication) }
+        };
+        assert_eq!(
+            transport.authorized(send).await,
+            Err(ErrorKind::Authentication)
+        );
+        assert_eq!(
+            *sent.lock().unwrap(),
+            ["first-fixture-token", "renewed-fixture-token"]
+        );
+        assert!(bearer.lost(), "lost at once, not on the next request");
+        assert_eq!(
+            transport.authorized(send).await,
+            Err(ErrorKind::Authentication)
+        );
+        assert_eq!(sent.lock().unwrap().len(), 2);
     }
 }

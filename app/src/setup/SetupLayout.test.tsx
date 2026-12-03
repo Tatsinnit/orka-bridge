@@ -13,7 +13,7 @@ test('download shows Meet beside progress and the AI choice inside step 3, with 
     if (command === 'setup_status') return { selected: 'localVm', localVm: 'installing', model: 'locked', modelSupported: true };
     if (command === 'setup_example') return { agent: '---\nname: web-reader\ndescription: Reads a page\n---\nFetch a page.', tests: '' };
     if (command === 'setup_requirements') return null;
-    if (command === 'cluster_places') return { places: [], persistenceState: 'complete', selectedKey: null };
+    if (command === 'cluster_places') return { places: [], persistenceState: 'complete', accessLost: false, selectedKey: null };
     throw Error(command);
   });
   render(<Setup onOpenExample={() => {}} />);

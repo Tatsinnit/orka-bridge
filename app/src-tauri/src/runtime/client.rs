@@ -52,6 +52,10 @@ impl VmClient {
         client.run_cleanup = hello.run_cleanup;
         Ok(client)
     }
+    /// The serving channel is gone; nothing more can be sent until the workspace restarts.
+    pub fn closed(&self) -> bool {
+        self.channel.is_none()
+    }
     pub fn cleanup_run_agent(&mut self, uid: &str) -> io::Result<CleanupRunReply> {
         if !self.run_cleanup {
             return Err(io::ErrorKind::Unsupported.into());

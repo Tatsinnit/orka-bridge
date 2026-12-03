@@ -151,9 +151,10 @@ test('creation failure keeps the name, previous document and safe error for retr
 });
 
 test('New agent waits for the current save and keeps failed draft visible until retry', async () => {
-  let reject!: (reason: Error) => void; let saved = false;
+  let reject!: (reason: Error) => void; let saved = false; let held = false;
   native((command, args) => {
-    if (command === 'agent_save') return saved ? { ...pair, agent: args.content } : new Promise((_resolve, fail) => { reject = fail; });
+    // The first save waits to be failed; autosave's own second attempt then fails at once.
+    if (command === 'agent_save') return saved ? { ...pair, agent: args.content } : held ? Promise.reject(Error('disk full')) : new Promise((_resolve, fail) => { held = true; reject = fail; });
   });
   const user = userEvent.setup(); render(<Example />);
   const editor = await screen.findByRole('textbox', { name: 'Instructions' }) as HTMLTextAreaElement;

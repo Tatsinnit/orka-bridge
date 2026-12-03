@@ -1,3 +1,4 @@
+pub(crate) mod bearer;
 pub mod catalog;
 mod client;
 mod credentials;

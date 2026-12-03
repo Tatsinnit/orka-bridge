@@ -20,7 +20,7 @@ function deferred<T>() { let resolve!: (value: T) => void; const promise = new P
 function native() {
   vi.stubGlobal('isTauri', true);
   const sim = { status: { selected: null as 'localVm' | null, localVm: 'idle', model: 'locked', modelSupported: true },
-    snapshot: { places: [primary, secondary] as Place[], selectedKey: primary.key as string | null, persistenceState: 'complete' }, unavailable: false };
+    snapshot: { places: [primary, secondary] as Place[], selectedKey: primary.key as string | null, persistenceState: 'complete', accessLost: false }, unavailable: false };
   const ipc = vi.fn((command: string): unknown => {
     if (command === 'workspace_upgrade_status') return noUpgrade;
     if (command === 'setup_status') return sim.status;
@@ -291,7 +291,7 @@ test('hidden snapshot replies are fenced and returning to Clusters reads a new p
   const view = render(<Setup onOpenExample={() => {}} />);
   await waitFor(() => expect(reads).toBe(1));
   view.rerender(<Setup active={false} onOpenExample={() => {}} />);
-  await act(async () => pending.resolve({ places: [primary], selectedKey: primary.key, persistenceState: 'complete' }));
+  await act(async () => pending.resolve({ places: [primary], selectedKey: primary.key, persistenceState: 'complete', accessLost: false }));
   expect(screen.queryByRole('region', { name: 'team-dev' })).toBeNull();
   expect(reads).toBe(1);
   view.rerender(<Setup active onOpenExample={() => {}} />);

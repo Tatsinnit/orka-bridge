@@ -44,6 +44,8 @@ pub struct ClusterPlaceSnapshot {
     pub places: Vec<crate::overview_places::Place>,
     pub selected_key: Option<String>,
     pub persistence_state: &'static str,
+    /// The selected place's access can no longer authenticate: it needs reconnecting.
+    pub access_lost: bool,
 }
 impl From<AccessOutcome> for AccessView {
     fn from(outcome: AccessOutcome) -> Self {
@@ -193,16 +195,18 @@ impl ClusterSession {
     /// A display-only snapshot: never reads kubeconfig, refreshes inventory or renews access.
     pub fn places(&self) -> ClusterPlaceSnapshot {
         // Do not hold the admission lock while reading the independent inventory.
-        let binding = self
+        let selected = self
             .4
             .lock()
             .unwrap()
             .as_ref()
-            .map(|(_, access)| access.binding().clone());
+            .map(|(_, access)| (access.binding().clone(), access.lost()));
         ClusterPlaceSnapshot {
             places: self.6.snapshot(),
             persistence_state: self.6.persistence_state(),
-            selected_key: binding.map(|binding| crate::overview_places::Place::new(binding).key),
+            access_lost: selected.as_ref().is_some_and(|(_, lost)| *lost),
+            selected_key: selected
+                .map(|(binding, _)| crate::overview_places::Place::new(binding).key),
         }
     }
     /// Memory-only lookup; the caller rechecks a fresh kubeconfig before writing.
@@ -214,6 +218,10 @@ impl ClusterSession {
             .as_ref()
             .and_then(|(id, access)| (id.0.to_string() == target).then(|| access.clone()));
         (access, self.1.clone())
+    }
+    /// The place in use and its current target handle, from memory only.
+    pub(crate) fn selected(&self) -> Option<(TargetId, Arc<RemoteAccess>)> {
+        self.4.lock().unwrap().clone()
     }
     pub(crate) fn history_access(&self) -> SendAccess {
         (
@@ -271,22 +279,66 @@ impl ClusterSession {
             .contexts()
             .map_err(|_| UNKNOWN_CONFIGURATION)
     }
-    /// Rereads configuration offline, queued behind any discovery or Use. Old IDs and
-    /// access are invalid even if the read fails; a running Send keeps its frozen access.
+    /// Rereads configuration offline, queued behind any discovery or Use. A context whose own
+    /// kubeconfig entry, and the trust it names, are unchanged keeps its IDs and confirmed
+    /// access; every other ID and access is invalid, as all are if the read fails. A running
+    /// Send keeps its frozen access.
     pub async fn reload(&self) -> Result<Vec<ContextView>, ClusterFailure> {
         let mut session = self.0.lock().await;
-        *session = Session::default();
-        self.6.invalidate(None);
-        *self.4.lock().unwrap() = None;
+        self.reread(&mut session).await?;
         session
-            .client(self)
-            .await?
+            .client
+            .as_ref()
+            .ok_or(UNKNOWN_CONFIGURATION)?
             .contexts()
             .map_err(|_| UNKNOWN_CONFIGURATION)
     }
+    async fn reread(&self, session: &mut Session) -> Result<(), ClusterFailure> {
+        let old = session.client.take();
+        let read = session.client(self).await;
+        let client = match read {
+            Ok(client) => client,
+            Err(failure) => {
+                self.6.invalidate(None);
+                *self.4.lock().unwrap() = None;
+                return Err(failure);
+            }
+        };
+        match &old {
+            Some(old) => client.adopt_unchanged(old).await,
+            None => {
+                self.6.invalidate(None);
+                *self.4.lock().unwrap() = None;
+                return Ok(());
+            }
+        }
+        // Access is kept only while its destination still resolves the same, trust included.
+        let selected = self
+            .4
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, a)| a.binding().clone());
+        let mut moved = Vec::new();
+        for binding in self.6.access_bindings().into_iter().chain(selected) {
+            if !client.same_destination(&binding).await {
+                moved.push(binding);
+            }
+        }
+        let keeps = |binding: &TargetBinding| client.keeps(binding) && !moved.contains(binding);
+        self.6.retain_access(keeps);
+        let mut selected = self.4.lock().unwrap();
+        if selected
+            .as_ref()
+            .is_some_and(|(_, access)| !keeps(access.binding()))
+        {
+            *selected = None;
+        }
+        Ok(())
+    }
+    /// Browsing another context never retires the access already in use.
     pub async fn discover(&self, context_id: &str) -> Result<Vec<TargetView>, ClusterFailure> {
         let mut session = self.0.lock().await;
-        *self.4.lock().unwrap() = None;
         let client = session.client(self).await?;
         let context = client
             .contexts()
@@ -315,9 +367,10 @@ impl ClusterSession {
     pub async fn reconnect(&self, key: &str) -> Result<TargetView, ClusterFailure> {
         let mut session = self.0.lock().await;
         let saved = self.6.get(key).ok_or(UNKNOWN_CONFIGURATION)?;
-        *self.4.lock().unwrap() = None;
-        *session = Session::default();
-        let client = session.client(self).await?;
+        // Rechecking a remembered place rereads kubeconfig, keeping the place in use unless
+        // its own context changed; only Use replaces it.
+        self.reread(&mut session).await?;
+        let client = session.client.as_mut().ok_or(UNKNOWN_CONFIGURATION)?;
         let contexts: Vec<_> = client
             .contexts()
             .map_err(|_| UNKNOWN_CONFIGURATION)?
@@ -426,12 +479,159 @@ impl ClusterSession {
                     failure: None,
                 };
                 let access = Arc::new(access);
+                bearer::keep_renewed(&access.bearer);
                 self.6.remember(access.clone());
                 *self.4.lock().unwrap() = id.map(|id| (id, access));
                 view
             }
             Err(outcome) => outcome.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod browsing_tests {
+    use super::*;
+
+    fn kubeconfig(server_a: &str, ca: &std::path::Path) -> Kubeconfig {
+        Kubeconfig::from_yaml(&format!(
+            "apiVersion: v1\nkind: Config\ncurrent-context: a\nclusters:\n- name: a\n  cluster:\n    server: {server_a}\n    certificate-authority: {}\n- name: b\n  cluster:\n    server: http://127.0.0.1:2\nusers:\n- name: u\n  user:\n    token: fixture\ncontexts:\n- name: a\n  context:\n    cluster: a\n    user: u\n- name: b\n  context:\n    cluster: b\n    user: u\n",
+            ca.display()
+        ))
+        .unwrap()
+    }
+    fn ca() -> String {
+        use base64::Engine;
+        let cert = rcgen::generate_simple_self_signed(vec!["fixture.invalid".into()]).unwrap();
+        format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            base64::engine::general_purpose::STANDARD.encode(cert.cert.der())
+        )
+    }
+    fn binding(context: &ContextView, identity: &str) -> TargetBinding {
+        TargetBinding {
+            cluster_identity: identity.into(),
+            context_id: context.id,
+            context_name: context.name.clone(),
+            server_address: "https://127.0.0.1:1/".into(),
+            service_name: "orka".into(),
+            service_namespace: "control".into(),
+            service_uid: "service".into(),
+            deployment_name: "controller".into(),
+            deployment_namespace: "control".into(),
+            deployment_uid: "deployment".into(),
+            watched_namespace: "agents".into(),
+            image: "orka:fixture".into(),
+            api_port: 8080,
+        }
+    }
+
+    struct Browsing {
+        _dir: tempfile::TempDir,
+        ca: std::path::PathBuf,
+        current: Arc<std::sync::Mutex<Kubeconfig>>,
+        owner: ClusterSession,
+        a: ContextView,
+        b: ContextView,
+        target: TargetId,
+        key: String,
+    }
+    /// A session using context `a`, whose cluster trusts a CA file, as a confirmed Use leaves it.
+    async fn browsing() -> Browsing {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, ca()).unwrap();
+        let config = kubeconfig("https://127.0.0.1:1", &ca_path);
+        let identity = super::super::destination::fingerprint(
+            &super::super::credentials::selected_config(&config, "a", "binding-only")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let current = Arc::new(std::sync::Mutex::new(config.clone()));
+        let reader: KubeconfigReader = {
+            let current = current.clone();
+            Arc::new(move || Ok(current.lock().unwrap().clone()))
+        };
+        let client = ClusterClient::new(config, Arc::new(PodOrkaRead));
+        let owner = ClusterSession::with_reader(client, reader);
+        let contexts = owner.contexts().await.unwrap();
+        let a = contexts.iter().find(|c| c.name == "a").unwrap().clone();
+        let b = contexts.iter().find(|c| c.name == "b").unwrap().clone();
+        let target = TargetId(Uuid::new_v4());
+        let bound = binding(&a, &identity);
+        let access = Arc::new(RemoteAccess::fixture(bound.clone(), Arc::new(PodOrkaRead)));
+        owner
+            .0
+            .lock()
+            .await
+            .client
+            .as_mut()
+            .unwrap()
+            .targets
+            .insert(target, bound.clone());
+        owner.6.remember(access.clone());
+        *owner.4.lock().unwrap() = Some((target, access));
+        let key = crate::overview_places::Place::new(bound).key;
+        Browsing {
+            _dir: dir,
+            ca: ca_path,
+            current,
+            owner,
+            a,
+            b,
+            target,
+            key,
+        }
+    }
+
+    #[tokio::test]
+    async fn browsing_and_reloading_keep_the_place_in_use_until_its_context_changes() {
+        let Browsing {
+            _dir: _keep,
+            ca: ca_path,
+            current,
+            owner,
+            a,
+            b,
+            target,
+            key,
+            ..
+        } = browsing().await;
+        // Discovering another context (here unreachable) only browses.
+        let _ = owner.discover(&b.id.0.to_string()).await;
+        assert_eq!(owner.places().selected_key.as_deref(), Some(key.as_str()));
+        // An unchanged reload keeps ids, discovered targets and the confirmed access.
+        let reloaded = owner.reload().await.unwrap();
+        assert!(reloaded.iter().any(|c| c.id == a.id && c.name == "a"));
+        assert_eq!(owner.places().selected_key.as_deref(), Some(key.as_str()));
+        assert!(owner.send_access(&target.0.to_string()).0.is_some());
+        // Changing that context's own entry retires its access and ids.
+        *current.lock().unwrap() = kubeconfig("https://127.0.0.1:3", &ca_path);
+        let reloaded = owner.reload().await.unwrap();
+        assert!(reloaded.iter().all(|c| c.id != a.id));
+        assert!(owner.places().selected_key.is_none());
+        assert!(owner.send_access(&target.0.to_string()).0.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_ca_file_replaced_at_the_same_path_retires_the_place_on_reload() {
+        let Browsing {
+            _dir: _keep,
+            ca: ca_path,
+            owner,
+            a,
+            target,
+            key,
+            ..
+        } = browsing().await;
+        // The kubeconfig entry is unchanged; the trust it names is not.
+        std::fs::write(&ca_path, ca()).unwrap();
+        let reloaded = owner.reload().await.unwrap();
+        assert!(reloaded.iter().all(|c| c.id != a.id));
+        assert!(owner.places().selected_key.is_none());
+        assert!(owner.send_access(&target.0.to_string()).0.is_none());
+        assert!(owner.6.connected_access(&key).is_none());
     }
 }
 

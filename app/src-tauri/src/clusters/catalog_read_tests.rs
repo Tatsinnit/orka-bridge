@@ -33,9 +33,11 @@ fn access(read: Arc<Read>) -> RemoteAccess {
     RemoteAccess {
         creator: Client::try_from(kube::Config::new("https://127.0.0.1:1".parse().unwrap()))
             .unwrap(),
-        bearer: "fixture-bearer".into(),
+        bearer: Arc::new(crate::clusters::bearer::Bearer::fixed(
+            "fixture-bearer".into(),
+            None,
+        )),
         creator_bearer: "fixture-creator".into(),
-        expiry: None,
         binding: TargetBinding {
             cluster_identity: "fixture-cluster".into(),
             context_id: ContextId(Uuid::new_v4()),
@@ -156,4 +158,70 @@ async fn catalog_command_rejects_unconfirmed_ids_without_reading_configuration()
         .catalog(&Uuid::new_v4().to_string(), &Uuid::new_v4().to_string())
         .await
         .is_err());
+}
+/// Mints the renewed token, as TokenRequest would for the confirmed account.
+struct Renew;
+impl Mint for Renew {
+    fn mint(&self) -> MintFuture<'_> {
+        Box::pin(async {
+            Ok(Minted {
+                token: "renewed-fixture-token".into(),
+                expires: Instant::now() + Duration::from_secs(600),
+            })
+        })
+    }
+}
+// A renewal comes before the replaced token's expiry, and the server still accepts it until then:
+// a reply that echoes it is refused like one that echoes the token sent.
+#[tokio::test(start_paused = true)]
+async fn a_reply_echoing_the_token_a_renewal_replaced_is_refused() {
+    let read = Arc::new(Read {
+        pages: vec![Ok(
+            json!({"items":[],"metadata":{},"status":{"answer":"first-fixture-token"}}),
+        )],
+        calls: Mutex::new(0),
+    });
+    let mut access = access(read.clone());
+    access.bearer = Arc::new(Bearer::minted(
+        Minted {
+            token: "first-fixture-token".into(),
+            expires: Instant::now() + Duration::from_secs(600),
+        },
+        Arc::new(Renew),
+    ));
+    // Past the renewal point, before the first token's expiry.
+    tokio::time::advance(Duration::from_secs(500)).await;
+    let reply = access.read_via(&*read, OrkaResource::Agents, None).await;
+    assert_eq!(access.bearer.peek(), "renewed-fixture-token");
+    assert!(reply.is_err(), "{reply:?}");
+}
+// Orka authenticates a read before answering it: a renewed token rejected at once means no
+// renewal can help, so the access shows as lost at once and is not read with again.
+#[tokio::test(start_paused = true)]
+async fn a_renewed_token_rejected_again_loses_the_access_without_another_read() {
+    let rejected = OrkaResource::Agents
+        .check()
+        .fail(CheckResult::AuthenticationRejected);
+    let read = Arc::new(Read {
+        pages: vec![Err(rejected)],
+        calls: Mutex::new(0),
+    });
+    let mut access = access(read.clone());
+    access.bearer = Arc::new(Bearer::minted(
+        Minted {
+            token: "first-fixture-token".into(),
+            expires: Instant::now() + Duration::from_secs(600),
+        },
+        Arc::new(Renew),
+    ));
+    let reply = access.read_via(&*read, OrkaResource::Agents, None).await;
+    assert!(reply.is_err(), "{reply:?}");
+    assert_eq!(access.bearer.peek(), "renewed-fixture-token");
+    assert_eq!(*read.calls.lock().unwrap(), 2);
+    assert!(access.bearer.lost(), "lost at once, not on the next read");
+    assert!(access
+        .read_via(&*read, OrkaResource::Agents, None)
+        .await
+        .is_err());
+    assert_eq!(*read.calls.lock().unwrap(), 2);
 }
