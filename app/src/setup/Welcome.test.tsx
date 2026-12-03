@@ -228,6 +228,95 @@ test('a delayed initial status cannot flash welcome over an existing workspace',
   expect(screen.queryByRole('button', { name: 'Start with an example' })).toBeNull();
 });
 
+// Launch: Welcome whenever nothing is set up; Home once something is.
+const team = { key: 'binding-primary', context: 'team-dev', namespace: 'agents', service: 'control / orka', stale: false, observedAt: 1700000000000, agents: [] };
+function launch(status: object, places: object[] = [], upgrade: () => unknown = () => noUpgrade) {
+  vi.stubGlobal('isTauri', true);
+  const ipc = vi.fn((command: string) => {
+    if (command === 'workspace_upgrade_status') return upgrade();
+    if (command === 'setup_status') return status;
+    if (command === 'setup_requirements') return requirements;
+    if (command === 'cluster_places') return { places, selectedKey: null, persistenceState: 'complete', accessLost: false };
+    if (command === 'overview_places') return { places, historyState: 'complete', unobserved: [] };
+    return Promise.reject({ kind: 'unavailable' });
+  });
+  mockIPC(ipc);
+  return ipc;
+}
+const current = () => document.querySelector('.page-tab[aria-current="page"]')?.getAttribute('aria-label');
+
+test('a computer that dismissed Welcome before but set nothing up opens on Welcome again', async () => {
+  localStorage.setItem(preference, '1'); launch(unselected); render(<App />);
+  expect(await screen.findByRole('heading', { name: headline })).toBeTruthy();
+  expect(screen.getByRole('textbox', { name: headline })).toBeTruthy();
+  expect(current()).toBe('Clusters');
+  expect(await within(screen.getByRole('navigation')).findByText('Start here')).toBeTruthy();
+  expect(within(screen.getByRole('contentinfo')).getByText('Nothing is set up yet')).toBeTruthy();
+});
+
+test.each(['Start with an example'])('%s dismisses Welcome for the rest of the run', async name => {
+  localStorage.setItem(preference, '1'); launch(unselected); const user = userEvent.setup(); render(<App />);
+  await user.click(await screen.findByRole('button', { name }));
+  await user.click(screen.getByRole('button', { name: 'Overview' }));
+  await user.click(screen.getByRole('button', { name: 'Clusters' }));
+  if (name !== 'Start with an example') await user.click(await screen.findByRole('button', { name: 'Back to clusters' }));
+  expect(await screen.findByRole('button', { name: 'Set up' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Start with an example' })).toBeNull();
+  expect(localStorage.getItem(preference)).toBe('1');
+});
+
+test('an unreadable cluster list falls back to the stored dismissal', async () => {
+  localStorage.setItem(preference, '1'); native(); render(<App />);
+  expect(await screen.findByRole('button', { name: 'Set up' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Start with an example' })).toBeNull();
+  expect(current()).toBe('Clusters');
+});
+
+test('a finished workspace opens on Home without first showing the Clusters list', async () => {
+  let finish!: (value: unknown) => void;
+  const upgrade = new Promise(resolve => { finish = resolve; });
+  localStorage.setItem('bridge.firstTest.v1', 'attempted');
+  launch({ selected: 'localVm', localVm: 'ready', model: 'available' }, [], () => upgrade); render(<App />);
+  await waitFor(() => expect(screen.getByRole('contentinfo').textContent).toContain('Checking the workspace…'));
+  expect(screen.getByText('Checking the workspace…', { selector: 'main p' })).toBeTruthy();
+  expect(screen.queryByRole('region', { name: 'This computer' })).toBeNull();
+  finish(noUpgrade);
+  expect(await screen.findByRole('region', { name: 'What do you want done?' })).toBeTruthy();
+  expect(current()).toBe('Home');
+  expect(screen.queryByRole('button', { name: 'Start with an example' })).toBeNull();
+});
+
+test('a remembered cluster without a local workspace opens on Home, even with fresh storage', async () => {
+  launch(unselected, [team]); render(<App />);
+  expect(await screen.findByRole('region', { name: 'What do you want done?' })).toBeTruthy();
+  expect(current()).toBe('Home');
+  expect(screen.queryByRole('button', { name: 'Start with an example' })).toBeNull();
+});
+
+test.each([
+  ['setup in progress', { selected: 'localVm', localVm: 'starting', model: 'locked' }, 'attempted', noUpgrade],
+  ['the first test still pending', { selected: 'localVm', localVm: 'ready', model: 'available' }, 'pending', noUpgrade],
+  ['a workspace update', { selected: 'localVm', localVm: 'ready', model: 'available', workspaceReplaced: true }, 'attempted', { ...noUpgrade, state: 'incomplete' }],
+])('%s still opens on Clusters', async (_, status, firstTest, upgrade) => {
+  localStorage.setItem(preference, '1'); localStorage.setItem('bridge.firstTest.v1', firstTest);
+  launch(status, [team], () => upgrade); render(<App />);
+  await waitFor(() => expect(screen.queryByText('Checking the workspace…', { selector: 'main p' })).toBeNull());
+  await new Promise(resolve => setTimeout(resolve, 50));
+  expect(current()).toBe('Clusters');
+  expect(screen.queryByRole('button', { name: 'Start with an example' })).toBeNull();
+});
+
+test('a page chosen before the launch reads finish is kept', async () => {
+  let finish!: (value: unknown) => void;
+  const upgrade = new Promise(resolve => { finish = resolve; });
+  localStorage.setItem('bridge.firstTest.v1', 'attempted');
+  launch({ selected: 'localVm', localVm: 'ready', model: 'available' }, [], () => upgrade); const user = userEvent.setup(); render(<App />);
+  await user.click(screen.getByRole('button', { name: 'Overview' }));
+  finish(noUpgrade);
+  await waitFor(() => expect(screen.getByRole('contentinfo').textContent).not.toContain('Checking the workspace…'));
+  expect(current()).toBe('Overview');
+});
+
 const measuredMac = { memoryBytes: 6442450944, stateDiskBytes: 34359738368, downloadBytes: 2380070756, setupDiskBytes: 6997696512, freeDiskBytes: 24257590349, readySeconds: 134 };
 test('a measured image shows its setup time on Welcome and its free and kept disk on the choice', async () => {
   native(unselected, measuredMac); render(<App />);
@@ -254,6 +343,9 @@ test('job intake saves native intent before setup and restores it without the re
   const journey = screen.getByRole('list', { name: 'What happens next' });
   expect(within(journey).getByText('Your connected AI starts it and reviews the result.')).toBeTruthy();
   expect(journey.textContent).not.toMatch(/\bruntime\b/i);
+  // The guided first run keeps its own chrome: the steps in the title bar and no sidebar.
+  expect(document.querySelector('.app-shell')?.classList.contains('guided')).toBe(true);
+  expect(within(screen.getByRole('list', { name: 'Setup progress' })).getByText('Try it')).toBeTruthy();
   const field = screen.getByRole('textbox', { name: headline });
   const submit = screen.getByRole('button', { name: 'Save job and set up' });
   expect(submit.matches(':disabled')).toBe(true);
@@ -262,6 +354,8 @@ test('job intake saves native intent before setup and restores it without the re
   const heading = await screen.findByRole('heading', { name: 'Getting your workspace ready' });
   expect(document.activeElement).toBe(heading);
   expect(screen.getByText('Summarize the release notes')).toBeTruthy();
+  // With a job saved, the last guided step is that job.
+  expect(within(screen.getByRole('list', { name: 'Setup progress' })).getByText('Run your job')).toBeTruthy();
   expect(localStorage.getItem(preference)).toBe('1');
   expect(ipc.mock.calls.some(([command]) => command === 'setup_select_local')).toBe(false);
   localStorage.clear(); first.unmount(); render(<App />);
@@ -295,7 +389,8 @@ test('job setup keeps preflight authoritative and never arms the bundled first t
   await waitFor(() => expect(next.matches(':disabled')).toBe(false));
   expect(localStorage.getItem('bridge.firstTest.v1')).toBeNull();
   await user.click(next);
-  await screen.findByRole('region', { name: 'Workspace setup' });
+  const steps = await screen.findByRole('list', { name: 'Setup steps' });
+  expect(within(steps).getAllByRole('listitem').map(row => row.querySelector('b')?.textContent)).toEqual(['Set up', 'Connect the AI', 'Run your job']);
   expect(within(screen.getByRole('navigation')).getByText('Setting up, step 1 of 3')).toBeTruthy();
   expect(screen.queryByRole('region', { name: 'Meet your first agent' })).toBeNull();
   expect(localStorage.getItem('bridge.firstTest.v1')).toBeNull();
@@ -481,6 +576,40 @@ test('finishing Connect off Clusters keeps navigation visible until the job scre
   await user.click(screen.getByRole('button', { name: 'Clusters' }));
   expect(await screen.findByRole('heading', { level: 1, name: job.prompt })).toBeTruthy();
   expect(starts).toBe(1);
+});
+
+// The guided first run's title bar already counts Set up, Connect AI and Run your job, so the run screen doesn't repeat
+// them; its result marks the last step done, and Back to workspace moves on from the first run with all of Bridge shown.
+test('in the guided first run the job run screen leaves its steps to the title bar, and Back to workspace ends guidance', async () => {
+  localStorage.setItem(preference, '1'); localStorage.setItem('bridge.firstRun.v1', 'active');
+  const job = { id: jobId, prompt: 'Summarize the release notes', phase: 'setup' };
+  const ipc = native({ selected: 'localVm', localVm: 'ready', model: 'available', firstJob: job });
+  const idle = { documentId: jobId, busy: null, state: 'idle', canRun: true, canCancel: false, canRetryCancellation: false, canCheckCancellation: false, cancellation: 'none', modelConnected: true, source: null, stage: null, model: null, report: null, acknowledged: [], pending: null, error: null };
+  const running = { ...idle, state: 'running', canRun: false, canCancel: true, busy: { documentId: jobId, name: 'Your job' }, stage: 'model', model: 'gpt-5.6-terra', job: { stage: 'draft', instructions: null, tools: [], answer: null, used: [], review: null, startedAt: 1, finishedAt: null } };
+  const finished = { ...idle, state: 'complete', stage: 'done', model: 'gpt-5.6-terra', job: { stage: 'review', instructions: 'Read the release notes.', tools: [], answer: 'The release adds saved jobs.', used: [], review: { verdict: 'done', summary: 'The job is done.', gaps: [] }, startedAt: 1, finishedAt: 2 } };
+  let snapshot: object = idle;
+  mockIPC((command, args) => {
+    if (command === 'agent_run_status') return snapshot;
+    if (command === 'job_run_start') { snapshot = running; return running; }
+    return ipc(command, args);
+  });
+  const user = userEvent.setup(); render(<App />);
+  await user.click(await screen.findByRole('button', { name: 'Connect the AI' }));
+  expect(await screen.findByRole('heading', { level: 1, name: job.prompt })).toBeTruthy();
+  const shell = document.querySelector('.app-shell')!;
+  expect(shell.classList.contains('guided')).toBe(true);
+  const titleSteps = screen.getByRole('list', { name: 'Setup progress' });
+  expect(within(titleSteps).getAllByRole('listitem').map(step => step.textContent)).toEqual(['Set up, done', 'Connect AI, done', '3Run your job']);
+  expect(screen.queryByRole('list', { name: 'Job progress' })).toBeNull();
+  snapshot = finished;
+  expect(await screen.findByRole('heading', { level: 1, name: 'Done.' }, { timeout: 2000 })).toBeTruthy();
+  await waitFor(() => expect(within(titleSteps).getAllByRole('listitem').map(step => step.textContent)).toEqual(['Set up, done', 'Connect AI, done', 'Run your job, done']));
+  await user.click(screen.getByRole('button', { name: 'Back to workspace' }));
+  await waitFor(() => expect(shell.classList.contains('guided')).toBe(false));
+  expect(localStorage.getItem('bridge.firstRun.v1')).toBe('done');
+  expect(screen.getByRole('navigation', { name: 'Main' })).toBeTruthy();
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'View job result' })));
+  expect(within(screen.getByRole('list', { name: 'Setup steps' })).getByText('Run your job', { selector: 'b' }).closest('li')?.textContent).toContain('Result ready');
 });
 
 test('a late status reply cannot erase an acknowledged saved job', async () => {

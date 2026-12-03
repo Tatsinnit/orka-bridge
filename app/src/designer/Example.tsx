@@ -39,7 +39,7 @@ async function saveAgent(content: string, documentId: string, expectedSource: So
   }
 }
 
-export default function Example({ sampleRevision = 0, actionRequest, onActionHandled, agentsRevision = 0, onRegistered, documentId = SAMPLE_DOCUMENT_ID, persistInitialSelection = false, openDocumentRequest = 0, newAgentRequest = 0, onNewAgentHandled, onDocument, active = true, setupPending = false, workspaceReady = true, localUnavailable, remote = false, accessLost = false, catalogPaused = false, catalogKey, localCatalogBlocker, workspaceWaiting, place = { kind: 'thisComputer' }, onChooseCluster, actions, onPair, onRun, onSaveState, onStale, onSeeInOverview, startSend, onCreating, onView }: {
+export default function Example({ sampleRevision = 0, actionRequest, onActionHandled, agentsRevision = 0, onRegistered, documentId = SAMPLE_DOCUMENT_ID, persistInitialSelection = false, openDocumentRequest = 0, newAgentRequest = 0, onNewAgentHandled, onDocument, active = true, setupPending = false, workspaceReady = true, localUnavailable, remote = false, accessLost = false, catalogPaused = false, catalogKey, localCatalogBlocker, workspaceWaiting, place = { kind: 'thisComputer' }, onChooseCluster, actions, onPair, onRun, onSaveState, onStale, onSeeInOverview, startSend, onChatBlocked, onCreating, onView }: {
   actionRequest?: DocumentAction; onActionHandled?: (id: number) => void;
   sampleRevision?: number; agentsRevision?: number; onRegistered?: () => void; documentId?: string; persistInitialSelection?: boolean; openDocumentRequest?: number; newAgentRequest?: number; onNewAgentHandled?: () => void; onDocument?: (id: string) => void; active?: boolean; setupPending?: boolean; workspaceReady?: boolean; remote?: boolean; accessLost?: boolean;
   /** Why this computer can't run agents on this build, said where Designer would wait for the workspace. */
@@ -50,6 +50,8 @@ export default function Example({ sampleRevision = 0, actionRequest, onActionHan
   localCatalogBlocker?: 'workspace' | 'ai'; place?: SelectedPlace; onChooseCluster?: () => void; actions?: ReactNode;
   onPair?: (pair: AgentPair | undefined, documentId: string) => void; onRun?: (snapshot: RunSnapshot | undefined, documentId: string) => void;
   onSaveState?: (state: SaveState, documentId: string) => void; onStale?: (stale: boolean, documentId: string) => void; onSeeInOverview?: (sendId: string) => void; startSend?: SendStart;
+  // Reports why the open agent can't try a task, so Home's Try a task for the same agent can apply the same gate.
+  onChatBlocked?: (documentId: string, reason: string | undefined) => void;
   /** True while New agent is showing instead of an open agent. */
   onCreating?: (creating: boolean) => void;
   /** Reports the view shown, for Back and Forward. */
@@ -288,6 +290,7 @@ export default function Example({ sampleRevision = 0, actionRequest, onActionHan
     : reloading ? 'Wait for your saved files to reload.'
     : pendingSoul ? 'Wait for your personality edit to save. Check Agent view if it needs attention.'
     : saveState !== 'saved' ? saveState === 'error' ? 'Your changes could not be saved. Try saving again in Agent view.' : 'Wait for your changes to save.' : undefined;
+  useEffect(() => { onChatBlocked?.(boundDocument, chatBlocked); }, [onChatBlocked, boundDocument, chatBlocked]);
   const testSource = pair && <Disclosure className="check-source" label={<>Test file: {pair.name ?? 'web-reader'}.agent.test.md</>}><pre className="example-source" tabIndex={0} aria-label="Test file, read-only">{pair.tests}</pre></Disclosure>;
   // The Send card is present once a cluster is chosen. Then a local failure is told there ("This computer: Failed")
   // and, like a Send in progress or settled, leaves This computer at its head line and closed test rows.

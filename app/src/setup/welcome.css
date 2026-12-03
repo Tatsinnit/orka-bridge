@@ -1,5 +1,5 @@
 /* Welcome: one centred column, sized with the window. The orca leads, then the question in the hero face, the job box
-   with its starters, the three setup promises, and the way in without typing: Start
+   drawn like Home's message box with its starters, the three setup promises, and the way in without typing: Start
    with an example, the setup time beside it. Type and spacing grow with the window, within limits. */
 .welcome-screen {
   /* One board pixel: the boards are drawn at 1200 by 820. */
@@ -44,7 +44,7 @@
   .job-intake { padding: var(--space-2) var(--space-3) var(--space-2-5); }
   .job-intake textarea { height: 48px; min-height: 48px; font-size: 16px; }
   .job-intake-line { font-size: 12px; }
-  .job-starters { gap: var(--space-1-5); }
+  .job-starters { flex-wrap: nowrap; gap: var(--space-1-5); }
   .job-starters > .button { min-width: 0; padding-inline: var(--space-2); font-size: 12.5px; white-space: nowrap; }
   .job-starters > .muted { display: none; }
   .welcome-journey li { padding: var(--space-1-5) var(--space-2) 0; }
@@ -71,10 +71,11 @@
 .workspace-heading h1 code { font: var(--type-display-object); letter-spacing: var(--tracking-display-section); }
 .workspace-heading:not(:has(> .button)) > p { margin: 0; font: var(--type-label); letter-spacing: var(--tracking-label); text-transform: uppercase; color: var(--color-text-secondary); }
 
-/* First-run screens are narrower than the two-column setup. */
+/* First-run screens are narrower than the two-column setup; the guided run centres them. */
 .places-workspace:has(> div:not([hidden]) > .local-preflight),
 .places-workspace:has(> div:not([hidden]) > .workspace-setup-failed) { max-width: 700px; }
 .places-workspace:has(> .first-pass) { max-width: 760px; }
+.app-shell.guided .places-workspace { margin-inline: auto; }
 
 /* Where agents run: the two choices are the cards; the chosen one is strong. */
 .workspace-choice { max-width: 700px; margin: 0; padding: 0; display: grid; gap: var(--space-4); font: var(--type-body); }

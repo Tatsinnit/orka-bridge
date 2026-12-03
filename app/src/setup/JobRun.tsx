@@ -28,7 +28,9 @@ const visibleText = (value: string) => [...value].map(character => {
   const point = character.codePointAt(0)!;
   return point < 32 && point !== 9 && point !== 10 || point >= 127 && point <= 159 || [0x200b, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2060, 0x2066, 0x2067, 0x2068, 0x2069, 0xfeff].includes(point) ? '�' : character;
 }).join('');
-export default function JobRun({ job, onDiscard, onManageConnection = () => {}, onResultAvailable = () => {}, onResultInvalidated = () => {}, active = true, discarding = false, discardError }: { job: FirstJob; onDiscard: () => void; onManageConnection?: () => void; onResultAvailable?: () => void; onResultInvalidated?: () => void; active?: boolean; discarding?: boolean; discardError?: string }) {
+// During the guided first run the title bar holds the three steps, so the page doesn't repeat them; Back to workspace
+// then moves on from the first run, as Open web-reader does on the example's first pass.
+export default function JobRun({ job, onDiscard, onManageConnection = () => {}, onBack = onManageConnection, onResultAvailable = () => {}, onResultInvalidated = () => {}, active = true, guided = false, discarding = false, discardError }: { job: FirstJob; onDiscard: () => void; onManageConnection?: () => void; onBack?: () => void; onResultAvailable?: () => void; onResultInvalidated?: () => void; active?: boolean; guided?: boolean; discarding?: boolean; discardError?: string }) {
   const [snapshot, setSnapshot] = useState<RunSnapshot>();
   const [keptAnswer, setKeptAnswer] = useState<string>();
   const [message, setMessage] = useState<string>();
@@ -220,9 +222,9 @@ export default function JobRun({ job, onDiscard, onManageConnection = () => {}, 
         {running && !waitingToStart && <Button type="button" kind="secondary" disabled={!!action || cancelling || !snapshot?.canCancel} onClick={() => { void cancellation('agent_run_cancel'); }}>{cancelling ? 'Stopping…' : 'Stop the job'}</Button>}
       </div>
     </div>
-    <ol className="job-run-steps" aria-label="Job progress">
+    {!guided && <ol className="job-run-steps" aria-label="Job progress">
       {['Set up', 'Connect AI', 'Run your job'].map((name, index) => <li key={name} className={index < 2 || !running && !!snapshot ? 'complete' : 'current'} aria-current={index === 2 ? 'step' : undefined}><b>{name}</b><span>{index < 2 ? 'Ready' : running ? stage : verdict ? truncated ? 'Only the first part was reviewed' : verdictCopy[verdict][1] : cancelled ? 'Stopped' : 'Needs attention'}</span></li>)}
-    </ol>
+    </ol>}
     {review && <p className="job-review-summary">{visibleText(review.summary)}</p>}
     {running && <div className="job-run-meter" aria-label={stage}><span>{stage}</span><div className="job-run-bar" data-step={stageIndex}><span /></div></div>}
     <div className="job-run-layout">
@@ -254,7 +256,7 @@ export default function JobRun({ job, onDiscard, onManageConnection = () => {}, 
           {unconfirmed && snapshot?.canRetryCancellation && <Button type="button" kind="primary" disabled={!!action} onClick={() => { void cancellation('agent_run_cancel'); }}>Retry stop</Button>}
           {unconfirmed && snapshot?.canCheckCancellation && <Button type="button" kind="secondary" disabled={!!action} onClick={() => { void cancellation('agent_run_check_cancellation'); }}>Check stop</Button>}
           {unconfirmed && snapshot?.error === 'session' && !snapshot.canRetryCancellation && !snapshot.canCheckCancellation && <Button type="button" kind="secondary" onClick={() => { void invoke('quit_bridge').catch(() => setMessage("Couldn't quit Bridge. Use Quit Bridge from its menu.")); }}>Quit Bridge</Button>}
-          {!running && !unconfirmed && !awaitingRelease && <Button type="button" kind="quiet" disabled={!!action || discarding} onClick={onManageConnection}>Back to workspace</Button>}
+          {!running && !unconfirmed && !awaitingRelease && <Button type="button" kind="quiet" disabled={!!action || discarding} onClick={onBack}>Back to workspace</Button>}
           {!unconfirmed && !awaitingRelease && snapshot && !recheckStart && !uncertainTask && <Button type="button" kind="quiet" disabled={!!action || discarding} onClick={onDiscard}>{discarding ? 'Discarding…' : 'Discard job'}</Button>}
         </div>}
         {/* Waiting for the workspace is not a failure, so only failures take the failed colour. */}

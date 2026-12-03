@@ -13,6 +13,7 @@ const nav = () => screen.getByRole('navigation', { name: 'Main' });
 
 beforeEach(() => {
   localStorage.setItem('bridge.welcomeSeen.v1', '1');
+  localStorage.setItem('bridge.firstRun.v1', 'done');
   vi.stubGlobal('isTauri', true);
   mockIPC(command => {
     if (command === 'workspace_upgrade_status') return noUpgrade;
@@ -46,13 +47,15 @@ test('folded tabs keep their page names and status descriptions for assistive te
   render(<App />);
   expect(shell().getAttribute('data-sidebar')).toBe('collapsed');
   const tabs = [...document.querySelectorAll<HTMLButtonElement>('button.page-tab[aria-label]')];
-  expect(tabs.map(tab => tab.getAttribute('aria-label'))).toEqual(['Overview', 'Designer', 'Clusters']);
-  expect(within(nav()).getAllByRole('button').map(button => button.getAttribute('aria-label'))).toEqual(['Overview', 'Designer', 'Clusters']);
+  expect(tabs.map(tab => tab.getAttribute('aria-label'))).toEqual(['Home', 'Overview', 'Designer', 'Clusters']);
+  expect(within(nav()).getAllByRole('button').map(button => button.getAttribute('aria-label'))).toEqual(['Home', 'Overview', 'Designer', 'Clusters']);
   for (const tab of tabs) {
     const description = document.getElementById(tab.getAttribute('aria-describedby')!);
     expect(description?.closest('.page-tab')).toBe(tab);
     expect(description?.textContent).not.toBe('');
   }
+  expect(screen.getByRole('button', { name: 'Home' }).getAttribute('aria-describedby')).toBe('tab-status-Home');
+  expect(document.getElementById('tab-status-Home')?.textContent).toBe('Navigator');
   // The status card keeps its words in the page; only its dot is drawn.
   const footer = screen.getByRole('contentinfo');
   expect(footer.querySelector('.host-label')?.textContent).not.toBe('');
@@ -98,11 +101,21 @@ test('narrow windows open the full sidebar over the rail, and choosing a page or
 });
 
 test('storage that throws keeps the full sidebar and still toggles', async () => {
-  vi.spyOn(Storage.prototype, 'getItem').mockImplementation(key => { if (key === sidebarPreference) throw Error('denied'); return key === 'bridge.welcomeSeen.v1' ? '1' : null; });
+  vi.spyOn(Storage.prototype, 'getItem').mockImplementation(key => { if (key === sidebarPreference) throw Error('denied'); return key === 'bridge.firstRun.v1' ? 'done' : key === 'bridge.welcomeSeen.v1' ? '1' : null; });
   vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw Error('denied'); });
   const user = userEvent.setup();
   render(<App />);
   expect(shell().hasAttribute('data-sidebar')).toBe(false);
   await user.click(screen.getByRole('button', { name: 'Collapse sidebar' }));
   expect(shell().getAttribute('data-sidebar')).toBe('collapsed');
+});
+
+test('the guided first run has no sidebar toggle and keeps the full sidebar', () => {
+  localStorage.clear();
+  localStorage.setItem(sidebarPreference, 'collapsed');
+  render(<App />);
+  expect(shell().classList.contains('guided')).toBe(true);
+  expect(screen.queryByRole('button', { name: /sidebar/ })).toBeNull();
+  expect(shell().hasAttribute('data-sidebar')).toBe(false);
+  expect(screen.getByRole('button', { name: 'Theme: System. Click for Light' })).toBeTruthy();
 });

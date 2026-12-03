@@ -24,6 +24,7 @@ import type { RunSnapshot } from '../designer/run-api';
 import FirstPass from './FirstPass';
 import JobRun from './JobRun';
 import { workspaceRecovery } from './recovery-info';
+import SetUpLater from '../firstrun/SetUpLater';
 import FreshWorkspace from './FreshWorkspace';
 import { type FreshShown, freshDetails, freshKey, startFresh } from './fresh';
 
@@ -36,12 +37,14 @@ const failureKey = (status?: SetupStatus) => status?.workspaceFailure ? `${statu
 export type UpgradeNotice = 'recovery' | 'required' | 'error' | 'unknown' | 'checking' | 'busy';
 // showCluster opens a remembered cluster's card, or Add a cluster without one, as the Clusters list does; showLocal opens This computer.
 export type LocalClusterControl = { showPlaces: () => void; showLocal: () => void; showCluster: (place?: Place, selected?: boolean) => void };
-export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onModelState, onWelcome, onExampleName, firstCheck, firstPass, modelUnavailable, firstTestResult, initialAutomatic, onCheckFirstTest, onStarting, onWorkspaceAction, onPlace, placeChoice, place, accessLost = false, onLocalView, onWorkspaceMode, active = true, onView }: {
+export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onModelState, onWelcome, onLaunch, onExampleName, firstCheck, firstPass, modelUnavailable, firstTestResult, initialAutomatic, onCheckFirstTest, onStarting, onWorkspaceAction, onPlace, placeChoice, place, accessLost = false, onLocalView, onWorkspaceMode, guided = false, onSetUpLater, onJobDone, onJobResult, active = true, onView }: {
   ref?: Ref<LocalClusterControl>;
   onOpenExample: () => void; onOpenAgent?: () => void; active?: boolean;
   onStatus?: (status: SetupStatus | undefined) => void;
   onModelState?: (state: ModelState) => void;
   onWelcome?: (visible: boolean) => void;
+  // Reported once at launch: true when something is already set up, so Bridge can open on Home.
+  onLaunch?: (home: boolean) => void;
   onExampleName?: (name: string | undefined) => void;
   firstCheck?: CheckStepState;
   firstPass?: RunSnapshot;
@@ -59,6 +62,12 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   place?: SelectedPlace;
   /** The cluster in use can no longer authenticate and needs reconnecting. */
   accessLost?: boolean;
+  // The guided first run: reading the example's instructions stays in place, and screens where setup has stopped offer Set up later.
+  guided?: boolean; onSetUpLater?: () => void;
+  // Leaving a saved job's run screen for its workspace: during the guided first run, that ends guidance.
+  onJobDone?: () => void;
+  // Whether a saved job's run screen is showing its result, for the title bar's steps.
+  onJobResult?: (shown: boolean) => void;
 }) {
   const [status, setStatus] = useState<SetupStatus>();
   const [upgrade, setUpgrade] = useState<UpgradeStatus>();
@@ -130,7 +139,11 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   const observeModel = useCallback((value: ModelState) => { setModelState(value); if (value === 'connected') setLeaveJobRun(false); onModelState?.(value); }, [onModelState]);
   const [check, setCheck] = useState(0);
   const [setupCheck, setSetupCheck] = useState(0);
-  const [seen, setSeen] = useState(hasSeenWelcome);
+  const [seen] = useState(hasSeenWelcome);
+  // Welcome's buttons dismiss it for the rest of this run, even while nothing is set up yet.
+  const [dismissed, setDismissed] = useState(false);
+  // Whether a cluster was remembered when Bridge opened; null when that couldn't be read.
+  const [launchPlaces, setLaunchPlaces] = useState<boolean | null>();
   const [inside, setInside] = useState(false);
   // Navigation is not destination selection. Standalone callers retain the same contract.
   const [ownPlace, setOwnPlace] = useState<SelectedPlace>({ kind: 'thisComputer' });
@@ -181,12 +194,15 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   const jobRunEntered = useRef(false);
   if (!firstJob) jobRunEntered.current = false;
   else if (status?.selected === 'localVm' && status.localVm === 'ready' && modelState === 'connected') jobRunEntered.current = true;
-  const welcome = !seen && !pendingJob && !!status && !error && status.selected !== 'localVm';
+  // Nothing set up: no local workspace, no saved first job and no cluster remembered at launch. An unreadable list falls back to the stored dismissal.
+  const unchosen = !dismissed && !pendingJob && !!status && !error && status.selected !== 'localVm';
+  const welcome = unchosen && (launchPlaces === false || launchPlaces === null && !seen);
   // Once the workspace is ready and the AI connected, a saved job's run screen replaces its setup until the person goes back.
   const jobRunMode = !!firstJob && jobRunEntered.current && !leaveJobRun && status?.selected === 'localVm' && status.localVm === 'ready';
+  useEffect(() => { onJobResult?.(jobRunMode && jobResultReady); }, [jobRunMode, jobResultReady, onJobResult]);
   // Before paint, so the shell never draws a frame of Welcome's chrome over the job's setup or the other way round.
   useLayoutEffect(() => { onWelcome?.(welcome); }, [welcome, onWelcome]);
-  const readSnapshot = active && !welcome && (seen || !!error || !!status);
+  const readSnapshot = active && (seen || !!error || !!status);
   useEffect(() => {
     if (!readSnapshot) return;
     const request = ++snapshotEpoch.current;
@@ -194,6 +210,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
     void clusterPlaces().then(value => {
       if (request !== snapshotEpoch.current) return;
       setSnapshotUnavailable(!value);
+      setLaunchPlaces(previous => previous ?? (value ? value.places.length > 0 : null));
       setSnapshot(previous => value ?? (previous && { ...previous, selectedKey: null }));
     });
     return () => { snapshotEpoch.current++; };
@@ -201,7 +218,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   useEffect(() => {
     if (focusChoice.current && active) heading.current?.focus();
     focusChoice.current = false;
-  }, [seen, status?.selected, status?.localVm, active, view]);
+  }, [dismissed, status?.selected, status?.localVm, active, view]);
   useEffect(() => {
     let active = true;
     void workspaceRequirements().then(value => { if (active) setRequirements(value); });
@@ -316,6 +333,21 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   const ordinaryRecovery = upgradeKnown
     ? !!upgrade && ['none', 'fresh', 'consumed'].includes(upgrade.state)
     : status?.selected === 'localVm' && !status.workspaceReplaced && !upgrade;
+  // Home only for a finished local workspace with nothing pending, or a remembered cluster without one.
+  // Setup in progress, a failure or a workspace update keeps Bridge on Clusters, as before.
+  // A saved first job keeps Bridge on its setup screen, where the job is shown.
+  const launchHome = !status ? error ? false : undefined
+    : pendingJob ? false
+    : status.selected === 'localVm'
+      ? status.localVm !== 'ready' || !!status.workspaceReplaced || firstTestPending() ? false
+        : upgradeKnown ? upgrade?.state === 'none' && !upgrade.busy : upgradeError !== undefined ? false : undefined
+      : error ? false : launchPlaces === undefined ? undefined : launchPlaces === true;
+  const [launched, setLaunched] = useState(false);
+  useEffect(() => {
+    if (launched || launchHome === undefined) return;
+    setLaunched(true); onLaunch?.(launchHome);
+  }, [launched, launchHome, onLaunch]);
+  const launchPending = !launched && launchHome === undefined && !!status && !error;
   // Model stays mounted from preparing through ready, so it owns its queued state; no Model means no model state.
   const modelMounted = (!status?.workspaceReplaced || upgradeKnown && !!upgrade) && (!upgrade || ['none', 'fresh', 'consumed'].includes(upgrade.state)) && !upgradeBusy && !upgrade?.busy && upgrade?.credential !== 'attention' && upgrade?.credential !== 'eligible' && status?.selected === 'localVm' && (status.localVm === 'ready' || (!status.workspaceReplaced && canQueueModel(status)));
   useEffect(() => { if (!modelMounted) observeModel('idle'); }, [modelMounted, observeModel]);
@@ -323,7 +355,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   function start() {
     try { localStorage.setItem(welcomePreference, '1'); } catch { /* A presentation preference must not block setup. */ }
     focusChoice.current = true;
-    setSeen(true);
+    setDismissed(true);
   }
   async function startJob(prompt: string) {
     if (!status || mutation.current || busy || status.localVm === 'notIntegrated') return unavailableCopy.reason;
@@ -338,7 +370,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
     const next = { ...status, firstJob: saved.job };
     setStatus(next); onStatus?.(next);
     try { localStorage.setItem(welcomePreference, '1'); } catch { /* Native intent, not this preference, owns setup. */ }
-    setSeen(true); setLeaveJobRun(false); setLocation('local'); setPreflightBlocked(true); setPanel('local'); focusChoice.current = true;
+    setDismissed(true); setLeaveJobRun(false); setLocation('local'); setPreflightBlocked(true); setPanel('local'); focusChoice.current = true;
     return undefined;
   }
   async function discardJob() {
@@ -358,7 +390,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
     if (status?.selected === 'localVm') { focusChoice.current = true; setPanel('places'); }
     else {
       try { localStorage.removeItem(welcomePreference); } catch { /* Native deletion already owns the result. */ }
-      setSeen(false); setPanel(undefined);
+      setDismissed(false); setPanel(undefined);
     }
   }
   function publishPlace(value: SelectedPlace) { setOwnPlace(value); onPlace?.(value); }
@@ -461,12 +493,12 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   const continueAction = <Button type="button" kind="primary" aria-describedby={location === 'local' && requirements ? 'preflight-reason' : undefined} disabled={busy || !status || !!error || (location === 'local' && (changing || !ordinaryRecovery || status.localVm !== 'notIntegrated' && requirements !== null && preflightBlocked))} onClick={() => { if (location === 'cluster') chooseCluster(); else void chooseLocal(); }}>Continue</Button>;
   useImperativeHandle(ref, () => ({ showPlaces() { if (view !== 'places') back(); }, showLocal() { openLocal(); }, showCluster(item?: Place, selected = false) { chooseCluster(item, selected); } }));
   const titleId = active ? 'page-title' : undefined;
-  if (!status && !error) return <><h1 id={titleId}>Clusters</h1><p role="status">Checking the workspace…</p></>;
+  if (!status && !error || launchPending) return <><h1 id={titleId}>Clusters</h1><p role="status">Checking the workspace…</p></>;
   // Native's fresh-workspace plan also says whether first install would reuse a download already on this computer.
   const downloaded = status?.workspaceFreshPlan?.image.kind === 'cached';
   // On a build without the local cluster the cluster route is the way on: the Clusters list, with This computer's reason beside Add a cluster.
   if (welcome && status) return <Welcome titleId={titleId} onStart={startJob} onExample={start} onCluster={localOff ? start : () => chooseCluster()} unavailable={localOff} requirements={requirements} downloaded={downloaded} />;
-  if (jobRunMode && firstJob) return <JobRun key={firstJob.id} job={firstJob} active={active} discarding={discardingJob} discardError={jobError} onDiscard={() => { void discardJob(); }} onResultAvailable={recordJobResult} onResultInvalidated={clearJobResult} onManageConnection={() => setLeaveJobRun(true)} />;
+  if (jobRunMode && firstJob) return <JobRun key={firstJob.id} job={firstJob} active={active} guided={guided} discarding={discardingJob} discardError={jobError} onDiscard={() => { void discardJob(); }} onResultAvailable={recordJobResult} onResultInvalidated={clearJobResult} onManageConnection={() => setLeaveJobRun(true)} onBack={() => { setLeaveJobRun(true); onJobDone?.(); }} />;
   if (firstJobUnreadable) return <div className="places-workspace">
     <div className="workspace-heading places-heading"><h1 ref={heading} tabIndex={-1} id={titleId}>Saved job needs attention</h1></div>
     <section className="card first-job-unreadable" aria-label="Unreadable saved job">
@@ -504,7 +536,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   const localNext = !modelRecovery && !error && !!status && !localOff && !placesView.done && (selected || noClusters);
   const showPayoff = !workspace && !payoffDismissed && eligiblePayoff;
   // Outside the guided first run, a first workspace that is getting ready is two cards: the workspace and the AI, as the board shows.
-  const twoCards = !workspace && selected && !!status && ['preparing', 'installing', 'starting'].includes(status.localVm) && !upgradePanel;
+  const twoCards = !guided && !workspace && selected && !!status && ['preparing', 'installing', 'starting'].includes(status.localVm) && !upgradePanel;
   return <div className="places-workspace">
     {(view === 'cluster' || view === 'local' && (workspace || twoCards) && !showPayoff) && <Button type="button" kind="quiet" className="places-back" onClick={back}>Back to clusters</Button>}
     <div className="workspace-heading places-heading" hidden={!!showPayoff}>
@@ -523,7 +555,8 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
       <div className={workspace ? `setup workspace-setup-grid returning-grid${updateBlocked || status?.localVm === 'failed' ? ' returning-grid-wide' : ''}` : selected ? `setup workspace-setup-grid${status?.localVm === 'failed' ? ' workspace-setup-failed' : ''}${twoCards ? ' returning-grid setup-cards' : ''}` : 'workspace-choice local-preflight'}>
         {!selected && !workspace && <>
           <section className="card">
-            <p className="workspace-choice-step muted">{firstJob ? 'Job saved; setup comes first' : 'Step 1 of 4 · Choose where agents run'}</p>
+            {/* The guided run counts its own three steps in the title bar; the four-step count is the workspace setup's. */}
+            <p className="workspace-choice-step muted">{firstJob ? 'Job saved; setup comes first' : guided ? 'Choose where agents run' : 'Step 1 of 4 · Choose where agents run'}</p>
             <fieldset className="workspace-options">
               <legend className="workspace-sr-only">{firstJob ? 'Local workspace' : 'Where agents run'}</legend>
               <div className={`workspace-option${location === 'local' ? ' workspace-selected' : ''}${localOff ? ' workspace-option-off' : ''}`}>
@@ -532,7 +565,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
                 <div className="workspace-option-detail">
                   {localOff ? <p className="workspace-option-req" id="workspace-local-off">{unavailableCopy.reason}</p>
                     : <p className="workspace-option-req">{requirements ? <KeepUnits text={setupNeeds(requirements, downloaded)} /> : requirements === undefined ? "Reading this build's requirements…" : 'Requirements are not available yet for this build.'}</p>}
-                  {location === 'local' && view === 'local' && !error && status && requirements && status.localVm !== 'notIntegrated' && <Preflight requiredMemoryBytes={requirements.memoryBytes} onBlocked={setPreflightBlocked} onFailed={setPreflightFailed} onCluster={() => { if (firstJob) chooseCluster(); else { setLocation('cluster'); document.getElementById('workspace-cluster')?.focus(); } }} />}
+                  {location === 'local' && view === 'local' && !error && status && requirements && status.localVm !== 'notIntegrated' && <Preflight requiredMemoryBytes={requirements.memoryBytes} onBlocked={setPreflightBlocked} onFailed={setPreflightFailed} onCluster={() => { if (firstJob) chooseCluster(); else { setLocation('cluster'); document.getElementById('workspace-cluster')?.focus(); } }} onSetUpLater={onSetUpLater} />}
                   {!localOff && !(location === 'local' && preflightFailed) && <Disclosure label="What's inside" open={inside} controls="workspace-inside" onOpenChange={setInside}>
                     <div id="workspace-inside" hidden={!inside}>
                       <p className="workspace-option-lede">The workspace includes Orka and the tools your agents use. Bridge checks the download before starting it.</p>
@@ -556,7 +589,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
         <FreshWorkspace asking={freshAsk} working={freshWorking} status={freshShown} plan={freshPlan} onConfirm={() => { void confirmFresh(); }} onCancel={() => setFreshAsk(false)} onDismiss={() => setFreshDismissed(shownKey)} />
         {!workspace && !selected && upgradePanel}
         {workspace && status && !freshUnfinished && <Workspace replacing={freshReplacing} ordinaryRecovery={ordinaryRecovery} updating={upgrading} updateBlocked={!!notice && (notice !== 'unknown' || !!status.workspaceReplaced)} upgrade={upgradePanel} status={status} busy={changing || recoveryOnly} stopping={sending && pendingAction !== 'start'} starting={sending && pendingAction === 'start'} error={error} onStart={() => { void chooseLocal(); }} onCancel={() => { void chooseLocal('cancel'); }} onCluster={() => chooseCluster()} active={active && view === 'local'} onFresh={freshBlocked ? undefined : askFresh} freshOffered={freshOffered} helpLines={freshLines} memoryBytes={requirements?.memoryBytes} />}
-        {!workspace && selected && status && !freshUnfinished && <SetupProgress job={!!firstJob} jobResult={jobResultReady} replacing={freshReplacing} ordinaryRecovery={ordinaryRecovery} updating={upgrading} updateBlocked={!!notice && (notice !== 'unknown' || !!status.workspaceReplaced)} upgrade={upgradePanel} modelUnavailable={modelUnavailable} onChooseProvider={() => setProviderChange(value => value + 1)} status={status} firstCheck={firstJob ? undefined : firstCheck} firstTestResult={firstJob ? undefined : firstTestResult} initialAutomatic={firstJob ? false : initialAutomatic} onCheckFirstTest={firstJob ? undefined : onCheckFirstTest} busy={sending || upgradeBusy || !!upgrade?.busy && !ordinaryStarting || upgradeObservation.pending || recoveryOnly} stopping={sending && pendingAction !== 'start'} error={error} modelState={modelMounted ? modelState : 'idle'} onCancel={() => { void chooseLocal('cancel'); }} onRestart={() => { void chooseLocal(); }} onCluster={() => chooseCluster()} onOpenExample={openExample} cards={twoCards} onFresh={freshOffered ? askFresh : undefined} helpLines={freshLines} onFreshWorkspace={freshBlocked ? undefined : askFresh} memoryBytes={requirements?.memoryBytes} />}
+        {!workspace && selected && status && !freshUnfinished && <SetupProgress job={!!firstJob} jobResult={jobResultReady} replacing={freshReplacing} ordinaryRecovery={ordinaryRecovery} updating={upgrading} updateBlocked={!!notice && (notice !== 'unknown' || !!status.workspaceReplaced)} upgrade={upgradePanel} modelUnavailable={modelUnavailable} onChooseProvider={() => setProviderChange(value => value + 1)} status={status} firstCheck={firstJob ? undefined : firstCheck} firstTestResult={firstJob ? undefined : firstTestResult} initialAutomatic={firstJob ? false : initialAutomatic} onCheckFirstTest={firstJob ? undefined : onCheckFirstTest} busy={sending || upgradeBusy || !!upgrade?.busy && !ordinaryStarting || upgradeObservation.pending || recoveryOnly} stopping={sending && pendingAction !== 'start'} error={error} modelState={modelMounted ? modelState : 'idle'} onCancel={() => { void chooseLocal('cancel'); }} onRestart={() => { void chooseLocal(); }} onCluster={() => chooseCluster()} onOpenExample={openExample} guided={guided} onSetUpLater={onSetUpLater} cards={twoCards} onFresh={freshOffered ? askFresh : undefined} helpLines={freshLines} onFreshWorkspace={freshBlocked ? undefined : askFresh} memoryBytes={requirements?.memoryBytes} />}
         </div>
         <div className="setup-column setup-side">
         {/* The AI card waits out a replacement: the new workspace starts without the old connection. */}
@@ -567,7 +600,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
           <p className="muted">Start the workspace before changing its saved connection</p>
         </> : <p className="muted">{freshUnfinished ? 'Connect the AI again once the fresh workspace is finished.' : status && (['cancelled', 'closed'].includes(status.localVm) || workspaceExited(status)) ? 'Start the workspace before connecting the AI.' : 'Waiting for the workspace to start.'}</p>}</section>}
         {status && modelMounted && <div className="setup-model-slot" hidden={workspace && status.localVm !== 'ready'}><Model key={`${upgrade?.credential === 'transferred' ? 'shared' : 'ordinary'}-${freshGeneration}`} diagnostic={status.localVmError} helpLines={freshLines} onFreshWorkspace={askFresh} freshBlocked={freshBlocked} sharedConnection={upgrade?.credential === 'transferred'} title={workspace ? 'AI' : undefined} inline={!workspace && !twoCards && !status.workspaceReplaced && canQueueModel(status)} setupCard={!workspace} connectStep={firstJob ? 2 : 3} changeRequest={providerChange} onPlaceCard={view === 'places'} recoveryTarget={view === 'places' ? placeRecovery : null} enabled={status.model === 'available'} queueable={!status.workspaceReplaced && canQueueModel(status)} paused={!!error || changing} away={cluster} primary={status.localVm === 'ready'} onConnectRequest={() => { chooseComputer(); if (view === 'places') setPanel('local'); }} onState={observeModel} onSettled={() => setCheck(value => value + 1)} /></div>}
-        {!workspace && !twoCards && selected && !firstJob && status && status.localVm !== 'ready' && status.localVm !== 'failed' && <Meet onRead={openExample} onName={onExampleName} />}
+        {!workspace && !twoCards && selected && !firstJob && status && status.localVm !== 'ready' && status.localVm !== 'failed' && <Meet guided={guided} onRead={openExample} onName={onExampleName} />}
         </div>
       </div>
     </div>
@@ -576,6 +609,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
     {displayError && <div role="alert"><p>{displayError}</p>
       <Button type="button" kind="secondary" className="action-spaced" disabled={(retryUpgradeStatus ? sending : busy) || upgradeBusy || upgradeObservation.pending}
         onClick={() => { if (setupError) setSetupCheck(value => value + 1); else if (retryUpgradeStatus) setUpgradeCheck(value => value + 1); else void checkWorkspace(); }}>{retryUpgradeStatus ? 'Retry workspace status' : 'Check again'}</Button>
+      {onSetUpLater && <SetUpLater onClick={onSetUpLater} />}
     </div>}
     {!error && !upgradePanel && upgradeObservation.error && <Button type="button" kind="secondary" disabled={upgradeObservation.pending} onClick={() => { void checkWorkspace(); }}>Check again</Button>}
   </div>;

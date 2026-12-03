@@ -6,6 +6,7 @@ import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import agentSource from '../../src-tauri/example-agent/web-reader.agent.md?raw';
 import testSource from '../../src-tauri/example-agent/web-reader.agent.test.md?raw';
 import { SAMPLE_DOCUMENT_ID } from '../designer/agent-api';
+import { NAVIGATOR_ID } from '../home/navigator-api';
 import { orkaPermissions } from '../clusters/api';
 import { sidebarPreference } from '../chrome/sidebar';
 import { themePreference } from '../chrome/theme';
@@ -69,6 +70,14 @@ export const scenarios = {
   copilotNoModel: 'First run: the account offers no usable model',
   copilotUnreachable: "First run: this computer can't reach GitHub Copilot",
   copilotChoiceGone: 'First run: a saved model choice is no longer offered',
+  navThinking: 'Navigator: thinking about an answer',
+  navReplyFailed: 'Navigator: could not answer',
+  navNoModel: 'Navigator: no model connected',
+  navExplain: 'Navigator: explains Orka',
+  navTask: 'Navigator: proposes a task',
+  navTaskFails: 'Navigator: proposes a task that fails',
+  navAgent: 'Navigator: proposes an agent',
+  navTooOld: 'Navigator: workspace too old for the Navigator',
   noWorkspace: 'First run on a build without the local cluster',
   noWorkspaceChosen: 'A build without the local cluster, this computer chosen earlier',
   jobSaved: 'First run: a job saved from Welcome, setup not started',
@@ -113,9 +122,10 @@ let selected: 'localVm' | null = fresh ? null : 'localVm';
 let startedAt: number | null = scenario === 'restart' || scenario === 'wsReinstall' ? now() : scenario === 'wsStarting' ? now() - (timing.verify + timing.copy + 12) * 1000 : null;
 let reopened = scenario === 'restart';
 let stopped: 'cancelled' | 'closed' | null = null;
+const navScenario = scenario.startsWith('nav');
 // jobReady and the job… scenarios that end differently open with the workspace ready and the AI connected.
 const jobRunScenario = scenario === 'jobReady' || scenario === 'jobPartly' || scenario === 'jobNotDone' || scenario === 'jobUnknown' || scenario === 'jobBusy';
-let modelConnected = jobRunScenario || scenario === 'connected' || scenario === 'runFails' || scenario === 'clusterReady';
+let modelConnected = jobRunScenario || scenario === 'connected' || scenario === 'runFails' || scenario === 'clusterReady' || navScenario && scenario !== 'navNoModel';
 // Preview data only: an account's Copilot catalog as the AI card's picker shows it.
 const previewModels = [{ id: 'gpt-5.6-terra', name: 'GPT-5.6 Terra' }, { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra' }, { id: 'gpt-5.6-sol' }, { id: 'gpt-5.6-luna' }, { id: 'claude-sonnet-5.5' }, { id: 'gemini-4-neon' }, { id: 'gpt-4.1' }];
 const copilotModels = scenario === 'copilotNoModel' ? [] : scenario === 'copilotModelFallback' || scenario === 'copilotChoiceGone' ? previewModels.slice(1) : previewModels;
@@ -258,7 +268,7 @@ function startJob(args?: Record<string, unknown>) {
   // The same refusals as native: the AI first, then a job's id never names an agent.
   if (!(ready() && modelConnected)) throw 'Connect the AI before running the job.';
   const id = typeof args?.id === 'string' ? args.id : '';
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id) || /^[0-]+$/.test(id) || docs.has(id) || id === SAMPLE_DOCUMENT_ID || !jobPrompt(args?.prompt)) throw 'The job is invalid.';
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id) || /^[0-]+$/.test(id) || docs.has(id) || id === SAMPLE_DOCUMENT_ID || id === NAVIGATOR_ID || !jobPrompt(args?.prompt)) throw 'The job is invalid.';
   // Only the saved first job runs, by its own id and exact text, as native checks.
   if (!firstJob || firstJob.id !== id || firstJob.prompt !== args?.prompt) throw 'The job is invalid.';
   const running = jobs.get(id);
@@ -306,10 +316,10 @@ function runSnapshot(documentId: string) {
 
 // One scripted task per conversation, as Try a task uses it: New, then Send. Phases advance with time; web-reader
 // fetches the page it was given. Stop deletes the task, as the native path does, and leaves its phase as last seen.
-type Turn = { message: string; answer: string | null; phase: string; tools: { name: string; callId: string; phase: string }[]; contextRetained: boolean; terminationUnconfirmed: boolean; stopUnconfirmed: boolean; sentAt: number; startedAt: number; finishedAt: number | null; stopped: boolean };
+type Turn = { message: string; answer: string | null; phase: string; tools: { name: string; callId: string; phase: string }[]; contextRetained: boolean; terminationUnconfirmed: boolean; stopUnconfirmed: boolean; sentAt: number; startedAt: number; finishedAt: number | null; stopped: boolean; hold?: boolean };
 // One conversation per source and place, as native keeps them: switching never shows or continues another place's.
 type Chat = { versions: Turn[][]; fresh: boolean };
-// A cluster whose access this run confirmed, so Try a task can run on it.
+// A cluster whose access this run confirmed, so Try a task and the Navigator can run on it.
 let clusterConfirmed = scenario === 'clusterReady';
 const chats = new Map<string, Chat>();
 // Every send that reaches a conversation is counted, refused or not, as native counts them.
@@ -318,22 +328,30 @@ const attempts = new Map<string, number>();
 const placeOf = (args?: Record<string, unknown>) => typeof args?.targetId === 'string' && typeof args?.providerId === 'string' ? `${args.targetId}/${args.providerId}` : '';
 const chatKey = (id: string, place: string) => `${id}|${place}`;
 const chatPhases = [[0.1, 'Pending'], [0.3, 'Scheduled'], [0.5, 'Running'], [0.85, 'Finalizing']] as const;
-// The workspace admits one conversation turn at a time, as native authoring does. A cluster's
+// The workspace admits one conversation turn at a time, Navigator or Try a task, as native authoring does. A cluster's
 // conversations don't hold the workspace.
-const working = (turn: Turn) => turn.answer === null && !turn.stopped && turn.phase !== 'Failed' && (now() - turn.sentAt) / 1000 / chatSeconds < 1;
+const working = (turn: Turn) => turn.answer === null && !turn.stopped && turn.phase !== 'Failed' && (turn.hold || (now() - turn.sentAt) / 1000 / chatSeconds < 1);
 const anyWorking = () => [...chats].some(([key, chat]) => key.endsWith('|') && chat.versions.flat().some(working));
 function chatSnapshot(documentId: string, place = '') {
   const chat = chats.get(chatKey(documentId, place)) ?? { versions: [], fresh: true };
   const turns = chat.versions.flat();
+  const navigator = documentId === NAVIGATOR_ID;
   for (const turn of turns) {
     if (turn.answer !== null || turn.stopped || turn.phase === 'Failed') continue;
-    const progress = (now() - turn.sentAt) / 1000 / chatSeconds;
+    const progress = turn.hold ? 0.6 : (now() - turn.sentAt) / 1000 / chatSeconds;
     // web-reader fetches the page a task names, by URL or by host ("dl.k8s.io").
     const fetches = docs.get(documentId)?.name === 'web-reader' && /https?:\/\/|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b/i.test(turn.message);
-    if (progress >= 1) {
-      const failed = scenario === 'runFails';
+    if (navigator) {
+      if (progress < 1) { turn.phase = [...chatPhases].reverse().find(([at]) => progress >= at)?.[1] ?? ''; continue; }
+      const failed = scenario === 'navReplyFailed';
       turn.phase = failed ? 'Failed' : 'Succeeded'; turn.finishedAt = turn.startedAt + Math.round(chatSeconds * 1000 / speed);
-      turn.answer = failed ? "I couldn't fetch that page, so I can't answer from it." : reply(documentId, turn.message);
+      turn.answer = failed ? null : navigatorReply(turn.message); turn.contextRetained = !failed;
+      continue;
+    }
+    if (progress >= 1) {
+      const failed = scenario === 'runFails' || scenario === 'navTaskFails';
+      turn.phase = failed ? 'Failed' : 'Succeeded'; turn.finishedAt = turn.startedAt + Math.round(chatSeconds * 1000 / speed);
+      turn.answer = failed ? scenario === 'navTaskFails' ? 'The page could not be fetched, so I stopped without answering.' : "I couldn't fetch that page, so I can't answer from it." : reply(documentId, turn.message);
       turn.contextRetained = true;
       if (fetches) turn.tools = [{ name: 'web_fetch', callId: 'preview-call', phase: 'ToolCallStarted' }, { name: 'web_fetch', callId: 'preview-call', phase: failed ? 'ToolCallFailed' : 'ToolCallCompleted' }];
     } else {
@@ -359,27 +377,73 @@ function reply(documentId: string, message: string) {
   return `This preview answers with scripted text. In the desktop app, ${doc?.name ?? 'your agent'} answers with the AI in your workspace.`;
 }
 
+// The Navigator's scripted answers: a reply per kind of question, each with at most one card, as the real one is
+// instructed to write them (home/navigator/instructions.md).
+const card = (value: object) => '\n\n```navigator-card\n' + JSON.stringify(value) + '\n```';
 const kubectlQuestion = 'What SHA-256 checksum does https://dl.k8s.io/release/v1.35.0/bin/darwin/arm64/kubectl.sha256 publish for kubectl v1.35.0 on Apple silicon Macs?';
+const explainQuestion = 'I’m new to Orka. What is a Task, and how is it different from an agent?';
+const agentQuestion = 'I need an agent that summarises new issues in my repo.';
+function navigatorReply(message: string) {
+  if (/checksum|sha-?256|https?:\/\//i.test(message)) return 'That needs the live page, so I shouldn’t answer from memory. Your agent web-reader is set up for exactly this.'
+    + card({ kind: 'task', agent: 'web-reader', task: message });
+  if (/just answer here/i.test(message)) return 'I can’t read web pages myself, so I can’t answer that from here. Ask web-reader with a task when you want the page’s exact value.';
+  if (/new to orka|what is a task|explain/i.test(message)) return 'An agent is something you set up; a task is something you ask it to do. You don’t chat with an agent. You hand it a task, it runs, and you read the result.'
+    + card({ kind: 'explain', title: 'How it fits together', rows: [
+      { term: 'Agent', text: 'What does the work: instructions, tools and tests. You set it up once.' },
+      { term: 'Task', text: 'One piece of work handed to an agent. It runs somewhere isolated and leaves a record.' },
+      { term: 'Session', text: 'A conversation an agent keeps across tasks.' },
+      { term: 'Cluster', text: 'Where tasks run: this computer, or your team’s Kubernetes cluster.' },
+    ], actions: [{ label: 'Create my first task', ask: 'Help me create my first task.' }, { label: 'Show me my agents', open: 'Overview' }] })
+    + '\n\nSources: orka:getting-started.md#mental-model, bridge:docs/glossary.md';
+  if (/agent that|set up an agent|new agent|summari/i.test(message)) return 'An agent is a file with instructions, tools and tests. Here is a first draft; you can change every line in Designer afterwards.'
+    + card({ kind: 'agent', name: 'issue-summary', description: 'Summarises new issues in a repo', instructions: 'You summarise new issues in the repo named in the task.\nRead each issue before you write about it.\nGive one line per issue: what is asked, and what is missing.', tools: ['web_fetch'] });
+  if (/pull request|repo|monitor/i.test(message)) return 'That’s a repository monitor: Orka checks the repo on a schedule and hands each new pull request to a reviewer agent as a task. Bridge can’t set one up yet; today it is created on the cluster with a RepositoryMonitor resource.'
+    + '\n\nSources: orka:guides/repository-monitors.md';
+  if (/charter|ask before/i.test(message)) return 'A charter would state hard rules for a namespace once, such as every write needing a person. Charters aren’t part of Orka yet, so Bridge can’t write one. Today a task can ask a person first with the `request_approval` tool.';
+  if (/task/i.test(message)) return 'Tell me what you want done, with any link or value it needs. Your saved agent web-reader answers from a web page you name.';
+  return 'This preview answers with scripted text. In the desktop app, the Navigator answers with the AI in your workspace.';
+}
+const seeded = (message: string, answer: string | null, extra: Partial<Turn> = {}): Turn => ({ message, answer, phase: answer === null ? '' : 'Succeeded', tools: [], contextRetained: answer !== null,
+  terminationUnconfirmed: false, stopUnconfirmed: false, sentAt: now() - 60_000 * speed, startedAt: Date.now() - 60_000, finishedAt: answer === null ? null : Date.now() - 57_000, stopped: false, ...extra });
+const navSeed: Partial<Record<Scenario, Turn[]>> = {
+  navThinking: [seeded(kubectlQuestion, null, { hold: true, sentAt: now(), startedAt: Date.now() })],
+  navReplyFailed: [seeded(kubectlQuestion, null, { phase: 'Failed', finishedAt: Date.now() - 30_000 })],
+  navExplain: [seeded(explainQuestion, navigatorReply(explainQuestion))],
+  navTask: [seeded(kubectlQuestion, navigatorReply(kubectlQuestion))],
+  navTaskFails: [seeded(kubectlQuestion, navigatorReply(kubectlQuestion))],
+  navAgent: [seeded(agentQuestion, navigatorReply(agentQuestion))],
+};
+const navTurns = navSeed[scenario];
+if (navTurns) chats.set(chatKey(NAVIGATOR_ID, ''), { versions: [navTurns], fresh: false });
+// navTooOld: the workspace on this computer predates the Navigator, so native sends it nothing.
+const tooOld = scenario === 'navTooOld';
+function navigatorSnapshot(args?: Record<string, unknown>) {
+  const place = placeOf(args);
+  const thought = chats.get(chatKey(NAVIGATOR_ID, place))?.versions.some(version => version.length);
+  return { chat: chatSnapshot(NAVIGATOR_ID, place), thinksWith: place ? thought ? { kind: 'cluster', model: 'gpt-5.6-terra' } : null : modelConnected ? { kind: 'copilot', model: connectedModel ?? 'gpt-5.6-terra' } : null,
+    workspaceTooOld: tooOld && !place };
+}
 function chatNew(id: string, args?: Record<string, unknown>) {
   const place = placeOf(args);
   if (chatSnapshot(id, place).busy) throw 'busy';
   chats.set(chatKey(id, place), { versions: chats.get(chatKey(id, place))?.versions ?? [], fresh: true });
 }
 function chatStop(id: string, args?: Record<string, unknown>) {
-  for (const turn of chats.get(chatKey(id, placeOf(args)))?.versions.flat() ?? []) if (turn.answer === null && turn.phase !== 'Failed') { turn.stopped = true; turn.terminationUnconfirmed = true; }
+  for (const turn of chats.get(chatKey(id, placeOf(args)))?.versions.flat() ?? []) if (turn.answer === null && turn.phase !== 'Failed') { turn.stopped = true; turn.hold = false; turn.terminationUnconfirmed = true; }
 }
 // A send names a cluster by its target and AI connection ids, as the app passes them; none means this computer.
 function chatSend(id: string, message: string, args?: Record<string, unknown>) {
   const place = placeOf(args);
   attempts.set(chatKey(id, place), (attempts.get(chatKey(id, place)) ?? 0) + 1);
   if (place && !clusterConfirmed) throw 'clusterUnavailable';
+  if (!place && id === NAVIGATOR_ID && tooOld) throw 'workspaceOutdated';
   if (!place && !(ready() && modelConnected)) throw 'busy';
   if (!chatSnapshot(id, place).canSend) throw 'busy';
   const key = chatKey(id, place);
   const chat = chats.get(key) ?? { versions: [], fresh: true };
   if (chat.fresh || !chat.versions.length) chat.versions.push([]);
   chat.fresh = false;
-  chat.versions.at(-1)!.push({ message, answer: null, phase: '', tools: [], contextRetained: false, terminationUnconfirmed: false, stopUnconfirmed: false, sentAt: now(), startedAt: Date.now(), finishedAt: null, stopped: false });
+  chat.versions.at(-1)!.push({ message, answer: null, phase: '', tools: [], contextRetained: false, terminationUnconfirmed: false, stopUnconfirmed: false, sentAt: now(), startedAt: Date.now(), finishedAt: null, stopped: false, hold: scenario === 'navThinking' });
   chats.set(key, chat);
 }
 
@@ -878,6 +942,10 @@ async function commandReply(command: string, args?: Record<string, unknown>): Pr
     case 'agent_chat_new': chatNew(documentId(args), args); return chatSnapshot(documentId(args), placeOf(args));
     case 'agent_chat_stop': chatStop(documentId(args), args); return chatSnapshot(documentId(args), placeOf(args));
     case 'agent_chat_send': chatSend(documentId(args), String(args?.message ?? ''), args); return chatSnapshot(documentId(args), placeOf(args));
+    case 'navigator_status': case 'navigator_reconnect': return navigatorSnapshot(args);
+    case 'navigator_new': chatNew(NAVIGATOR_ID, args); return navigatorSnapshot(args);
+    case 'navigator_stop': chatStop(NAVIGATOR_ID, args); return navigatorSnapshot(args);
+    case 'navigator_send': chatSend(NAVIGATOR_ID, String(args?.message ?? ''), args); return navigatorSnapshot(args);
     case 'overview_files': return savedFiles();
     case 'overview_agents': return ready()
       ? { state: 'complete', installation, agents: [], observedAt: Math.floor(Date.now() / 1000), observation: null, runActive: false, reason: null }
@@ -915,7 +983,7 @@ function toolbar() {
 }
 
 // `page=` opens a sidebar page the way a click would, so App keeps owning its page state.
-const pages = ['Overview', 'Designer', 'Clusters'];
+const pages = ['Home', 'Overview', 'Designer', 'Clusters'];
 function openPage(name: string) {
   let tries = 0;
   const timer = setInterval(() => {
@@ -931,6 +999,8 @@ export function installPreview() {
     if (!fresh) localStorage.setItem('bridge.welcomeSeen.v1', '1');
     // wsStarting and wsReadyNoAi are a first setup still under way, so their first test is still pending.
     if (!fresh) localStorage.setItem('bridge.firstTest.v1', scenario === 'wsStarting' || scenario === 'wsReadyNoAi' || scenario === 'wsReinstall' ? 'pending' : 'attempted');
+    // A saved job's setup reopened before the person left the guided first run is still guided, as saving it set Welcome seen.
+    if (scenario.startsWith('job')) { localStorage.setItem('bridge.welcomeSeen.v1', '1'); localStorage.setItem('bridge.firstRun.v1', 'active'); }
   } catch { /* Storage is optional in the preview. */ }
   (globalThis as { isTauri?: boolean }).isTauri = true;
   mockWindows('main');

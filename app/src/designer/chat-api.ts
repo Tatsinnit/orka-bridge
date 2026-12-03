@@ -18,6 +18,7 @@ export const chatErrors = {
   permission: 'Your access to this cluster doesn’t allow this task. Ask the cluster’s administrator for access.',
   sessionsUnsupported: 'This cluster’s Orka is too old for Try a task. It needs Orka v0.4.0 or later.',
   clusterUnavailable: 'Bridge couldn’t reach the selected cluster. Reconnect it in Clusters, then try again.',
+  workspaceOutdated: 'The workspace on this computer can’t run this yet. A later Bridge update brings it. Nothing was sent to the workspace.',
   workspaceUnavailable: 'The workspace on this computer stopped answering. Start it again from This computer in Clusters. Your agents and files are kept.',
   placeChanged: 'This conversation was started with another AI connection. Start a new conversation to continue.',
   accessLost: 'Access to the selected cluster needs reconnecting. Reconnect it in Clusters to see this task’s result.',

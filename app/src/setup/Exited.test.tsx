@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import App from '../App';
 import { SAMPLE_DOCUMENT_ID } from '../designer/agent-api';
+import { NAVIGATOR_ID } from '../home/navigator-api';
 import { setupView, workspaceView } from './progress';
 import type { SetupStatus } from './state';
 import { noUpgrade } from './test-upgrade';
@@ -26,6 +27,7 @@ beforeEach(() => {
     if (command === 'agent_open') return { documentId: SAMPLE_DOCUMENT_ID, name: 'web-reader', agent: '---\nname: web-reader\nmodel: gpt-5.6-terra\nkmx:\n  runtime: orka\n  schemaVersion: 1\n  tools: []\n---\nRead pages.', tests: 'Checks' };
     if (command === 'agent_run_status') return { documentId: SAMPLE_DOCUMENT_ID, busy: null, state: 'idle', canRun: false, modelConnected: false, report: null, acknowledged: [], pending: null, error: null };
     if (command === 'agent_chat_status') return { documentId: SAMPLE_DOCUMENT_ID, state: 'ready', busy: false, canSend: true, versions: [{ turns: [] }], error: null, denied: null, keptOnCluster: false, readOnly: false };
+    if (command === 'navigator_status') return { chat: { documentId: NAVIGATOR_ID, state: 'ready', busy: false, canSend: true, error: null, denied: null, keptOnCluster: false, readOnly: false, versions: [{ turns: [] }] }, thinksWith: null, workspaceTooOld: false };
     if (command === 'cluster_places') return { places: [], selectedKey: null, persistenceState: 'complete', accessLost: false };
     if (command === 'cluster_contexts') return [];
     return null;
@@ -49,6 +51,8 @@ test('every surface agrees the workspace stopped, and Restart workspace starts i
   expect(document.body.textContent).not.toMatch(/Couldn't start|Setup failed/);
   expect(screen.queryByText('Ready', { selector: '.pill' })).toBeNull();
   expect(within(screen.getByRole('navigation')).getByText(/stopped/i)).toBeTruthy();
+  await user.click(screen.getByRole('button', { name: 'Home' }));
+  expect(await screen.findByRole('heading', { name: 'The workspace on this computer stopped.' })).toBeTruthy();
   await user.click(screen.getByRole('button', { name: 'Designer' }));
   await waitFor(() => expect(document.body.textContent).toContain('The workspace on this computer stopped. Start it again from This computer in Clusters.'));
   expect(document.body.textContent).not.toContain('Waiting for the workspace to start.');

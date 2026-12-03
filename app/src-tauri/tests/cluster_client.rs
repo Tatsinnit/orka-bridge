@@ -315,6 +315,7 @@ async fn overview_never_lists_bridge_conversation_agents_as_the_persons() {
     *orka.agents.lock().unwrap() = Some(json!({"items":[
         {"metadata":{"name":"web-reader","namespace":"agents","uid":"one"}},
         {"metadata":{"name":format!("bridge-chat-agent-{id}"),"namespace":"agents","uid":"two"}},
+        {"metadata":{"name":format!("bridge-nav-agent-{id}"),"namespace":"agents","uid":"three"}},
         {"metadata":{"name":format!("bridge-run-{id}"),"namespace":"agents","uid":"four"}}
     ],"metadata":{}}));
     let places = reply(session.overview().await);

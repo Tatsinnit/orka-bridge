@@ -4,6 +4,7 @@ export type DesignerView = 'Agent' | 'Try' | 'File';
 /** The Clusters page's views. A cluster's page carries its remembered key; Add a cluster has none. */
 export type ClustersView = { kind: 'places' } | { kind: 'local' } | { kind: 'cluster'; key?: string };
 export type Location =
+  | { page: 'Home' }
   | { page: 'Overview' }
   /** `creating`: the New agent form, shown in place of the open agent. */
   | { page: 'Designer'; documentId?: string; view: DesignerView; creating?: boolean }

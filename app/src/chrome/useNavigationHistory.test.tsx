@@ -4,7 +4,7 @@ import type { Location } from './history';
 import { useNavigationHistory } from './useNavigationHistory';
 
 afterEach(cleanup);
-const home: Location = { page: 'Clusters', view: { kind: 'local' } };
+const home: Location = { page: 'Home' };
 const overview: Location = { page: 'Overview' };
 const clusters: Location = { page: 'Clusters', view: { kind: 'places' } };
 const designer: Location = { page: 'Designer', documentId: 'a', view: 'Agent' };

@@ -23,8 +23,15 @@ pub const CHAT_FAMILY: ChatFamily = ChatFamily {
     task: "bridge-chat-task-",
     session: "bridge-chat-",
 };
-const FAMILIES: [ChatFamily; 1] = [CHAT_FAMILY];
-/// Whether `name` is an Agent generated for a Try a task conversation. These are
+/// The Navigator's conversations on Home. Kept apart from Try a task so neither can
+/// reference, read or stop the other's resources, and so lists can tell them apart.
+pub const NAVIGATOR_FAMILY: ChatFamily = ChatFamily {
+    agent: "bridge-nav-agent-",
+    task: "bridge-nav-task-",
+    session: "bridge-nav-",
+};
+const FAMILIES: [ChatFamily; 2] = [CHAT_FAMILY, NAVIGATOR_FAMILY];
+/// Whether `name` is an Agent generated for a Try a task or Navigator conversation. These are
 /// Bridge's implementation details, not the person's agents: lists leave them out. Display
 /// only; never evidence of ownership or authority to clean anything up.
 pub fn conversation_agent(name: &str) -> bool {
@@ -62,6 +69,24 @@ fn dns_part(s: &str) -> bool {
         && !s.ends_with('-')
 }
 impl ChatRequest {
+    /// Whether this names the Navigator's family, which older guests do not accept.
+    pub fn navigator(&self) -> bool {
+        let named = |name: &str| {
+            [
+                NAVIGATOR_FAMILY.agent,
+                NAVIGATOR_FAMILY.task,
+                NAVIGATOR_FAMILY.session,
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        };
+        self.path.split('/').any(named)
+            || self
+                .body
+                .as_ref()
+                .and_then(|b| b["name"].as_str())
+                .is_some_and(named)
+    }
     /// The local workspace's contract: the fixed namespace, and no cleanup authority.
     pub fn validate(&self) -> Result<(), ProtocolError> {
         self.check(ORKA_NAMESPACE, None)

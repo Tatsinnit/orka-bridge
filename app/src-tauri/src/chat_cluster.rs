@@ -155,6 +155,25 @@ pub async fn send(
     })
 }
 
+/// The selected AI connection's default model, from its Provider in the watched namespace.
+pub fn default_model(
+    reply: &OrkaReply,
+    namespace: &str,
+    provider: &str,
+) -> Result<String, ChatError> {
+    if reply.status != 200
+        || reply.body["metadata"]["name"] != provider
+        || reply.body["metadata"]["namespace"] != namespace
+    {
+        return Err(ChatError::Model);
+    }
+    reply.body["spec"]["defaultModel"]
+        .as_str()
+        .filter(|model| !model.trim().is_empty() && model.len() <= 256)
+        .map(str::to_owned)
+        .ok_or(ChatError::Model)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,8 +223,8 @@ mod tests {
             "another namespace"
         );
         let deletes = [
-            format!("agents/bridge-chat-agent-{HEX}"),
-            format!("sessions/bridge-chat-{HEX}"),
+            format!("agents/bridge-nav-agent-{HEX}"),
+            format!("sessions/bridge-nav-{HEX}"),
         ];
         for path in deletes {
             let delete = ChatRequest {
@@ -304,5 +323,22 @@ mod tests {
         };
         assert_eq!(permission(&post("agents")), ChatPermission::CreateAgents);
         assert_eq!(permission(&post("tasks")), ChatPermission::CreateTasks);
+    }
+
+    #[test]
+    fn default_model_comes_only_from_the_chosen_provider() {
+        let reply = |body| OrkaReply { status: 200, body };
+        let good = json!({"metadata":{"name":"fixture","namespace":"team-a"},"spec":{"defaultModel":"m-1"}});
+        assert_eq!(
+            default_model(&reply(good.clone()), "team-a", "fixture").unwrap(),
+            "m-1"
+        );
+        assert!(default_model(&reply(good.clone()), "team-b", "fixture").is_err());
+        assert!(default_model(
+            &reply(json!({"metadata":{"name":"fixture","namespace":"team-a"},"spec":{}})),
+            "team-a",
+            "fixture"
+        )
+        .is_err());
     }
 }

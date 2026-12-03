@@ -15,6 +15,7 @@ pub mod first_job;
 pub mod job_run;
 pub mod local_results;
 pub mod local_vm;
+pub mod navigator;
 pub mod overview;
 #[path = "overview/places.rs"]
 pub mod overview_places;

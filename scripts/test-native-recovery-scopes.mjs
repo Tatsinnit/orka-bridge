@@ -208,11 +208,11 @@ assert.ok(layoutGate.includes('sidebar tabs must stack in one column left of the
 assert.ok(layoutGate.includes('status card must sit in the sidebar below the tabs'));
 assert.ok(layoutGate.includes('narrow sidebar must be the 60px icon rail'));
 const tab = i => ({ x: 8, y: 40 + 48 * i, width: 216, right: 224, bottom: 80 + 48 * i });
-const labels = ['Overview', 'Designer', 'Clusters'];
+const labels = ['Home', 'Overview', 'Designer', 'Clusters'];
 const wide = { width: 1280, scrollWidth: 1000, clientWidth: 1000, scrollHeight: 700, clientHeight: 700, forms: [], rows: [], checks: [],
-  tabs: [0, 1, 2].map(tab), page: { x: 232 }, labels, described: 3, railNames: 0, brand: true,
+  tabs: [0, 1, 2, 3].map(tab), page: { x: 232 }, guided: false, labels, described: 4, railNames: 0, brand: true,
   titleBar: { bar: { x: 0, right: 1280 }, toggle: { x: 16, right: 44 }, back: { x: 52, right: 80 }, forward: { x: 88, right: 116 }, brand: { x: 126, right: 196 }, theme: { x: 1088, right: 1116 }, controls: { x: 1124, right: 1262 }, fileMenu: 0 },
-  host: { x: 20, y: 740, right: 220 }, hostLabel: { width: 100 }, statusLine: { width: 180 }, statusText: 'Workspace ready', names: 3, subtitles: 3, quiet: [{ start: '0px', end: '0px' }],
+  host: { x: 20, y: 740, right: 220 }, hostLabel: { width: 100 }, statusLine: { width: 180 }, statusText: 'Workspace ready', names: 4, subtitles: 4, quiet: [{ start: '0px', end: '0px' }],
   scrollbar: { width: 'thin', color: 'rgb(90, 90, 90) rgb(240, 240, 240)' }, theme: { page: 'rgb(255, 255, 255)', ink: 'rgb(11, 11, 12)' }, fallback: {} };
 async function gate(layout) {
   return Function('evaluate', 'writeFile', 'join', 'output', `${layoutGate}; return checkLayout('light', 'setup-fit', 'probe');`)(
@@ -220,14 +220,14 @@ async function gate(layout) {
 }
 await gate(wide);
 // Narrow windows: the 60px icon rail, names and status lines clipped for assistive technology, the dot below the tabs.
-const compact = { ...wide, width: 540, names: 0, railNames: 3, tabs: [0, 1, 2].map(i => ({ ...tab(i), width: 44, right: 52 })), page: { x: 60, bottom: 640 },
+const compact = { ...wide, width: 540, names: 0, railNames: 4, tabs: [0, 1, 2, 3].map(i => ({ ...tab(i), width: 44, right: 52 })), page: { x: 60, bottom: 640 },
   titleBar: { ...wide.titleBar, bar: { x: 0, right: 540 }, theme: { x: 348, right: 376 }, controls: { x: 384, right: 522 } },
   host: { x: 8, y: 588, right: 52 }, hostLabel: { width: 1 }, statusLine: { width: 1 } };
 await gate(compact);
 for (const mutation of [
   { page: { x: 76, bottom: 640 } }, { tabs: compact.tabs.map(item => ({ ...item, width: 68, right: 72 })) },
   { host: { x: 8, y: 100, right: 52 } }, { host: { x: 70, y: 588, right: 300 } },
-  { names: 3 }, { railNames: 2 }, { described: 2 }, { labels: labels.slice(1) },
+  { names: 4 }, { railNames: 3 }, { described: 3 }, { labels: labels.slice(1) },
   { hostLabel: { width: 100 } }, { hostLabel: null }, { statusLine: { width: 180 } }, { statusLine: null }, { brand: false },
   // Back and Forward: present, after the toggle and before Bridge, the row inside the 540 window, and no File menu.
   { titleBar: { ...compact.titleBar, back: null } }, { titleBar: { ...compact.titleBar, forward: null } },
@@ -241,11 +241,30 @@ for (const mutation of [
   { tabs: wide.tabs.map((item, i) => i === 2 ? { ...item, y: 100 } : item) },
   { page: { x: 200 } },
   { host: { x: 20, y: 100, right: 220 } }, { host: { x: 240, y: 740, right: 400 } },
-  { names: 2 }, { hostLabel: { width: 1 } }, { statusLine: { width: 1 } },
+  { names: 3 }, { hostLabel: { width: 1 } }, { statusLine: { width: 1 } },
   { quiet: [{ start: '4px', end: '0px' }] }, { scrollbar: { width: 'auto', color: 'auto' } },
   { theme: { page: 'rgb(242, 241, 237)', ink: 'rgb(27, 32, 38)' } },
   { scrollHeight: 703 },
 ]) await assert.rejects(() => gate({ ...wide, ...mutation }));
+// The guided first run spans the window with no sidebar or status card on screen and keeps the status live region.
+// It has no title-bar way out: Show all of Bridge is gone, and only a screen where setup stopped offers Set up later.
+// Any other screen is still held to the sidebar layout above.
+const guided = { ...wide, guided: true, tabs: [], names: 0, subtitles: 0, hostShown: 0, host: { x: 0, y: 0, right: 0, width: 0 }, hostLabel: { width: 0 }, page: { x: 0, right: 1280 }, statusRegion: true, exit: 0, stopped: 0, later: 0,
+  titleBar: { ...wide.titleBar, toggle: null, back: null, forward: null } };
+const stopped = { ...guided, stopped: 1, later: 1 };
+await gate(guided);
+await gate({ ...guided, width: 540, page: { x: 0, right: 540 } });
+await gate(stopped);
+await gate({ ...stopped, width: 540, page: { x: 0, right: 540 } });
+// A paused setup offers Set up later without a failure callout.
+await gate({ ...guided, later: 1 });
+for (const mutation of [
+  { tabs: wide.tabs }, { names: 4 }, { hostShown: 1 }, { page: { x: 232, right: 1280 } }, { page: { x: 0, right: 1000 } },
+  { statusRegion: false }, { exit: 1 }, { stopped: 1 }, { titleBar: wide.titleBar }, { titleBar: { ...guided.titleBar, fileMenu: 1 } },
+]) await assert.rejects(() => gate({ ...guided, ...mutation }));
+for (const mutation of [{ later: 0 }, { exit: 1 }]) await assert.rejects(() => gate({ ...stopped, ...mutation }));
+assert.ok(layoutGate.includes("node.textContent.trim() === 'Show all of Bridge'") && layoutGate.includes("node.textContent.trim() === 'Set up later'"), 'the guided gate must measure the controls by their names');
+await assert.rejects(() => gate({ ...guided, guided: false }));
 // The compact Change image must be framed before requesting its screenshot.
 const changeCapture = source.match(/if \(name\.startsWith\('ai-removal-'\)\) \{([\s\S]*?)\n      await clickAction\('Remove saved sign-in'\);/)?.[1];
 assert.ok(changeCapture);
@@ -433,11 +452,13 @@ assert.ok(model.includes('let upgradeText = !found && name.hasPrefix("local-upgr
 assert.ok(model.includes('require(found || nativeText || upgradeText || chatText || workspaceControl || overviewControl || overviewHeading'), 'native upgrade evidence must feed the original hard capture assertion');
 // Context choices are buttons named by their context; only an exact, drawn choice in a cluster picker capture may stand in for missed OCR.
 assert.ok(model.includes('let pickerChoice = !found && (name.hasPrefix("cluster-picker-") || name.hasPrefix("cluster-account-picker-")) && nativeWorkspaceButtonIsVisible(value)'), 'picker choices must fall back only to an exact visible named button');
+// The guided title-bar row is found from the Setup progress list, which WebKit reports as a group under list-style: none.
+assert.ok(smoke.includes('["AXList", "AXGroup"].contains(attribute(element, "AXRole") as? String ?? "")') && smoke.includes('main.minY > list.maxY, main.minY - list.minY < 100'), 'the guided row must come from the labelled Setup progress list');
 assert.match(model, /theme\s*==\s*"dark"\s*\?\s*\[\s*9\s*,\s*9\s*,\s*10\s*\]\s*:\s*\[\s*255\s*,\s*255\s*,\s*255\s*\]/, 'native model captures must declare exact Orka paper in both themes');
 assert.ok(model.includes('Native fixture does not use Orka paper'), 'native model captures must reject a different rendered paper colour');
 assert.ok(model.includes('let paper = pageGutter()') && model.includes('x: ((paper.x - windowFrame.minX) * CGFloat(image.width) / windowFrame.width).rounded(.down)') && model.includes('y: ((paper.y - windowFrame.minY) * CGFloat(image.height) / windowFrame.height).rounded(.down)'), 'native theme sampling must use an integral pixel in the page panel, below the title bar');
 const modelGutter = model.slice(model.indexOf('func sidebarButton('), model.indexOf('func setOverviewExpanded('));
-assert.ok(modelGutter.includes('.compactMap(nativeBounds).min { $0.minX < $1.minX }') && !modelGutter.includes('AXEnabled') && modelGutter.includes('CGPoint(x: nav.maxX + 16, y: y ?? toggle.midY + 22 + 20)') && modelGutter.includes('fail("Cannot locate the native sidebar beside the page")'), 'the page sample must sit in the panel\'s bare left padding beside the actual sidebar, also behind an inert picker, and fail rather than guess');
+assert.ok(modelGutter.includes('.compactMap(nativeBounds).min { $0.minX < $1.minX }') && !modelGutter.includes('AXEnabled') && modelGutter.includes('CGPoint(x: nav.maxX + 16, y: y ?? home.minY + 8)') && modelGutter.includes('fail("Cannot locate the native sidebar beside the page")'), 'the page sample must sit in the panel\'s bare left padding beside the actual sidebar, also behind an inert picker, and fail rather than guess');
 assert.ok(model.includes('guard let capturedWindow = window() else') && model.includes('String(capturedWindow.0)') && model.includes('let windowFrame = capturedWindow.1'), 'native theme sampling must use the same window identity and geometry as its screenshot');
 assert.ok(model.includes('var largest: (CGWindowID, CGRect)?') && model.includes('(candidate[kCGWindowOwnerPID as String] as? Int32) == child.processIdentifier') && model.includes('(candidate[kCGWindowLayer as String] as? Int) == 0') && model.includes('let area = rect.width * rect.height') && model.includes('if area > largestArea') && model.includes('largest = (id, rect)'), 'native capture must select the largest owned layer-zero window, not a transient auxiliary window');
 // No picker dims the page: the context and account pickers have a transparent backdrop and the tool picker is a
@@ -453,7 +474,7 @@ const nativeControlValue = model.slice(model.indexOf('func nativeControl(_ label
 assert.ok(model.includes('nativeSelectedControlLabelMatches("ServiceAccount: team-runner"') && model.includes('nativeSelectedControlLabelMatches("ServiceAccount: task-reader"') && model.includes('selected control rejects wrong value'), 'the native matcher self-test must reject a correctly labelled control holding the wrong account');
 assert.ok(nativeControlValue.includes('["AXButton", "AXPopUpButton"].contains') && nativeControlValue.includes('nativeSelectedControlLabelMatches(value, label: label, expected: expected)') && nativeControlValue.includes('controls.count == 1') && nativeControlValue.includes('func nativeControlShowsObservedOCRValue') && nativeControlValue.includes('current.0 == captured.0, current.1 == captured.1') && nativeControlValue.includes('let frame = captured.1') && nativeControlValue.includes('frame.minX + box.minX * frame.width') && nativeControlValue.includes('frame.maxY - box.maxY * frame.height') && nativeControlValue.includes('box.width * frame.width, height: box.height * frame.height') && nativeControlValue.includes('observed.contains(text)') && nativeControlValue.includes('bounds.insetBy(dx: -2, dy: -2).contains(ocrBounds)') && nativeControlValue.includes('matches.count == 1'), 'the observed account OCR alias must appear exactly once inside the unique exact-value native control in the unchanged captured window');
 const nativeOverviewHeading = model.slice(model.indexOf('func nativeOverviewHeadingIsVisible('), model.indexOf('func nativeChatTextIsVisible('));
-assert.ok(nativeOverviewHeading.includes('guard let top = (enabledButton("Collapse sidebar") ?? enabledButton("Expand sidebar")).flatMap(nativeBounds).map({ $0.midY + 22 }) else { return false }') && nativeOverviewHeading.includes('bounds.minY >= top + 8') && nativeOverviewHeading.includes('bounds.maxY <= window()!.1.maxY - 32'), 'Overview heading fallback must stay inside the active page viewport and clear of fixed chrome');
+assert.ok(nativeOverviewHeading.includes('guard let top = enabledButton("Home").flatMap(nativeBounds).map({ $0.minY - 12 }) else { return false }') && nativeOverviewHeading.includes('bounds.minY >= top + 8') && nativeOverviewHeading.includes('bounds.maxY <= window()!.1.maxY - 32'), 'Overview heading fallback must stay inside the active page viewport and clear of fixed chrome');
 assert.ok(smoke.includes('let backMiss = ["Pack to clusters", "back to clusters"].contains(where: text.contains)') && smoke.includes('backMiss && visibleButtons("Back to clusters").count == 1'), 'Manage captures must pair observed Geist Back OCR misses with the exact visible native button');
 // CSS capitals (pills, section labels) are the only accepted variant of authored copy, in OCR and AX text alike.
 for (const [name, text] of [['native-model-macos.swift', model], ['native-smoke.swift', smoke]]) {
@@ -508,7 +529,7 @@ assert.ok(overviewResult.includes('enabledButton("Show places for \\(agent)")') 
 assert.ok(model.includes('theme == "dark" && size == "wide" && scene == "earlier-failed"') && model.includes('pixels.contains("lot & passed, derore your edle")') && model.includes('showsText(pixels, "Failed") && pixels.contains("Run tests")') && model.includes('nativeOverviewResultIsVisible("pr-summary", before: "release-notes", "1 of 2 passed, before your edit")') && model.includes('expected.allSatisfy { showsText(pixels, $0) } || failedCountMiss'), 'only the observed dark wide Overview verdict OCR miss may use exact card-scoped native evidence for a count');
 assert.ok(model.includes('let pillMiss = !showsText(pixels, expected[0]) && expected.dropFirst().allSatisfy { showsText(pixels, $0) }') && model.includes('&& nativeOverviewResultIsVisible(agent, before: next, expected[0])') && model.includes('|| failedCountMiss || pillMiss,'), 'a missed pill word alone may use exact native text inside its own agent\'s expanded places; every other line must be read');
 assert.ok(!model.includes('by-cluster') && !model.includes('by-agent'), 'native model fixtures must not retain grouping controls');
-assert.ok(model.includes('Cannot bring Overview disclosure into view') && model.includes('let top = pageTop()') && model.includes('func pageTop() -> CGFloat { (enabledButton("Collapse sidebar") ?? enabledButton("Expand sidebar")).flatMap(nativeBounds).map { $0.midY + 22 }'), 'native Overview disclosures must be brought clear of fixed navigation before pointer activation');
+assert.ok(model.includes('Cannot bring Overview disclosure into view') && model.includes('let top = pageTop()') && model.includes('func pageTop() -> CGFloat { enabledButton("Home").flatMap(nativeBounds).map { $0.minY - 12 }'), 'native Overview disclosures must be brought clear of fixed navigation before pointer activation');
 assert.ok(model.includes('capture("local-overview-ai-disconnected-collapsed-\\(size)", ["Your agents"])') && model.includes('require(nativeResultTextIsVisible("Connect the AI in Clusters to try a task or run tests on this computer.")'), 'disconnected Overview must verify the exact native reason without fragile OCR of AI/Al');
 assert.ok(smoke.includes('Show places for web-reader') && smoke.includes('overview-fixture-multiple-places-expanded'), 'native smoke must expand the agent list before proving per-place evidence');
 assert.ok(!smoke.includes('heading: "fixture-secondary"'), 'place names are marks or evidence labels, never list headings');
@@ -727,6 +748,16 @@ for (const name of ['upgrade-refresh-pending', 'upgrade-refresh-busy', 'upgrade-
 assert.throws(() => auditUpgrade([{ command: 'workspace_upgrade_status', args: { refresh: true } }], 'upgrade-refresh-arbitrary', 'fixture-transaction'));
 // Old isolated-world React pollers may still retire their own first-test intent;
 // their synthetic preferences must not change a later scene's identity.
+// Guided first-run screens have no sidebar: the smoke walk anchors the page under the guided title-bar row, finds
+// Start with an example as the native button and leaves guidance through the fixture cluster.
+assert.ok(smoke.includes('guard let row = guidedTitleRow() else { fail("Cannot locate the native sidebar or the guided title bar for the page viewport") }')
+  && smoke.includes('return CGRect(x: rect.minX, y: row.maxY, width: rect.width, height: max(0, rect.maxY - row.maxY))')
+  && smoke.includes('== "Setup progress" }') && smoke.includes('bounds.width >= rect.width * 0.9, bounds.height < 100'), 'guided pages must be anchored under the actual guided title-bar row');
+assert.ok(!smoke.includes('Show all of Bridge') && smoke.includes('"Using the fixture cluster did not end the guided first run and bring back the sidebar"')
+  && smoke.indexOf('clickButton("Use this cluster")', smoke.indexOf('func leaveGuidedFirstRun()')) < smoke.indexOf('clickButton("Remove cluster")', smoke.indexOf('func leaveGuidedFirstRun()'))
+  && smoke.includes('require(nativeButtons("Manage").isEmpty && nativeTextIsVisible("No other clusters added yet"), "The fixture cluster used to leave guidance was not forgotten")')
+  && !smoke.slice(smoke.indexOf('func leaveGuidedFirstRun()'), smoke.indexOf("// A point in the page's bare left padding:")).includes('"On this computer"')
+  && (smoke.match(/leaveGuidedFirstRun\(\)\n\s*clickTab\(/g) ?? []).length >= 2, 'the walk must leave guidance through the fixture cluster, forget it, and use the sidebar only afterwards');
 assert.ok(!/topCandidates\(1\)\.first\?\.string == "Start with an example"/.test(smoke) && !smoke.includes('clickText("Start with an example"') && smoke.includes('clickButton("Start with an example")'), 'Welcome\'s actions are found as native buttons, not as exact OCR lines');
 // The walk reads visible text in its authored case: capitals drawn by CSS map back to the app's words, nothing else.
 {

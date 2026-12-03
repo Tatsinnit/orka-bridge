@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { type ChatCall, type ChatCommand, type ChatPlace, type ChatSnapshot, chatCall, snapshotErrorMessage } from './chat-api';
+import { type ChatCall, type ChatCommand, type ChatPlace, type ChatSnapshot, chatCall, chatErrors, snapshotErrorMessage } from './chat-api';
 
 // A submitted message waiting to appear as a turn. scrollTop and readerMovedAway belong to the caller's scrolling.
 // `attempts` is the conversation's send count when it was submitted; a later count says native answered this send.
@@ -12,11 +12,13 @@ export type TurnOptions = {
   resumeFollow?: () => void;
   // Read when a message is submitted, so the caller can tell later whether the reader moved.
   scrollTop?: () => number | undefined;
-  // The native command set to use; Try a task's by default.
+  // The native command set to use; Try a task's by default. The Navigator has its own.
   call?: ChatCall;
   // The selected place: a connected cluster, or this computer when absent. Every command names it, and
   // switching shows that place's own conversation.
   place?: ChatPlace;
+  // How the native errors read for this caller; Try a task's by default.
+  errors?: Record<keyof typeof chatErrors, string>;
 };
 
 // Polls one agent's native turn state and reconciles commands against it. A lost reply is never treated as a
@@ -56,7 +58,7 @@ export function useTurn(documentId: string, blocked: string | undefined, options
       if (!value.busy && (value.state === 'contextUnavailable' || (!submitted.uncertain || answered) && value.state === 'ready')) {
         pending.current = undefined; setAwaitingTurn(false);
         // It ended before it became a turn: keep it on screen with why.
-        setFailed({ message: submitted.message, reason: snapshotErrorMessage(value) ?? notSent });
+        setFailed({ message: submitted.message, reason: snapshotErrorMessage(value, hooks.current.errors) ?? notSent });
       }
     }
     if (submitted && !pending.current) setError(current => current?.uncertainSend ? undefined : current);

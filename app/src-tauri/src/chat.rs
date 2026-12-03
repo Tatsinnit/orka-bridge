@@ -7,8 +7,8 @@ use crate::{
     runtime::types::RuntimeError,
 };
 use bridge_runtime_protocol::{
-    ChatFamily, ChatMethod, ChatRequest, ModelConnection, ModelPhase, OrkaReply, Uuid, CHAT_FAMILY,
-    MAX_ORKA_BODY, ORKA_NAMESPACE,
+    ChatFamily, ChatMethod, ChatRequest, ModelConnection, ModelPhase, ModelSelection, OrkaReply,
+    Uuid, CHAT_FAMILY, MAX_ORKA_BODY, NAVIGATOR_FAMILY, ORKA_NAMESPACE,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -59,6 +59,8 @@ pub enum ChatError {
     SessionsUnsupported,
     /// The selected cluster is not connected in this run, or its access could not be rechecked.
     ClusterUnavailable,
+    /// This computer's workspace image predates the Navigator; nothing was sent to it.
+    WorkspaceOutdated,
     /// This computer's workspace stopped serving its channel; it needs a restart.
     WorkspaceUnavailable,
     /// This place's conversation was started on another AI connection; start a new one.
@@ -122,6 +124,8 @@ struct Entry {
     context: Option<Context>,
     lease: Option<Arc<OwnedMutexGuard<()>>>,
     stop: watch::Sender<bool>,
+    /// The model this conversation last thought with, and whether on a cluster. Display only.
+    thinks: Option<(ModelSelection, bool)>,
     used: u64,
     /// Its cluster was forgotten while this turn worked: the conversation is forgotten when it ends.
     forgotten: bool,
@@ -144,6 +148,7 @@ impl Entry {
             context: None,
             lease: None,
             stop: watch::channel(false).0,
+            thinks: None,
             used: 0,
             forgotten: false,
         }
@@ -179,16 +184,19 @@ impl Entry {
         self.view.can_send = safe && self.view.state == ChatState::Ready;
     }
 }
-/// What a conversation's Agent is built from, read natively; the renderer supplies only the
-/// message.
+/// What a conversation's Agent is built from. Both are read natively; the renderer
+/// supplies only the message.
 pub enum ChatSource {
     /// A saved agent file, captured when the message is sent.
     Document(Arc<AgentFolder>),
+    /// The Navigator's fixed instructions with this summary of the saved agents.
+    Navigator(String),
 }
 impl ChatSource {
     fn family(&self) -> ChatFamily {
         match self {
             Self::Document(_) => CHAT_FAMILY,
+            Self::Navigator(_) => NAVIGATOR_FAMILY,
         }
     }
 }
@@ -310,6 +318,19 @@ impl ChatOwner {
             Mutex::default(),
         ))
     }
+    /// The model this place's conversation last thought with, and whether on a cluster.
+    pub fn thinks_with_on(&self, id: DocumentId, place: &Place) -> Option<(ModelSelection, bool)> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(&(id, place.clone()))
+            .and_then(|e| e.thinks.clone())
+    }
+    /// The model the local conversation last thought with (this computer).
+    pub fn thinks_with(&self) -> Option<ModelSelection> {
+        self.thinks_with_on(crate::navigator::CONVERSATION, &Place::ThisComputer)
+            .map(|(selection, _)| selection)
+    }
     /// Forget local conversations without sending cleanup to either workspace. Cluster
     /// conversations do not depend on the workspace and are kept.
     pub fn retire_for_workspace_replacement(&self) {
@@ -369,6 +390,29 @@ impl ChatOwner {
     ) -> Result<ChatSnapshot, ChatError> {
         let id = folder.document_id();
         self.admit(channel, id, ChatSource::Document(folder), message)
+    }
+    /// One message to the Navigator's single conversation, built from the bundled
+    /// instructions and `saved_agents`, a native summary of the saved agents.
+    pub fn send_navigator(
+        self: &Arc<Self>,
+        vm: Arc<LocalVm>,
+        saved_agents: String,
+        message: String,
+    ) -> Result<ChatSnapshot, ChatError> {
+        self.send_navigator_on(Channel::Local(vm), saved_agents, message)
+    }
+    pub fn send_navigator_on(
+        self: &Arc<Self>,
+        channel: Channel,
+        saved_agents: String,
+        message: String,
+    ) -> Result<ChatSnapshot, ChatError> {
+        self.admit(
+            channel,
+            crate::navigator::CONVERSATION,
+            ChatSource::Navigator(saved_agents),
+            message,
+        )
     }
     fn admit(
         self: &Arc<Self>,
@@ -577,6 +621,7 @@ impl ChatOwner {
         if let Some(previous) = e.context.take() {
             self.clean_up(key, previous);
         }
+        e.thinks = None;
         e.view.state = ChatState::Ready;
         e.view.can_send = true;
         e.view.error = None;
@@ -634,6 +679,14 @@ impl ChatOwner {
             }
         }
     }
+    fn set_thinks(&self, key: &Key, epoch: u64, thinks: (ModelSelection, bool)) {
+        let mut entries = self.0.lock().unwrap();
+        if key.1 != Place::ThisComputer || self.2.load(Ordering::Relaxed) == epoch {
+            if let Some(entry) = entries.get_mut(key) {
+                entry.thinks = Some(thinks);
+            }
+        }
+    }
     fn current(&self, key: &Key, epoch: u64) -> bool {
         key.1 != Place::ThisComputer || self.2.load(Ordering::Relaxed) == epoch
     }
@@ -688,6 +741,7 @@ impl ChatOwner {
                         error,
                         ChatError::Permission
                             | ChatError::SessionsUnsupported
+                            | ChatError::WorkspaceOutdated
                             | ChatError::WorkspaceUnavailable
                             | ChatError::ClusterUnavailable
                             | ChatError::AccessLost
@@ -715,6 +769,7 @@ impl ChatOwner {
                                 | ChatError::SessionsUnsupported
                                 | ChatError::ClusterUnavailable
                                 | ChatError::AccessLost
+                                | ChatError::WorkspaceOutdated
                                 | ChatError::WorkspaceUnavailable
                         ) {
                     ChatState::Ready
@@ -860,7 +915,7 @@ impl Worker {
             Channel::Cluster(cluster) => Some(cluster),
         }
     }
-    async fn binding(&self, retained: bool) -> Result<Binding, ChatError> {
+    async fn binding(&self, retained: bool, navigator: bool) -> Result<Binding, ChatError> {
         let previous = self
             .context
             .as_ref()
@@ -882,6 +937,11 @@ impl Worker {
             if let Some(binding) = &previous {
                 return Ok(binding.clone());
             }
+            // A guest that predates the Navigator's names stops serving its channel on the
+            // first such request, so none is ever sent to it.
+            if navigator && !client.navigator_chat() {
+                return Err(ChatError::WorkspaceOutdated);
+            }
             let model = client.model_status().map_err(|_| lost(client))?;
             if model.phase != ModelPhase::Ready {
                 return Err(ChatError::Model);
@@ -898,6 +958,9 @@ impl Worker {
         let Some(cluster) = self.cluster() else {
             return self
                 .borrow(true, move |_, client| {
+                    if r.navigator() && !client.navigator_chat() {
+                        return Err(ChatError::WorkspaceOutdated);
+                    }
                     client.chat_request(r.clone()).map_err(|_| lost(client))
                 })
                 .await;
@@ -922,6 +985,12 @@ impl Worker {
             }
         }
     }
+    /// The chosen AI connection's default model, which the Navigator thinks with on a cluster.
+    async fn default_model(&self) -> Result<String, ChatError> {
+        let cluster = self.cluster().ok_or(ChatError::Model)?;
+        let reply = self.get(&format!("providers/{}", cluster.provider)).await?;
+        crate::chat_cluster::default_model(&reply, &cluster.namespace, &cluster.provider)
+    }
     async fn get(&self, path: &str) -> Result<OrkaReply, ChatError> {
         self.request(request(ChatMethod::Get, path, None, None))
             .await
@@ -939,7 +1008,12 @@ impl Worker {
     }
     async fn run(&mut self, send: Option<(ChatSource, String)>) -> Result<(), ChatError> {
         // Identify the boot before sending *any* retained name, including during reconnect.
-        let binding = self.binding(send.is_none()).await?;
+        let navigator = matches!(send, Some((ChatSource::Navigator(_), _)));
+        let binding = self.binding(send.is_none(), navigator).await?;
+        if let Binding::Local { connection, .. } = &binding {
+            self.owner
+                .set_thinks(&self.id, self.epoch, (connection.selection.clone(), false));
+        }
         if let Some((origin, message)) = send {
             let family = origin.family();
             let source = match origin {
@@ -949,6 +1023,23 @@ impl Worker {
                         .map_err(|_| ChatError::Source)?
                         .map_err(|_| ChatError::Source)?
                 }
+                // A Navigator conversation keeps the instructions it started with, so a newly
+                // saved agent does not cost it its Session. A new model starts a new one.
+                ChatSource::Navigator(saved) => {
+                    match self.context.as_ref().filter(|c| c.binding == binding) {
+                        Some(c) => c.source.clone(),
+                        None => match &binding {
+                            Binding::Local { connection, .. } => {
+                                crate::navigator::agent_source(&connection.selection.model, &saved)
+                            }
+                            // Never this computer's saved agents: see `navigator::ON_A_CLUSTER`.
+                            Binding::Cluster { .. } => crate::navigator::agent_source(
+                                &self.default_model().await?,
+                                crate::navigator::ON_A_CLUSTER,
+                            ),
+                        },
+                    }
+                }
             };
             let parsed = ParsedAgent::parse(&source).map_err(|_| ChatError::Source)?;
             if parsed.has_unknown_local_builtin() {
@@ -956,6 +1047,15 @@ impl Worker {
             }
             if parsed.has_unsupported_local_tool() {
                 return Err(ChatError::UnsupportedTool);
+            }
+            if let Binding::Cluster { provider, .. } = &binding {
+                let selection = ModelSelection {
+                    vendor: None,
+                    provider: provider.clone(),
+                    model: parsed.model().to_owned(),
+                };
+                self.owner
+                    .set_thinks(&self.id, self.epoch, (selection, true));
             }
             let fresh = self
                 .context
@@ -1712,6 +1812,34 @@ mod tests {
     fn each_source_creates_only_its_own_family_of_names() {
         let folder = Arc::new(AgentFolder::new(None));
         assert_eq!(ChatSource::Document(folder).family(), CHAT_FAMILY);
+        assert_eq!(
+            ChatSource::Navigator(String::new()).family(),
+            NAVIGATOR_FAMILY
+        );
+        let planned = Planned::new(NAVIGATOR_FAMILY.agent, ORKA_NAMESPACE, json!({}));
+        assert!(planned.name().starts_with("bridge-nav-agent-"));
+        assert!(planned.request("agents").validate().is_ok());
+    }
+
+    #[tokio::test]
+    async fn navigator_rejects_empty_messages_before_admission_and_starts_unbound() {
+        let owner = ChatOwner::new(tokio::runtime::Handle::current());
+        let vm = LocalVm::unavailable();
+        assert!(owner.thinks_with().is_none());
+        assert_eq!(
+            owner
+                .send_navigator(vm.clone(), "- web-reader".into(), " \n ".into())
+                .unwrap_err(),
+            ChatError::InvalidMessage
+        );
+        assert!(owner.0.lock().unwrap().is_empty());
+        // The Navigator's conversation is a fixed key that never names a saved file.
+        assert_ne!(crate::navigator::CONVERSATION, DocumentId::SAMPLE);
+        assert!(owner
+            .status(crate::navigator::CONVERSATION)
+            .versions
+            .is_empty());
+        assert!(vm.try_authoring().is_some());
     }
 
     #[test]

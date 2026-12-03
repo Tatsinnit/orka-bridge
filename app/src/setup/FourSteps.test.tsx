@@ -120,6 +120,7 @@ test('a submitted job projects the same workspace and model states onto three tr
 
 test('a saved job\'s step says Result ready once its run screen has one, and setup offers no second way to run it', () => {
   const view = render(<SetupProgress {...actions} job status={status('ready')} modelState="connected" />);
+  expect(screen.queryByRole('button', { name: 'Ask the Navigator' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'See an example first' })).toBeNull();
   view.rerender(<SetupProgress {...actions} job jobResult status={status('ready')} modelState="connected" />);
   expect(within(screen.getByRole('list', { name: 'Setup steps' })).getByText('Run your job', { selector: 'b' }).closest('li')?.textContent).toBe('Run your jobResult ready');

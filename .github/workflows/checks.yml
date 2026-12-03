@@ -248,7 +248,14 @@ jobs:
           # Must precede any fixture walk: use the fresh hosted-CI known-folder profile.
           New-Item -ItemType Directory -Force windows-artifact/native-lifecycle | Out-Null
           git rev-parse HEAD | Set-Content windows-artifact/native-lifecycle/head.txt
-          & ../scripts/native-lifecycle-windows.ps1 -Executable src-tauri/target/debug/orka-bridge.exe -Output windows-artifact/native-lifecycle
+          # Loopback cluster fixture: the walk uses it only to leave the guided first run, then forgets it.
+          $env:BRIDGE_WALK_KUBECONFIG = Join-Path $env:RUNNER_TEMP 'lifecycle-kubeconfig.json'
+          $fixture = Start-Process python -ArgumentList @('../scripts/cluster-card-fixture.py', $env:BRIDGE_WALK_KUBECONFIG) -NoNewWindow -PassThru
+          try {
+            for ($i = 0; $i -lt 50 -and !((Test-Path $env:BRIDGE_WALK_KUBECONFIG) -and (Get-Item $env:BRIDGE_WALK_KUBECONFIG).Length); $i++) { Start-Sleep -Milliseconds 100 }
+            if (!((Test-Path $env:BRIDGE_WALK_KUBECONFIG) -and (Get-Item $env:BRIDGE_WALK_KUBECONFIG).Length)) { throw 'Cluster fixture did not start' }
+            & ../scripts/native-lifecycle-windows.ps1 -Executable src-tauri/target/debug/orka-bridge.exe -Output windows-artifact/native-lifecycle
+          } finally { Stop-Process -Id $fixture.Id -Force -ErrorAction SilentlyContinue }
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Windows native recovery renderer fixtures (no VM or credentials)
         if: runner.os == 'Windows' && matrix.suite == 'bundle'
@@ -316,7 +323,13 @@ jobs:
             else defaults delete -g AppleInterfaceStyleSwitchesAutomatically 2>/dev/null || true; fi
             return "$status"
           }
-          trap restore_lifecycle_theme EXIT
+          # Loopback cluster fixture: the walk uses it only to leave the guided first run, then forgets it.
+          python3 ../scripts/cluster-card-fixture.py "$RUNNER_TEMP/lifecycle-kubeconfig.json" &
+          fixture_pid=$!
+          trap 'kill "$fixture_pid"; restore_lifecycle_theme' EXIT
+          for _ in {1..50}; do test -s "$RUNNER_TEMP/lifecycle-kubeconfig.json" && break; sleep 0.1; done
+          test -s "$RUNNER_TEMP/lifecycle-kubeconfig.json"
+          export BRIDGE_WALK_KUBECONFIG="$RUNNER_TEMP/lifecycle-kubeconfig.json"
           mkdir -p native-lifecycle
           git rev-parse HEAD > native-lifecycle/head.txt
           theme="${{ matrix.theme }}"

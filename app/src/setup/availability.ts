@@ -8,6 +8,8 @@ export const unavailableCopy = {
   line: 'Not available on this build',
   // Said wherever This computer would otherwise wait, be stopped or start.
   detail: "This computer can't run agents on this build. Use a cluster you already have.",
+  // Home's card where the Navigator would wait for this computer.
+  title: 'Not available on this build.',
   welcome: "This build can't run agents here. Next, you connect a cluster you already have.",
   // Beside Welcome's job box: a job starts setup on this computer, which this build can't do.
   job: "A job can't be started on this computer on this build.",

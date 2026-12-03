@@ -240,6 +240,12 @@ try {
         setup: (() => { const root = shown('.workspace-setup-grid')[0]; if (!root) return null; const get = selector => rect(root.querySelector(selector)); return { progress: get('.setup-progress'), model: get('.setup-model-slot:not(:empty)'), meet: get('.workspace-meet') }; })(),
         designer: (() => { const root = shown('.designer-work')[0]; if (!root) return null; const get = selector => rect([...root.querySelectorAll(selector)].find(node => node.getClientRects().length)); return { tests: get('.designer-tests:not([hidden])'), editor: get('.designer-editing') ?? get('.designer-file'), send: get('.send-panel:not([hidden])'), history: get('.send-history') }; })(),
         fallback: { file: rect(shown('.designer > .designer-file')[0]), history: rect(shown('.designer > .designer-checks .send-history')[0]) },
+        guided: !!document.querySelector('.app-shell.guided'), hostShown: shown('.host-chip').length,
+        // Guidance has no title-bar way out; a screen where setup stopped (a failed check, start, AI connection or test) offers Set up later.
+        exit: shown('button').filter(node => node.textContent.trim() === 'Show all of Bridge').length,
+        stopped: shown('.workspace-failure, .workspace-preflight.alert-failed, .first-test-recovery').length,
+        later: shown('button').filter(node => node.textContent.trim() === 'Set up later' && !node.disabled).length,
+        statusRegion: (() => { const footer = document.querySelector('footer.status-bar'), region = footer?.querySelector('[role="status"]'); return !!region && [footer, region].every(node => getComputedStyle(node).display !== 'none' && getComputedStyle(node).visibility !== 'hidden'); })(),
       };
     })()`);
     const fail = reason => { throw Error(`${name}/${size}: ${reason}: ${JSON.stringify(layout)}`); };
@@ -247,22 +253,32 @@ try {
     if (layout.scrollWidth > layout.clientWidth + 2) fail('page overflows horizontally');
     if (size === 'setup-fit' && layout.scrollHeight > layout.clientHeight + 2) fail('page overflows vertically');
     if (layout.titleBar?.fileMenu) fail('title bar must not draw a File menu');
-    // Back and Forward follow the sidebar toggle, before Bridge; the whole row fits the window down to its 540 minimum.
-    const bar = layout.titleBar;
-    const row = bar && [bar.toggle, bar.back, bar.forward, bar.brand, bar.theme, bar.controls].filter(Boolean);
-    if (!bar?.toggle || !bar.back || !bar.forward || !bar.brand || !bar.theme) fail('title bar must show the sidebar toggle, Back, Forward, Bridge and the theme button');
-    if (row.some((item, index) => index > 0 && item.x < row[index - 1].right - 0.5) || row.at(-1).right > layout.width + 1) fail('title bar controls must sit in one row, in order, inside the window');
-    if (layout.tabs.length !== 3 || layout.tabs.some(tab => Math.abs(tab.x - layout.tabs[0].x) > 1 || Math.abs(tab.width - layout.tabs[0].width) > 1 || tab.right > layout.page.x) || layout.tabs.some((tab, index) => index > 0 && tab.y < layout.tabs[index - 1].bottom)) fail('sidebar tabs must stack in one column left of the page');
-    // Wide windows show the full sidebar with the status card below the tabs; narrow ones the 60px icon rail, whose
-    // status card keeps only its dot and whose names and status lines stay for assistive technology, off screen.
-    if (layout.host.right > layout.page.x || layout.host.y < layout.tabs.at(-1).bottom) fail('status card must sit in the sidebar below the tabs');
-    if (layout.width <= 820) {
-      if (layout.page.x > 62 || layout.tabs.some(tab => tab.width > 46)) fail('narrow sidebar must be the 60px icon rail');
-      // Welcome leaves Overview without a status line (App.tsx), so only the other two tabs are described there.
-      if (layout.names || layout.railNames !== 3 || layout.labels?.join() !== 'Overview,Designer,Clusters' || layout.described !== (name === 'welcome' ? 2 : 3)) fail('rail tabs must keep their names and status descriptions for assistive technology, off screen');
-      if (!(layout.hostLabel && layout.hostLabel.width <= 1) || layout.statusText && !(layout.statusLine && layout.statusLine.width <= 1)) fail('rail status card must show only its dot and keep the place and status line for assistive technology');
-      if (!layout.brand) fail('narrow title bar must keep Bridge and the sidebar toggle');
-    } else if (layout.names !== 3 || layout.statusText && !(layout.statusLine?.width > 1) || !(layout.hostLabel?.width > 1)) fail('page names, place and status line must stay visible');
+    if (layout.guided) {
+      if (layout.titleBar?.back || layout.titleBar?.forward) fail('guided first run must not show Back and Forward');
+      // The guided first run is the whole window under the title bar: no sidebar or status card on screen. The
+      // status card's live region stays in the accessibility tree. The way out is offered only where setup stopped.
+      if (layout.tabs.length || layout.names || layout.hostShown) fail('guided first run must not show the sidebar or status card');
+      if (layout.page.x > 1 || layout.page.right < layout.width - 1) fail('guided page must span the window');
+      if (!layout.statusRegion) fail('guided first run must keep the status live region in the accessibility tree');
+      if (layout.exit) fail('guided screens must not offer Show all of Bridge');
+      if (layout.stopped && !layout.later) fail('guided screens where setup stopped must offer Set up later');
+    } else {
+      // Back and Forward follow the sidebar toggle, before Bridge; the whole row fits the window down to its 540 minimum.
+      const bar = layout.titleBar;
+      const row = bar && [bar.toggle, bar.back, bar.forward, bar.brand, bar.theme, bar.controls].filter(Boolean);
+      if (!bar?.toggle || !bar.back || !bar.forward || !bar.brand || !bar.theme) fail('title bar must show the sidebar toggle, Back, Forward, Bridge and the theme button');
+      if (row.some((item, index) => index > 0 && item.x < row[index - 1].right - 0.5) || row.at(-1).right > layout.width + 1) fail('title bar controls must sit in one row, in order, inside the window');
+      if (layout.tabs.length !== 4 || layout.tabs.some(tab => Math.abs(tab.x - layout.tabs[0].x) > 1 || Math.abs(tab.width - layout.tabs[0].width) > 1 || tab.right > layout.page.x) || layout.tabs.some((tab, index) => index > 0 && tab.y < layout.tabs[index - 1].bottom)) fail('sidebar tabs must stack in one column left of the page');
+      // Wide windows show the full sidebar with the status card below the tabs; narrow ones the 60px icon rail, whose
+      // status card keeps only its dot and whose names and status lines stay for assistive technology, off screen.
+      if (layout.host.right > layout.page.x || layout.host.y < layout.tabs.at(-1).bottom) fail('status card must sit in the sidebar below the tabs');
+      if (layout.width <= 820) {
+        if (layout.page.x > 62 || layout.tabs.some(tab => tab.width > 46)) fail('narrow sidebar must be the 60px icon rail');
+        if (layout.names || layout.railNames !== 4 || layout.labels?.join() !== 'Home,Overview,Designer,Clusters' || layout.described !== 4) fail('rail tabs must keep their names and status descriptions for assistive technology, off screen');
+        if (!(layout.hostLabel && layout.hostLabel.width <= 1) || layout.statusText && !(layout.statusLine && layout.statusLine.width <= 1)) fail('rail status card must show only its dot and keep the place and status line for assistive technology');
+        if (!layout.brand) fail('narrow title bar must keep Bridge and the sidebar toggle');
+      } else if (layout.names !== 4 || layout.statusText && !(layout.statusLine?.width > 1) || !(layout.hostLabel?.width > 1)) fail('page names, place and status line must stay visible');
+    }
     if (layout.quiet.some(item => item.start !== '0px' || item.end !== '0px')) fail('quiet control has inline padding');
     if (layout.scrollbar.width !== 'thin' || layout.scrollbar.color === 'auto') fail('page scrollbar must be thin and themed');
     const expectedTheme = theme === 'dark' ? { page: 'rgb(9, 9, 10)', ink: 'rgb(244, 244, 245)' } : { page: 'rgb(255, 255, 255)', ink: 'rgb(11, 11, 12)' };
@@ -421,8 +437,11 @@ try {
   // Setup actions and the first test use the compiled app and synthetic IPC only.
   // first-test-passed, -unknown and -lost-reply each own one fresh automatic attempt after a page reload.
   const actionFixtures = runCore ? ['welcome', 'places-empty', 'places-populated', 'local-preflight', 'local-preflight-missing', 'local-preflight-unknown', 'local-preflight-blocked', 'local-preflight-memory', 'local-preflight-mixed', 'local-preflight-cluster', 'ai-idle', 'ai-key', 'ai-cli-missing', 'ai-connecting', 'ai-connected', 'ai-reset', 'local-completed', 'local-stopped', 'local-stop-failed', 'local-stop-lost-reply', 'ai-removal-confirmation', 'ai-removal-retry', 'first-test-running', 'first-test-result', 'first-test-badges', 'first-test-passed', 'first-test-unknown', 'first-test-lost-reply', 'switch-place', 'designer', 'designer-loading', 'designer-open-error', 'designer-connected', 'designer-catalog-busy', 'designer-file', 'designer-reply-saved', 'designer-failed', 'designer-passed', 'designer-stale', 'designer-running', 'designer-remote', 'designer-waiting', 'local-cancel-running', 'local-cancel-cancelling', 'local-cancel-cancelled', 'local-cancel-unconfirmed', 'local-cancel-before-start'] : [];
+  // Bridge opens on Welcome while nothing is set up and on Home once something is. These scenes start
+  // from Clusters, as a person reaches it with Start with an example or the Clusters tab.
   async function openClustersAfterLaunch(keepWelcome = false) {
     await until(() => evaluate(`!!document.querySelector('.app-shell') && ![...document.querySelectorAll('main p[role="status"]')].some(item => item.textContent === 'Checking the workspace…')`), 'launch page');
+    if (await evaluate(`document.querySelector('main')?.dataset.page === 'Home'`)) await evaluate(`document.querySelector('button.page-tab[aria-label="Clusters"]').click()`);
     if (!keepWelcome && await evaluate(`!!document.querySelector('.welcome-screen')`)) await clickAction('Start with an example');
   }
   async function clickAction(label) {

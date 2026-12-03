@@ -6,6 +6,7 @@ use bridge_engine::chat::{ChatError, ChatOwner, ChatSnapshot};
 use bridge_engine::engine::{types::*, EngineState};
 use bridge_engine::first_job::{FirstJobStatus, FirstJobStore};
 use bridge_engine::local_vm::{self, LocalVm, LocalVmStatus};
+use bridge_engine::navigator::{self, NavigatorSnapshot};
 use bridge_engine::send::{SendOwner, SendStatus};
 use bridge_engine::setup::{FirstJobSnapshot, SetupError, SetupSnapshot, SetupStore};
 use bridge_engine::shutdown::TerminalShutdown;
@@ -646,6 +647,125 @@ fn agent_chat_new(
     state.new_conversation_on(&channel, document_id)
 }
 
+/// The Navigator's conversation owner, apart from Try a task's so neither command set can
+/// read, send to or stop the other's conversation. It also remembers whether the installed
+/// workspace image's guest advertised the Navigator's names; a replaced workspace forgets it.
+struct NavigatorChat(Arc<ChatOwner>, Arc<std::sync::Mutex<Option<bool>>>);
+impl NavigatorChat {
+    fn snapshot(
+        &self,
+        channel: &bridge_engine::chat::Channel,
+        chat: ChatSnapshot,
+    ) -> NavigatorSnapshot {
+        let mut snapshot = navigator::snapshot(&self.0, &channel.place(), chat);
+        snapshot.workspace_too_old = matches!(channel, bridge_engine::chat::Channel::Local(_))
+            && *self.1.lock().unwrap() == Some(false);
+        snapshot
+    }
+    /// Reads the running guest's advertised capability once per installed image, from the hello
+    /// it already sent; nothing is sent to the guest. A busy or stopped workspace is read later.
+    async fn observe(&self, vm: &Arc<LocalVm>) {
+        if self.1.lock().unwrap().is_some() {
+            return;
+        }
+        if let Ok(seen) = vm.with_client(|_, client| client.navigator_chat()).await {
+            *self.1.lock().unwrap() = Some(seen);
+        }
+    }
+}
+#[tauri::command]
+async fn navigator_status(
+    target_id: Option<String>,
+    provider_id: Option<String>,
+    state: tauri::State<'_, NavigatorChat>,
+    vm: tauri::State<'_, Arc<LocalVm>>,
+    clusters: Clusters<'_>,
+) -> Result<NavigatorSnapshot, ChatError> {
+    let channel = chat_channel(vm.inner(), clusters.inner(), target_id, provider_id);
+    if let Ok(local @ bridge_engine::chat::Channel::Local(_)) = &channel {
+        state.observe(vm.inner()).await;
+        let chat = state.0.status_on(navigator::CONVERSATION, local);
+        return Ok(state.snapshot(local, chat));
+    }
+    let chat = chat_status(&state.0, navigator::CONVERSATION, channel.clone());
+    Ok(match channel {
+        Ok(channel) => state.snapshot(&channel, chat),
+        Err(_) => navigator::NavigatorSnapshot {
+            chat,
+            thinks_with: None,
+            workspace_too_old: false,
+        },
+    })
+}
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn navigator_send(
+    message: String,
+    target_id: Option<String>,
+    provider_id: Option<String>,
+    agents: tauri::State<'_, Arc<Agents>>,
+    state: tauri::State<'_, NavigatorChat>,
+    vm: tauri::State<'_, Arc<LocalVm>>,
+    clusters: Clusters<'_>,
+) -> Result<NavigatorSnapshot, ChatError> {
+    let channel = chat_channel(vm.inner(), clusters.inner(), target_id, provider_id)?;
+    // Only this computer's Navigator is told about this computer's saved agents.
+    let saved = if matches!(channel, bridge_engine::chat::Channel::Local(_)) {
+        let agents = agents.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || navigator::saved_agents(&agents))
+            .await
+            .map_err(|_| ChatError::Source)?
+    } else {
+        String::new()
+    };
+    let owner = state.0.clone();
+    owner
+        .send_navigator_on(channel.clone(), saved, message)
+        .map(|chat| state.snapshot(&channel, chat))
+}
+#[tauri::command]
+fn navigator_reconnect(
+    target_id: Option<String>,
+    provider_id: Option<String>,
+    state: tauri::State<'_, NavigatorChat>,
+    vm: tauri::State<'_, Arc<LocalVm>>,
+    clusters: Clusters<'_>,
+) -> Result<NavigatorSnapshot, ChatError> {
+    let channel = chat_channel(vm.inner(), clusters.inner(), target_id, provider_id)?;
+    state
+        .0
+        .reconnect_on(channel.clone(), navigator::CONVERSATION)
+        .map(|chat| state.snapshot(&channel, chat))
+}
+#[tauri::command]
+fn navigator_stop(
+    target_id: Option<String>,
+    provider_id: Option<String>,
+    state: tauri::State<'_, NavigatorChat>,
+    vm: tauri::State<'_, Arc<LocalVm>>,
+    clusters: Clusters<'_>,
+) -> Result<NavigatorSnapshot, ChatError> {
+    let channel = chat_channel(vm.inner(), clusters.inner(), target_id, provider_id)?;
+    state
+        .0
+        .stop_on(channel.clone(), navigator::CONVERSATION)
+        .map(|chat| state.snapshot(&channel, chat))
+}
+#[tauri::command]
+fn navigator_new(
+    target_id: Option<String>,
+    provider_id: Option<String>,
+    state: tauri::State<'_, NavigatorChat>,
+    vm: tauri::State<'_, Arc<LocalVm>>,
+    clusters: Clusters<'_>,
+) -> Result<NavigatorSnapshot, ChatError> {
+    let channel = chat_channel(vm.inner(), clusters.inner(), target_id, provider_id)?;
+    state
+        .0
+        .new_conversation_on(&channel, navigator::CONVERSATION)
+        .map(|chat| state.snapshot(&channel, chat))
+}
+
 #[tauri::command]
 fn cluster_places(
     state: tauri::State<'_, bridge_engine::clusters::commands::ClusterSession>,
@@ -693,10 +813,12 @@ async fn cluster_forget(
     key: String,
     state: tauri::State<'_, bridge_engine::clusters::commands::ClusterSession>,
     chat: tauri::State<'_, Arc<ChatOwner>>,
+    navigator: tauri::State<'_, NavigatorChat>,
 ) -> Result<(), &'static str> {
     state.forget(&key).await?;
     // Its conversations go too, so none keeps the forgotten access.
     chat.forget_place(&key);
+    navigator.0.forget_place(&key);
     Ok(())
 }
 /// Native-selected only: the renderer never supplies a path, image URL,
@@ -1087,6 +1209,9 @@ fn main() {
             )));
             let chat = ChatOwner::new(tauri::async_runtime::handle().inner().clone());
             app.manage(chat.clone());
+            let nav = ChatOwner::new(tauri::async_runtime::handle().inner().clone());
+            let image_offers_navigator = Arc::new(std::sync::Mutex::new(None));
+            app.manage(NavigatorChat(nav.clone(), image_offers_navigator.clone()));
             let session = bridge_engine::clusters::commands::ClusterSession::with_storage(
                 app.path().app_local_data_dir().ok(),
             );
@@ -1106,11 +1231,19 @@ fn main() {
                 app.path().app_local_data_dir().ok(),
             );
             app.manage(run.clone());
-            let (chat, run) = (Arc::downgrade(&chat), Arc::downgrade(&run));
+            let (chat, nav, run) = (
+                Arc::downgrade(&chat),
+                Arc::downgrade(&nav),
+                Arc::downgrade(&run),
+            );
             vm.on_workspace_replaced(Arc::new(move || {
                 if let Some(chat) = chat.upgrade() {
                     chat.retire_for_workspace_replacement();
                 }
+                if let Some(nav) = nav.upgrade() {
+                    nav.retire_for_workspace_replacement();
+                }
+                *image_offers_navigator.lock().unwrap() = None;
                 if let Some(run) = run.upgrade() {
                     run.retire_for_workspace_replacement();
                 }

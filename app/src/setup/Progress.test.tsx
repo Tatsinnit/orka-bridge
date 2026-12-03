@@ -132,6 +132,20 @@ test('unavailable progress never fabricates bytes or time left, and the bar stay
   expect(screen.queryByText(/seconds left|minute left|of .*GiB/)).toBeNull();
 });
 
+test('readiness removes the bar without moving completed rows', async () => {
+  // The guided first run keeps one list of steps from start to readiness.
+  localStorage.setItem('bridge.firstRun.v1', 'active');
+  const { ready } = native('starting', { phase: 'starting', bytes: null, totalBytes: null, elapsedMs: 31000, remainingMs: null }); render(<App />); await openLocalSetup();
+  await screen.findByRole('progressbar');
+  const list = screen.getByRole('list', { name: 'Setup steps' });
+  const rows = within(list).getAllByRole('listitem');
+  ready();
+  await waitFor(() => expect(screen.queryByRole('progressbar')).toBeNull(), { timeout: 2000 });
+  expect(within(list).getAllByRole('listitem')).toEqual(rows);
+  expect(rows.slice(0, 2).map(row => row.className)).toEqual(['step-done', 'step-done']);
+  expect(within(screen.getByRole('navigation')).getByText('Setting up, step 3 of 4')).toBeTruthy();
+});
+
 test('startup details never reuse the previous file phase timing', async () => {
   native('starting', { phase: 'materializing', bytes: 100, totalBytes: 100, elapsedMs: 54000, remainingMs: 1000 });
   render(<App />); await openLocalSetup();

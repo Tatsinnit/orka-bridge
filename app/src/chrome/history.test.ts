@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { back, canGoBack, canGoForward, currentLocation, editable, forward, type History, historyShortcut, historyShortcutLabels, type Location, prune, push, replace, sameLocation, sameTarget, startHistory } from './history';
 
-const home: Location = { page: 'Clusters', view: { kind: 'local' } };
+const home: Location = { page: 'Home' };
 const overview: Location = { page: 'Overview' };
 const agent = (documentId: string, view: 'Agent' | 'Try' | 'File' = 'Agent'): Location => ({ page: 'Designer', documentId, view });
 const cluster = (key?: string): Location => ({ page: 'Clusters', view: { kind: 'cluster', key } });

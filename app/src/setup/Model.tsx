@@ -197,7 +197,7 @@ export default function Model({ title = 'Connect the AI', enabled, queueable = f
       setCatalog(list); setModel(pick); setAttempted(before.attempted); setRemoved(before.removed);
       if (result.category === 'modelCopilotChooseModel') {
         setError(undefined);
-        // On first setup's own card the preselected model, named on the card, is the person's confirmation.
+        // On the guided first run the preselected model, named on the card, is the person's confirmation.
         if (setupCard && !picking && pick && !chosen) { void perform('connect', pick); return; }
         setPicking(true);
       } else { setPicking(true); setError(result); }

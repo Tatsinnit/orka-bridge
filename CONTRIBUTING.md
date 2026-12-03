@@ -28,9 +28,9 @@ globally to install dependencies.
 
 ## Preview the UI in a browser
 
-For quick UI work without a VM, start the dev server from `app/` with `npm run dev` and open `http://127.0.0.1:1420/?scenario=fresh`. In development builds only, a `scenario` query loads a scripted stand-in for the native commands (`app/src/preview/backend.ts`), so screens can be walked and captured in any browser. Scenarios are `fresh`, `ready`, `connected`, `restart`, `ghMissing`, `ghSignedOut`, `runFails` and `vmFailed`. Add `speed=20` to shorten waits, `clean` to hide the scenario toolbar and `page=Overview`, `Designer` or `Clusters` to open that page. Like the app, the preview opens on Welcome until it is dismissed (`fresh`, `ghMissing`, `ghSignedOut`, `vmFailed`), and on Clusters otherwise. The preview is not native verification: it never runs a VM, an agent or a model.
+For quick UI work without a VM, start the dev server from `app/` with `npm run dev` and open `http://127.0.0.1:1420/?scenario=fresh`. In development builds only, a `scenario` query loads a scripted stand-in for the native commands (`app/src/preview/backend.ts`), so screens can be walked and captured in any browser. Scenarios are `fresh`, `ready`, `connected`, `restart`, `ghMissing`, `ghSignedOut`, `runFails` and `vmFailed`. Add `speed=20` to shorten waits, `clean` to hide the scenario toolbar and `page=Home`, `Overview`, `Designer` or `Clusters` to open that page. Like the app, the preview opens on Welcome while nothing is set up (`fresh`, `ghMissing`, `ghSignedOut`, `vmFailed`), on Clusters while setup is in progress (`restart`), and on Home once a workspace is ready (`ready`, `connected`, `runFails`, `clusterReady`). The preview is not native verification: it never runs a VM, an agent or a model.
 
-These scenarios open states the ordinary walk can't reach. The workspace ones open on This computer (`wsReadyNoAi` on Clusters), `memoryLow`, `checkAtStart`, `noWorkspace`, the `first…` and the `copilot…` ones open on Welcome, the `job…` ones on a saved job's setup screen, and the rest open on Clusters; the steps say where the state appears.
+These scenarios open states the ordinary walk can't reach. The workspace ones open on This computer (`wsReadyNoAi` on Clusters), `memoryLow`, `checkAtStart`, `noWorkspace`, the `first…` and the `copilot…` ones open on Welcome in the guided first run, the `job…` ones on a saved job's setup screen, and the rest open on Home; the steps say where the state appears, starting from Clusters unless they name another page.
 
 | Scenario | State | Where it appears |
 | --- | --- | --- |
@@ -79,17 +79,25 @@ These scenarios open states the ordinary walk can't reach. The workspace ones op
 | `testIncomplete` | First test is incomplete | Designer, or add `page=Designer` |
 | `runStale` | Local result from before your last edit | Designer, or add `page=Designer` |
 | `overviewEmpty` | No saved agents yet | Overview, or add `page=Overview` |
+| `navThinking` | The Navigator thinking about an answer, with Stop | Opens there |
+| `navReplyFailed` | The Navigator couldn't answer | Opens there |
+| `navNoModel` | No model connected: the message box is disabled | Opens there (the same as `ready`) |
+| `navExplain` | The Navigator explains Orka with a card of terms | Opens there |
+| `navTask` | A proposed task card; Edit, then Create task runs it to Succeeded; Stop task while it runs cancels it | Opens there |
+| `navTaskFails` | As `navTask`, but the task fails | Opens there, then Create task |
+| `navAgent` | A proposed agent card; Create agent writes the file | Opens there |
 | `noWorkspace` | First run on a build without the local cluster, as on Linux: Welcome's job box is off and says why, On this computer is unavailable and the cluster is chosen; every page names the cluster route | Welcome; I already run Orka on a cluster, then Details on This computer |
-| `noWorkspaceChosen` | The same build reopened after this computer was chosen earlier, with `team-dev` remembered: Clusters names the cluster route, not a setup that can't move | `team-dev` → Use, then Use this cluster |
+| `noWorkspaceChosen` | The same build reopened after this computer was chosen earlier, with `team-dev` remembered: Bridge opens on Home, not on a setup that can't move | Opens on Home; Clusters → `team-dev` → Use, then Use this cluster |
+| `navTooOld` | The workspace on this computer is too old for the Navigator: the message box and starters are disabled, with Open Designer (and Switch to a cluster connected in this run) | Opens there |
 | `jobSaved` | First run with a job saved from Welcome: the job's setup screen, with the job, Discard job and Continue setup; its three steps say Run your job | Opens there; Continue setup for the three-step progress |
-| `jobReady` | A saved job with the workspace ready and the AI connected: Connect the AI starts the job and its run screen replaces setup, drafting, working on and reviewing it, with Stop the job, until it is reviewed done; Back to workspace returns to its setup screen, and View job result opens the result again | Opens there; Connect the AI |
+| `jobReady` | A saved job with the workspace ready and the AI connected: Connect the AI starts the job and its run screen replaces setup, drafting, working on and reviewing it, with Stop the job, until it is reviewed done; Back to workspace leaves the guided first run, and View job result opens the result again | Opens there; Connect the AI |
 | `jobPartly` | As `jobReady`, reviewed as done in part, with what is still missing | As `jobReady` |
 | `jobNotDone` | As `jobReady`, reviewed as not done | As `jobReady` |
 | `jobUnknown` | As `jobReady`, but the answer can't be reviewed: Result unknown, with the answer kept and Run again | As `jobReady` |
 | `jobBusy` | As `jobReady`, while the example's test holds the workspace: the run screen waits for the workspace, then starts the job | As `jobReady` |
 | `jobUnreadable` | A saved job Bridge can't read: Saved job needs attention, with Discard unreadable job | Opens there |
 
-Try a task runs on the selected place: in `clusterReady`, choose `team-dev` in the Orka switcher and Try a task runs there.
+The Navigator answers in every scenario with the AI connected, with scripted replies chosen by the question: a link or checksum gets a task card, "agent" an agent card, "new to Orka" an explanation, and a repo, monitor or charter question an explanation with no card, as Bridge can't set those up yet. It runs on the selected place: in `clusterReady`, choose `team-dev` in the Orka switcher and the Navigator and Try a task run there; in `clusterUnreachable` it shows the can't-reach card.
 
 In Try a task, `web-reader` fetches the page a task names, by a URL or a bare host such as `dl.k8s.io`, so its result shows Used a tool.
 
@@ -154,7 +162,7 @@ See [the helper build instructions](app/src-tauri/native/macos/README.md).
 Intel Macs can build the app but cannot run its local VM. Both pinned images
 support model Connect, the workspace catalog and the example agent.
 
-In Clusters, dismiss the one-time welcome with Start with an example, then press Set up
+In Clusters, dismiss the welcome with Start with an example (it returns at each launch until a workspace or cluster is set up), then press Set up
 on This computer's place and Continue after its computer checks. On Windows and
 Apple-silicon Mac, the running VM unlocks Use GitHub sign-in, which needs GitHub CLI already installed and signed
 in to github.com. Bridge does not install it or open browser sign-in. Starting
@@ -233,6 +241,9 @@ may be blocked by Gatekeeper.
 - `runtime/`: VM protocol, guest endpoint and Windows QEMU build.
 - `images/`: Guest image build, packaging and validation.
 - `docs/`: Roadmap and shared-cluster design.
+- `app/src/home/navigator/`: The Navigator's instructions and the digest of Bridge and Orka docs it answers from.
+  Regenerate the digest with `node scripts/navigator-digest.mjs --orka <path to an orka checkout>` after either set of
+  docs changes; `--check` reports a stale digest. `size.test.ts` keeps both inside one Agent create request.
 - `.github/workflows/checks.yml`: App checks, artifacts and native smoke walk.
 
 Keep renderer input separate from native credentials and VM ownership. Preserve

@@ -34,7 +34,7 @@ test('Connect lists the account models with one preselected, and the person conf
   expect(screen.getByText('claude-sonnet-5.5', { selector: 'code' })).toBeTruthy();
 });
 
-test('first setup connects with the preselected model it names on the card', async () => {
+test('the guided first run connects with the preselected model it names on the card', async () => {
   invoke.mockImplementation((_: string, args?: { model?: string }) => args?.model ? Promise.resolve(connected(args.model)) : Promise.reject(choose));
   render(<Model enabled setupCard />);
   fireEvent.click(screen.getByRole('button', { name: 'Connect the AI' }));

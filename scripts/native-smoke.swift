@@ -116,7 +116,10 @@ while Date() < rendererDeadline {
             ["AXTitle", "AXDescription"].compactMap { attribute(element, $0) as? String }
         })
         // Navigation/footer controls can render before setup_status settles.
+        // Observe the welcome, the actual release setup result or Home (a remembered
+        // cluster opens there), not a button that merely happens to be below the header.
         // The text viewport also needs the tab bar; do not query it during renderer startup.
+        // The guided first run (a fresh profile, or Welcome again while nothing is set up) has no sidebar.
         if (Set(["Overview", "Designer", "Clusters"]).isSubset(of: names) || names.contains("Start with an example"))
             && (names.contains("Start with an example") || nativeTextIsVisible("Choose where agents run") || nativeTextIsVisible("What do you want done?")) { found = true; break }
     }
@@ -212,30 +215,99 @@ func nativeButtons(_ label: String, root: AXUIElement? = nil) -> [AXUIElement] {
             }
     }
 }
-// The title bar's sidebar toggle by either name. It is an aria-pressed button, which WebKit can expose as AXCheckBox.
-func sidebarToggle() -> CGRect? {
-    nativeElements().filter { element in
-        ["AXButton", "AXCheckBox"].contains(attribute(element, "AXRole") as? String ?? "")
-            && ["AXTitle", "AXDescription"].contains { ["Collapse sidebar", "Expand sidebar"].contains(attribute(element, $0) as? String ?? "") }
-    }.compactMap { nativeBounds($0) }.first
-}
 // Page content only, in the flat frame: the page starts at the sidebar's hairline, 8pt right of the actual native
-// Clusters button (the narrow icon rail is 60pt, the wide sidebar 232pt), and below the 44pt title bar, which ends
-// 22pt below the centre of its sidebar toggle. The status card sits in the sidebar (a dot box in the narrow rail).
+// Clusters button (the narrow icon rail is 60pt, the wide sidebar 232pt), and below the title bar, which ends 12pt
+// above the sidebar's first button (Home). The status card sits in the sidebar (a dot box in the narrow rail).
 func bodyBounds() -> CGRect {
     let rect = window()!.1
     guard let nav = nativeButtons("Clusters").compactMap({ nativeBounds($0) }).first,
-          let toggle = sidebarToggle() else {
-        fail("Cannot locate the native sidebar for the page viewport")
+          let home = nativeButtons("Home").compactMap({ nativeBounds($0) }).map({ $0.minY }).min() else {
+        // The guided first run has no sidebar and no visible status card: the page is the whole window under
+        // the app's title-bar row.
+        guard let row = guidedTitleRow() else { fail("Cannot locate the native sidebar or the guided title bar for the page viewport") }
+        return CGRect(x: rect.minX, y: row.maxY, width: rect.width, height: max(0, rect.maxY - row.maxY))
     }
     let left = nav.maxX + 8
-    let top = max(rect.minY, toggle.midY + 22)
+    let top = max(rect.minY, home - 12)
     let statusBar = nativeElements()
         .filter { attribute($0, "AXSubrole") as? String == "AXLandmarkContentInfo" }
         .compactMap { nativeBounds($0) }
         .first { $0.maxX > left && $0.minY > top }
     let bottom = statusBar.map { $0.minY - 8 } ?? rect.maxY - 8
     return CGRect(x: left, y: top, width: max(0, rect.maxX - left), height: max(0, bottom - top))
+}
+// The guided first run's title-bar row: the full-width row that holds the Setup progress list. WebKit drops the
+// list role of an <ol> drawn with list-style: none (it reports a group), so match the labelled node as either.
+func guidedTitleRow() -> CGRect? {
+    let rect = window()!.1
+    guard var node = nativeElements().first(where: { element in
+        ["AXList", "AXGroup"].contains(attribute(element, "AXRole") as? String ?? "")
+            && ["AXTitle", "AXDescription"].contains { attribute(element, $0) as? String == "Setup progress" }
+    }) else { return nil }
+    let list = nativeBounds(node)
+    for _ in 0..<8 {
+        if let bounds = nativeBounds(node), bounds.width >= rect.width * 0.9, bounds.height < 100 { return bounds }
+        guard let parent = attribute(node, "AXParent"), CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
+        node = parent as! AXUIElement
+    }
+    // WebKit may not expose the title bar's own element; then the row runs from the list down to the page's main
+    // landmark, which starts where the title bar ends.
+    guard let list, let main = nativeElements().first(where: { attribute($0, "AXSubrole") as? String == "AXLandmarkMain" }).flatMap(nativeBounds),
+          main.minY > list.maxY, main.minY - list.minY < 100 else { return nil }
+    return CGRect(x: rect.minX, y: list.minY, width: rect.width, height: main.minY - list.minY)
+}
+// The guided first run has no side door on a healthy setup screen: it ends when a cluster is in use (or at Set up
+// later, offered only where setup has stopped, which this runner's unknown virtualization check never reaches).
+// Continue on this computer would download and start a real workspace, so connect the CI fixture cluster instead,
+// then forget it and return to this computer, leaving the walk's state as it was: nothing set up, nothing
+// remembered, guidance over for this run.
+func leaveGuidedFirstRun() {
+    guard nativeButtons("Home").isEmpty else { return }
+    require(ProcessInfo.processInfo.environment["BRIDGE_WALK_KUBECONFIG"] != nil,
+            "The guided first run ends only through a connected cluster here; the walk needs its fixture kubeconfig")
+    scrollMain(4000)
+    if visibleButtons("Add a cluster").count == 1 {
+        clickButton("Add a cluster")
+    } else {
+        // The where-to-run step: choose the cluster option, then Continue, which opens Add a cluster.
+        let rect = window()!.1
+        let choices = nativeElements().filter { element in
+            attribute(element, "AXRole") as? String == "AXRadioButton"
+                && ["AXTitle", "AXDescription"].contains { (attribute(element, $0) as? String)?.hasPrefix("On a cluster you already have") == true }
+        }.compactMap { nativeBounds($0) }.filter { rect.contains($0) }
+        require(choices.count == 1, "The guided where-to-run step must offer one visible cluster choice")
+        mouse(.leftMouseDown, CGPoint(x: choices[0].midX, y: choices[0].midY)); mouse(.leftMouseUp, CGPoint(x: choices[0].midX, y: choices[0].midY))
+        Thread.sleep(forTimeInterval: 0.3)
+        clickButton("Continue")
+    }
+    Thread.sleep(forTimeInterval: 1)
+    clickButton("kubectl context")
+    clickButton("fixture-cluster")
+    for _ in 0..<50 where nativeButtons("Use this cluster").isEmpty { Thread.sleep(forTimeInterval: 0.2) }
+    clickButton("Use this cluster")
+    for _ in 0..<50 {
+        if !nativeButtons("Home").isEmpty && !nativeButtons("Clusters").isEmpty && !nativeButtons("Done").isEmpty { break }
+        Thread.sleep(forTimeInterval: 0.2)
+    }
+    require(!nativeButtons("Home").isEmpty && !nativeButtons("Clusters").isEmpty && guidedTitleRow() == nil,
+            "Using the fixture cluster did not end the guided first run and bring back the sidebar")
+    requireNoLocalWorkspace()
+    // Forget the cluster again and choose this computer, as the rest of the walk expects.
+    clickButton("Done")
+    clickButton("Manage")
+    clickButton("Show details")
+    clickButton("Remove")
+    clickButton("Remove cluster")
+    for _ in 0..<30 where !nativeButtons("Manage").isEmpty { Thread.sleep(forTimeInterval: 0.1) }
+    require(nativeButtons("Manage").isEmpty && nativeTextIsVisible("No other clusters added yet"), "The fixture cluster used to leave guidance was not forgotten")
+    clickButton("Set up")
+    clickButton("Use this computer")
+    requireNoLocalWorkspace()
+    require(nativeButtons("Use this computer").isEmpty && guidedTitleRow() == nil, "This computer was not chosen again after leaving guidance")
+    // The Clusters page keeps its last view; return it to Places, where Start with an example left the walk before.
+    _ = clickTab("Clusters", [])
+    for _ in 0..<30 where visibleButtons("Set up").count != 1 { Thread.sleep(forTimeInterval: 0.1) }
+    require(visibleButtons("Set up").count == 1 && nativeTextIsVisible("No other clusters added yet"), "Clusters did not return to Places after leaving guidance")
 }
 // A point in the page's bare left padding: page content starts 16-30pt in from the page's left edge, so no control,
 // text or scrollbar is under it. Just under the title bar it is also above every fixed picker (80pt down), and inside
@@ -845,6 +917,7 @@ func localPreflight(_ name: String) throws {
     try capture(name, "Clusters")
     requireNoLocalWorkspace() // the size screen must never start the VM
     require(visibleButtons("Back to clusters").isEmpty, "Local setup must not have a header Back link")
+    leaveGuidedFirstRun()
     clickTab("Clusters", [])
 }
 func requireBlankPair(_ agent: URL, _ tests: URL, _ name: String) throws {
@@ -1011,10 +1084,17 @@ require(app.isTerminated, "Bridge did not quit before preference check")
 app = try launch()
 app.activate(options: [])
 waitForWorkspaceRenderer()
+// Nothing is set up yet, so Welcome returns on every launch until Start with an example in that run.
+let reopened = try capture("welcome-reopened", "Clusters")
+require(visibleButtons("Start with an example").count == 1 && guidedTitleRow() != nil,
+        "Restart with nothing set up must show Welcome again, guided")
+_ = reopened
+clickButton("Start with an example")
 let retained = try capture("places-retained", "Clusters")
 require(nativeButtons("Start with an example").isEmpty,
         "Start with an example must dismiss Welcome without starting a workspace")
 requireNoLocalWorkspace()
+leaveGuidedFirstRun()
 clickTab("Overview", retained)
 _ = try capture("overview", "Overview")
 require(!nativeTextIsVisible("This workspace can't list its agents yet."),
@@ -1971,6 +2051,11 @@ if ProcessInfo.processInfo.environment["BRIDGE_WALK_KUBECONFIG"] != nil {
     // A native frame can appear before the relaunched WebView paints anything.
     // Use the same observed page readiness as the initial launch.
     waitForWorkspaceRenderer()
+    // Remembered clusters count as set up, so Bridge reopens on Home.
+    // Welcome asks the same question, so Home is told apart by Welcome's own way in.
+    require(nativeTextIsVisible("What do you want done?") && nativeButtons("Start with an example").isEmpty,
+            "Restart with remembered clusters must open on Home, not Welcome")
+    clickTab("Clusters", [])
     let restarted = try capture("cluster-place-reopened", "Clusters")
     // Remembered metadata survives, but neither selection nor live access does.
     let remembered = nativeButtons("Use").count
@@ -2021,6 +2106,8 @@ if ProcessInfo.processInfo.environment["BRIDGE_WALK_KUBECONFIG"] != nil {
     app = try launch()
     app.activate(options: [])
     waitForWorkspaceRenderer()
+    require(nativeTextIsVisible("What do you want done?"), "Restart with remembered clusters must open on Home")
+    clickTab("Clusters", [])
     try capture("cluster-removal-reopened", "Clusters")
     require(nativeButtons("Use").count == remembered - 1 && nativeButtons("Manage").isEmpty,
             "Removed cluster returned after restart")

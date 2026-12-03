@@ -43,8 +43,8 @@ const forwardButton = () => screen.getByRole('button', { name: 'Forward' }) as H
 const shown = () => document.querySelector('main')!.getAttribute('data-page');
 const view = () => within(screen.getByRole('group', { name: 'Designer view' })).getAllByRole('button').find(button => button.getAttribute('aria-pressed') === 'true')?.textContent;
 async function launched() {
-  // Bridge opens on Clusters. The app chose that page, so there is nothing to go back to.
-  await waitFor(() => expect(shown()).toBe('Clusters'));
+  // A remembered cluster opens Bridge on Home. The app chose that page, so there is nothing to go back to.
+  await waitFor(() => expect(shown()).toBe('Home'));
   expect(backButton().disabled).toBe(true); expect(forwardButton().disabled).toBe(true);
 }
 async function walk(user: ReturnType<typeof userEvent.setup>) {
@@ -82,7 +82,7 @@ test('Back and Forward retrace the places the person went, including Designer vi
   // Focus stays on the control used, as it does on a sidebar item.
   expect(document.activeElement).toBe(forwardButton());
   // Going somewhere new from the middle drops the forward entries.
-  await user.click(screen.getByRole('button', { name: 'Overview' }));
+  await user.click(screen.getByRole('button', { name: 'Home' }));
   await waitFor(() => expect(forwardButton().disabled).toBe(true));
   await user.click(backButton());
   await waitFor(() => expect(view()).toBe('File'));
@@ -94,7 +94,7 @@ test('an entry whose agent or cluster is gone is skipped', async () => {
   ipc(); const user = userEvent.setup(); render(<App />);
   await launched();
   await walk(user);
-  await user.click(screen.getByRole('button', { name: 'Overview' }));
+  await user.click(screen.getByRole('button', { name: 'Home' }));
   agents = []; places = [];
   await user.click(backButton());
   // The cluster's page and both Designer entries are gone; Back lands on the cluster list, then on Overview.
@@ -150,6 +150,23 @@ test('the Windows title bar has Back and Forward, no File menu, and keeps its bu
   expect(order).toContain('Close');
   // Tauri's drag script lets clicks on buttons through unless they carry the drag attribute themselves.
   for (const button of within(bar).getAllByRole('button')) expect(button.closest('[data-tauri-drag-region]:not(header)')).toBeNull();
+});
+
+test('the guided first run has no Back or Forward; history starts when the full app appears', async () => {
+  localStorage.setItem('bridge.firstRun.v1', 'active');
+  vi.stubGlobal('isTauri', true);
+  mockIPC(command => {
+    if (command === 'workspace_upgrade_status') return noUpgrade;
+    if (command === 'setup_status') return { selected: null, localVm: 'idle', model: 'locked' };
+    if (command === 'setup_requirements') return { memoryBytes: 6 * 1024 ** 3, stateDiskBytes: 32e9, downloadBytes: null, setupDiskBytes: null, freeDiskBytes: null, readySeconds: null };
+    if (command === 'cluster_places') return { places: [], selectedKey: null, persistenceState: 'complete', accessLost: false };
+    return null;
+  });
+  render(<App />);
+  expect(document.querySelector('.app-shell')!.classList.contains('guided')).toBe(true);
+  await screen.findByRole('heading', { level: 1 });
+  expect(screen.queryByRole('button', { name: 'Back' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Forward' })).toBeNull();
 });
 
 test('New agent is a place: Back leaves it, Forward returns, and Cancel takes its entry’s place', async () => {

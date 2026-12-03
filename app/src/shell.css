@@ -63,6 +63,8 @@
 /* The page is flat paper with a hairline beside the sidebar. Its padding is 26px 30px at the boards' window size;
    taller windows add top space, and wide ones centre a content column of at most 1256px. */
 .page-content { --page-pad: 30px; --page-pad-top: 26px; grid-area: main; position: relative; min-width: 0; min-height: 0; overflow: auto; scrollbar-gutter: stable; padding: clamp(var(--page-pad-top), calc(var(--page-pad-top) + (100vh - 820px) * .12), 88px) max(var(--page-pad), calc((100vw - var(--sidebar-width) - 1256px) / 2)) var(--page-pad-top); border-left: 1px solid var(--color-border-strong); background: var(--color-page); }
+/* The guided first run's page spans the window (firstrun.css), so it has no sidebar hairline. */
+.app-shell.guided > .page-content { border-left: 0; }
 .page-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); flex-wrap: wrap; }
 .heading-actions { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
 /* The status card: the place in use, then its state, then the latest checks. */
@@ -90,7 +92,7 @@
   .app-shell[data-sidebar="collapsed"] .status-bar { place-items: center; min-height: 40px; margin-inline: var(--space-2); padding: 0; }
 }
 /* Narrow windows always show the rail. The title bar keeps Bridge and the toggle, which opens the full sidebar over
-   the page; it closes again when a page is chosen. */
+   the page; it closes again when a page is chosen. The guided first run has no sidebar (firstrun.css). */
 @media (max-width: 820px) {
   .app-shell:not(.guided) { --sidebar-width: 60px; }
   .app-shell:not(.guided, [data-sidebar="overlay"]) .page-nav { overflow: visible; padding-inline: var(--space-2); }

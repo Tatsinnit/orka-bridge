@@ -49,6 +49,107 @@ fn folder() -> (tempfile::TempDir, Arc<AgentFolder>) {
     let folder = Arc::new(AgentFolder::new(Some(home.path().into())));
     (home, folder)
 }
+fn navigator() -> bridge_engine::agent_folder::DocumentId {
+    bridge_engine::navigator::CONVERSATION
+}
+
+// This computer's saved agents never reach a cluster: not in the Agent's prompt, nor anywhere else.
+#[tokio::test]
+async fn a_cluster_navigator_is_never_told_this_computers_saved_agents() {
+    let (orka, channel) = place().await;
+    let owner = ChatOwner::new(tokio::runtime::Handle::current());
+    let saved = "- private-helper: Reads the finance share at \\\\corp\\ledger";
+    owner
+        .send_navigator_on(channel.clone(), saved.into(), "What is a Task?".into())
+        .unwrap();
+    let s = settled(&owner, &channel, navigator()).await;
+    assert_eq!(s.state, ChatState::Ready, "{s:?}");
+    let o = orka.lock().unwrap();
+    assert!(!o.bodies.is_empty());
+    for body in &o.bodies {
+        let text = body.to_string();
+        assert!(
+            !text.contains("private-helper") && !text.contains("ledger"),
+            "{text}"
+        );
+    }
+    let agent = o
+        .bodies
+        .iter()
+        .find(|b| b["name"].as_str().unwrap().starts_with("bridge-nav-agent-"))
+        .unwrap();
+    assert!(agent
+        .to_string()
+        .contains("doesn't share the saved agents on this computer"));
+}
+
+// Two Navigator turns keep one Agent and one Session; the second Task appends without create.
+#[tokio::test]
+async fn navigator_turns_on_a_cluster_share_one_session_and_the_default_model() {
+    let (orka, channel) = place().await;
+    let owner = ChatOwner::new(tokio::runtime::Handle::current());
+    owner
+        .send_navigator_on(
+            channel.clone(),
+            "- web-reader".into(),
+            "What is a Task?".into(),
+        )
+        .unwrap();
+    let first = settled(&owner, &channel, navigator()).await;
+    assert_eq!(first.state, ChatState::Ready, "{first:?}");
+    owner
+        .send_navigator_on(
+            channel.clone(),
+            "- web-reader".into(),
+            "And a Session?".into(),
+        )
+        .unwrap();
+    let second = settled(&owner, &channel, navigator()).await;
+    assert_eq!(second.state, ChatState::Ready, "{second:?}");
+    assert_eq!(second.versions.len(), 1);
+    let turns = &second.versions[0].turns;
+    assert_eq!(turns.len(), 2);
+    assert!(turns
+        .iter()
+        .all(|t| t.context_retained && t.phase == "Succeeded" && t.tools.len() == 2));
+    assert!(turns[1]
+        .answer
+        .as_deref()
+        .unwrap()
+        .starts_with("Answer for bridge-nav-task-"));
+    let place = bridge_engine::chat::Place::Cluster("place-key".into());
+    let (thinks, cluster) = owner.thinks_with_on(navigator(), &place).unwrap();
+    assert!(cluster);
+    assert_eq!(thinks.model, "fixture-model");
+    let o = orka.lock().unwrap();
+    let agents: Vec<_> = o
+        .bodies
+        .iter()
+        .filter(|b| b["name"].as_str().unwrap().starts_with("bridge-nav-agent-"))
+        .collect();
+    let tasks: Vec<_> = o
+        .bodies
+        .iter()
+        .filter(|b| b["name"].as_str().unwrap().starts_with("bridge-nav-task-"))
+        .collect();
+    assert_eq!((agents.len(), tasks.len()), (1, 2));
+    assert_eq!(agents[0]["spec"]["providerRef"]["name"], PROVIDER);
+    assert_eq!(agents[0]["spec"]["model"]["name"], "fixture-model");
+    let session = &tasks[0]["spec"]["sessionRef"];
+    assert!(session["name"].as_str().unwrap().starts_with("bridge-nav-"));
+    assert_eq!(session["create"], true);
+    assert_eq!(tasks[1]["spec"]["sessionRef"]["name"], session["name"]);
+    assert!(tasks[1]["spec"]["sessionRef"].get("create").is_none());
+    // The Provider is read once, for the first turn's agent file, before anything is created.
+    assert!(o.log[0].starts_with(&format!(
+        "GET /api/v1/providers/{PROVIDER}?namespace={NAMESPACE}"
+    )));
+    assert!(o.log[1].starts_with("POST /api/v1/agents?namespace=team-a"));
+    assert!(o.log[2].starts_with("POST /api/v1/tasks?namespace=team-a"));
+    assert!(o.requests("DELETE").is_empty());
+    assert_eq!(o.opens, o.closes, "every worker run closes its connection");
+}
+
 // New deletes what the replaced conversation created: its Tasks, then its Session, then its Agent.
 #[tokio::test]
 async fn new_conversation_deletes_the_previous_conversations_resources() {
@@ -98,21 +199,26 @@ async fn forgetting_a_place_cleans_up_its_conversations_and_releases_its_access(
     let id = folder.document_id();
     let owner = ChatOwner::new(tokio::runtime::Handle::current());
     owner
-        .send_on(channel.clone(), folder.clone(), "First".into())
+        .send_on(channel.clone(), folder, "First".into())
         .unwrap();
     assert_eq!(settled(&owner, &channel, id).await.state, ChatState::Ready);
-    owner.forget_place("place-key");
-    assert!(owner.status_on(id, &channel).versions.is_empty());
     orka.lock().unwrap().hold = true;
     owner
-        .send_on(channel.clone(), folder, "Long one".into())
+        .send_navigator_on(channel.clone(), String::new(), "Long one".into())
         .unwrap();
-    until(&owner, &channel, id, |s| s.state == ChatState::Working).await;
+    until(&owner, &channel, navigator(), |s| {
+        s.state == ChatState::Working
+    })
+    .await;
 
     owner.forget_place("place-key");
-    assert!(owner.status_on(id, &channel).busy);
+    assert!(owner.status_on(id, &channel).versions.is_empty());
+    assert!(owner.status_on(navigator(), &channel).busy);
     orka.lock().unwrap().hold = false;
-    until(&owner, &channel, id, |s| s.versions.is_empty() && !s.busy).await;
+    until(&owner, &channel, navigator(), |s| {
+        s.versions.is_empty() && !s.busy
+    })
+    .await;
     drop(channel);
     for _ in 0..400 {
         if access.upgrade().is_none() {
@@ -126,12 +232,17 @@ async fn forgetting_a_place_cleans_up_its_conversations_and_releases_its_access(
     );
     let o = orka.lock().unwrap();
     let deletes = o.requests("DELETE");
-    assert_eq!(
+    assert!(
         deletes
             .iter()
-            .filter(|l| l.contains("/agents/bridge-chat-agent-"))
-            .count(),
-        2,
+            .any(|l| l.contains("/agents/bridge-chat-agent-")),
+        "{:?}",
+        o.log
+    );
+    assert!(
+        deletes
+            .iter()
+            .any(|l| l.contains("/agents/bridge-nav-agent-")),
         "{:?}",
         o.log
     );

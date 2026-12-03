@@ -5,9 +5,10 @@ import { invoke } from '@tauri-apps/api/core';
 import { readPreflight, type HostPreflight } from './preflight-state';
 import { formatRequirementGB } from './requirements';
 import { StatusIcon } from '../components/DesignSystem';
+import SetUpLater from '../firstrun/SetUpLater';
 
 // onFailed reports a finished check that found a problem, so the page can say why Continue is off.
-export default function Preflight({ requiredMemoryBytes, onBlocked, onFailed, onCluster }: { requiredMemoryBytes: number; onBlocked: (blocked: boolean) => void; onFailed?: (failed: boolean) => void; onCluster: () => void }) {
+export default function Preflight({ requiredMemoryBytes, onBlocked, onFailed, onCluster, onSetUpLater }: { requiredMemoryBytes: number; onBlocked: (blocked: boolean) => void; onFailed?: (failed: boolean) => void; onCluster: () => void; onSetUpLater?: () => void }) {
   const [answer, setAnswer] = useState<HostPreflight | 'atStart' | null>();
   const [checking, setChecking] = useState(true);
   const [attempt, setAttempt] = useState(0);
@@ -70,6 +71,7 @@ export default function Preflight({ requiredMemoryBytes, onBlocked, onFailed, on
       <Button type="button" kind="secondary" onClick={onCluster}>Use a cluster instead</Button>
       {failedVirtualization && <Button type="button" kind="secondary" onClick={() => { reason.current?.focus(); onBlocked(true); setChecking(true); setNotice(''); setAttempt(value => value + 1); }}>Check again</Button>}
       <Button type="button" kind="quiet" onClick={() => { void copy(); }}>Copy details for help</Button>
+      {onSetUpLater && <SetUpLater onClick={onSetUpLater} />}
     </div>}
     {notice && <p role="status">{notice}</p>}
   </section>;

@@ -1,4 +1,4 @@
-//! Opens Try a task conversations on the selected cluster. The renderer names
+//! Opens Try a task and Navigator conversations on the selected cluster. The renderer names
 //! the place only by its opaque target and AI connection ids; the confirmed access, its
 //! watched namespace and its Provider come from this native session.
 use super::{

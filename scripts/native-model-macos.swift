@@ -369,8 +369,8 @@ func enabledButton(_ label: String) -> AXUIElement? {
 // accessibility values, is then the authored copy or exactly its capitals; any other casing is still a mismatch.
 func showsText(_ text: String, _ expected: String) -> Bool { text.contains(expected) || text.contains(expected.uppercased()) }
 func isText(_ text: String, _ expected: String) -> Bool { text == expected || text == expected.uppercased() }
-// The page starts under the 44pt title bar, which ends 22pt below the centre of its sidebar toggle.
-func pageTop() -> CGFloat { (enabledButton("Collapse sidebar") ?? enabledButton("Expand sidebar")).flatMap(nativeBounds).map { $0.midY + 22 } ?? window()!.1.minY }
+// The page starts under the title bar, which ends 12pt above the sidebar's first button (Home).
+func pageTop() -> CGFloat { enabledButton("Home").flatMap(nativeBounds).map { $0.minY - 12 } ?? window()!.1.minY }
 // A sidebar page button by name, enabled or not: an open picker makes the page behind it inert, not moved.
 func sidebarButton(_ label: String) -> CGRect? {
     nativeElements().filter { element in
@@ -378,20 +378,13 @@ func sidebarButton(_ label: String) -> CGRect? {
             && ["AXTitle", "AXDescription"].contains(where: { attribute(element, $0) as? String == label })
     }.compactMap(nativeBounds).min { $0.minX < $1.minX }
 }
-// The title bar's sidebar toggle by either name, enabled or not. It is an aria-pressed button, which WebKit can expose as AXCheckBox.
-func sidebarToggle() -> CGRect? {
-    nativeElements().filter { element in
-        ["AXButton", "AXCheckBox"].contains(attribute(element, "AXRole") as? String ?? "")
-            && ["AXTitle", "AXDescription"].contains { ["Collapse sidebar", "Expand sidebar"].contains(attribute(element, $0) as? String ?? "") }
-    }.compactMap(nativeBounds).first
-}
 // A point in the page's bare left padding. The page starts 8pt right of the sidebar's buttons and its content
 // 16-30pt further in, so no control, text or scrollbar is under it. Just under the title bar it is also above every
 // fixed picker (80pt down) and inside the solid paper corner art.css keeps clear of the chart, so its colour is page
 // paper, or paper under the picker's backdrop.
 func pageGutter(y: CGFloat? = nil) -> CGPoint {
-    guard let nav = sidebarButton("Clusters"), let toggle = sidebarToggle() else { fail("Cannot locate the native sidebar beside the page") }
-    return CGPoint(x: nav.maxX + 16, y: y ?? toggle.midY + 22 + 20)
+    guard let nav = sidebarButton("Clusters"), let home = sidebarButton("Home") else { fail("Cannot locate the native sidebar beside the page") }
+    return CGPoint(x: nav.maxX + 16, y: y ?? home.minY + 8)
 }
 func setOverviewExpanded(_ title: String, _ expanded: Bool) {
     let label = "Show places for \(title)"
@@ -486,6 +479,7 @@ require(enabledButton("Cancel queued connection") == nil, "Cancelling must clear
 chooseConnection("Your own API key")
 waitForNativeText(["Bridge can't queue a key. Enter it once the workspace is ready."])
 chooseConnection("GitHub Copilot")
+click("Show details", [])
 _ = try capture("local-setup-starting-details", ["45 seconds elapsed", "Starting the workspace"])
 try FileManager.default.removeItem(at: setupProgress)
 Thread.sleep(forTimeInterval: 0.6)
@@ -674,11 +668,10 @@ click("Clusters", [])
 // Returning workspace observations follow the original baseline coverage below.
 // Reuse the setup-progress selector and the existing Places entry to remount real
 // preflight for each bounded synthetic result. No native admission command runs.
-// This synthetic reset is a fresh choice, so acknowledge Welcome explicitly;
-// Stop no longer provides that unrelated presentation side effect.
+// The fixture always remembers team-dev, so this synthetic reset counts as set up and
+// shows the Clusters list, not Welcome.
 try "preflight-ready".write(to: setupProgress, atomically: true, encoding: .utf8)
-waitForButton("Start with an example")
-click("Start with an example", [])
+// Clusters reopens on its last view (This computer here); pressing it again while on Clusters shows the list.
 click("Clusters", [])
 waitForButton("Set up")
 for state in ["ready", "unknown", "blocked", "memory", "mixed", "cluster"] {
@@ -820,6 +813,8 @@ for outcome in ["passed", "unknown"] {
     try outcome.write(to: firstTestOutcome, atomically: true, encoding: .utf8)
     localSize(1280, 800); scroll(4000)
     try "preflight-ready".write(to: setupProgress, atomically: true, encoding: .utf8)
+    // Resetting a selected workspace reloads the renderer; with team-dev remembered it reopens on Home.
+    reopenedOnHome(required: false)
     waitForButton("Set up")
     try FileManager.default.removeItem(at: setupProgress)
     click("Set up", [])
@@ -1210,8 +1205,8 @@ func nativeControlShowsObservedOCRValue(_ label: String, _ expected: String, _ o
     return matches.count == 1
 }
 func nativeOverviewHeadingIsVisible(_ expected: String) -> Bool {
-    // The page starts under the 44pt title bar, which ends 22pt below the centre of its sidebar toggle.
-    guard let top = (enabledButton("Collapse sidebar") ?? enabledButton("Expand sidebar")).flatMap(nativeBounds).map({ $0.midY + 22 }) else { return false }
+    // The page starts under the title bar, which ends 12pt above the sidebar's first button (Home).
+    guard let top = enabledButton("Home").flatMap(nativeBounds).map({ $0.minY - 12 }) else { return false }
     return nativeElements().contains { element in
         guard attribute(element, "AXRole") as? String == "AXHeading",
             ["AXValue", "AXTitle", "AXDescription"].contains(where: { attribute(element, $0) as? String == expected }),
@@ -1250,6 +1245,15 @@ func waitForButton(_ label: String) {
     require(false, "Native Chat action did not become available: \(label)")
 }
 // Presence checks for state assertions; unlike enabledButton these include disabled controls.
+// A fixture reload with something set up opens on Home; continue from Clusters as a person would.
+// Only a reload changes the page, so an optional reload that doesn't come leaves Clusters as it was.
+func reopenedOnHome(required: Bool = true) {
+    for _ in 0..<(required ? 150 : 30) {
+        if nativeHeadingExists("What do you want done?") { click("Clusters", []); return }
+        Thread.sleep(forTimeInterval: 0.1)
+    }
+    require(!required, "The reloaded renderer did not open on Home")
+}
 func anyButton(_ label: String) -> Bool {
     nativeElements().contains { element in
         ["AXButton", "AXCheckBox"].contains(attribute(element, "AXRole") as? String ?? "")
@@ -2079,6 +2083,8 @@ func workspaceCapture(_ state: String, _ expected: [String]) throws {
 }
 // First scene reloads once with selected localVm plus the attempted marker.
 try workspacePhase("workspace-scene-ready")
+// The returning reload has a finished workspace, so it reopens on Home.
+reopenedOnHome()
 waitForButton("Manage"); click("Manage", [])
 try workspaceCapture("ready", ["This computer", "Ready", "Agents", "Files"])
 // The returning AI card names its state: AI once connected, Connect the AI before, The AI couldn't connect after a

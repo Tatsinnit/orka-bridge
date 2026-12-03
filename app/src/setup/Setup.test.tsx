@@ -120,7 +120,9 @@ test('an earlier choice of this computer on a build without the local cluster do
     if (command === 'cluster_places') return { places: [], selectedKey: null, persistenceState: 'complete', accessLost: false };
     throw Error('Forbidden command: ' + command);
   });
-  mockIPC(ipc); render(<App />);
+  mockIPC(ipc); const user = userEvent.setup(); render(<App />);
+  // Nothing is set up, so Bridge opens on Welcome as on a first launch, not on a setup that can't move; its way on is the cluster.
+  await user.click(await screen.findByRole('button', { name: 'I already run Orka on a cluster' }));
   expect(await screen.findByRole('heading', { name: 'Clusters' })).toBeTruthy();
   const local = screen.getByRole('region', { name: 'This computer' });
   expect(within(local).getByText('Not available on this build')).toBeTruthy();
@@ -149,6 +151,7 @@ test.each([null, 'attempted'])('a lost selection reply preserves durable intent 
     throw Error('Forbidden command: ' + command);
   });
   mockIPC(ipc); const user = userEvent.setup(); const view = render(<Setup onOpenExample={vi.fn()} />);
+  await user.click(await screen.findByRole('button', { name: 'Start with an example' }));
   await openLocalSetup(user);
   await user.click(await screen.findByRole('button', { name: 'Continue' }));
   expect(intentAtSelection).toBe(previous ?? 'pending');

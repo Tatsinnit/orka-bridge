@@ -12,6 +12,7 @@
 .job-prompt { max-width: 65ch; color: var(--color-text-secondary); font: var(--type-reading); }
 .job-run-state { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: var(--space-3); }
 
+/* Outside the guided first run, which shows them in the title bar, the three steps sit under the heading. */
 .job-run-steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-block: 1px solid var(--color-border-strong); }
 .job-run-steps li { display: grid; gap: var(--space-1); align-content: start; padding: var(--space-3) var(--space-4); }
 .job-run-steps li:first-child { padding-left: 0; }

@@ -5,7 +5,7 @@ import { back, canGoBack, canGoForward, currentLocation, editable, forward, type
 // recorded move; anything else (the launch page, Setup opening Designer after a failed first test, the later steps
 // of one move) takes the current entry's place, so Back never lands on a page the app chose and bounces forward again.
 export function useNavigationHistory({ enabled, location, restore, exists }: {
-  /** False while history is off; it starts when this turns true. */
+  /** False during the guided first run; history starts when the full app first appears. */
   enabled: boolean;
   location: Location;
   /** Goes to an entry the way the person would by hand. */

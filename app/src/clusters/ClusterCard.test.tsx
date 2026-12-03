@@ -281,6 +281,8 @@ test.each(['unsupportedCredential', 'denied', 'unavailable'])('unsupported_acces
 test('failure alternative does not stop or reset a local VM', async () => {
   const ipc = native({ selected: 'localVm', localVm: 'failed', localVmError: 'vmStart: unavailable', model: 'locked' });
   const user = userEvent.setup(); render(<App />);
+  // A launch that finds a workspace leaves the guided first run, which redraws the recovery row; press the settled button.
+  await waitFor(() => expect(document.querySelector('.app-shell')?.classList.contains('guided')).toBe(false));
   const fallback = await screen.findByRole('button', { name: 'Use a cluster you already have instead' });
   await waitFor(() => expect(fallback.matches(':disabled')).toBe(false));
   await user.click(fallback);

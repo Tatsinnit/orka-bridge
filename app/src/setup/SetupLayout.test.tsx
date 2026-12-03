@@ -38,6 +38,28 @@ test('a downloading workspace shows the AI card beside its one card, with one Ca
   expect(invoke.mock.calls.some(([cmd]) => cmd === 'setup_connect_model')).toBe(false);
 });
 
+test('in the guided first run, the download shows the compact AI card above Meet beside the steps, with one Cancel', async () => {
+  invoke.mockImplementation(async (command: string) => {
+    if (command === 'setup_status') return { selected: 'localVm', localVm: 'installing', model: 'locked', modelSupported: true };
+    if (command === 'setup_example') return { agent: '---\nname: web-reader\ndescription: Reads a page\n---\nFetch a page.', tests: '' };
+    if (command === 'setup_requirements') return null;
+    if (command === 'cluster_places') return { places: [], persistenceState: 'complete', accessLost: false, selectedKey: null };
+    throw Error(command);
+  });
+  render(<Setup guided onOpenExample={() => {}} />);
+  const steps = await screen.findByRole('list', { name: 'Setup steps' });
+  const change = await screen.findByRole('button', { name: 'Change' });
+  const card = change.closest('.setup-model')!;
+  expect(card.closest('.setup-side')).toBeTruthy();
+  expect(steps.contains(change)).toBe(false);
+  const meet = screen.getByText('Meet your first agent').closest('section')!;
+  expect(card.compareDocumentPosition(meet) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(screen.getAllByRole('button', { name: /^Cancel$/ })).toHaveLength(1);
+  expect(screen.queryByRole('radio')).toBeNull();
+  fireEvent.click(change);
+  expect(within(card as HTMLElement).getByRole('radio', { name: 'GitHub Copilot' })).toBeTruthy();
+});
+
 test('connected card exposes only Change, and Escape closes its panel without removing sign-in', async () => {
   invoke.mockResolvedValue({ ready: true }); render(<Model enabled />);
   fireEvent.click(screen.getByRole('button', { name: 'Connect the AI' }));

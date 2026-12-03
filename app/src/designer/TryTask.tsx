@@ -117,6 +117,7 @@ export default function TryTask({ documentId, agentName, model, blocked, place, 
   place?: ChatPlace & { name: string };
 }) {
   const where = place?.name ?? 'this computer';
+  // Home and Designer can show the same agent at once, so element ids are per instance.
   const instance = useId(); const fieldId = `task-${documentId}-${instance}`; const hintId = `task-hint-${documentId}-${instance}`;
   const composer = useRef<HTMLTextAreaElement>(null); const composing = useRef(false);
   // The model each task was started with, by its place in this agent's list of tasks. Memory only.

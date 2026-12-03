@@ -173,16 +173,17 @@ from a newly confirmed place until explicitly forgotten.
 
 ### Conversations on a cluster
 
-Try a task runs on the selected cluster once it is connected in
+Try a task and the Navigator run on the selected cluster once it is connected in
 this run and an AI connection is chosen for it. Each conversation creates, in the
-watched namespace, one `bridge-chat-agent-*` Agent on
-that AI connection, one `bridge-chat-task-*` Task of
-`type: ai` per message, and one `bridge-chat-*` Session. As
+watched namespace, one `bridge-chat-agent-*` or `bridge-nav-agent-*` Agent on
+that AI connection, one `bridge-chat-task-*` or `bridge-nav-task-*` Task of
+`type: ai` per message, and one `bridge-chat-*` or `bridge-nav-*` Session. As
 with Send, Bridge recognises its own resources by these generated names and the
 UID each create acknowledged; it adds no labels. Through Orka it calls:
 
 | Request | Permission |
 |---|---|
+| `GET providers/{name}` (Navigator only, for the default model) | `get providers` |
 | `POST agents`, `GET agents/{name}` | `create`, `get` agents |
 | `POST tasks`, `GET tasks/{name}`, `/result`, `/events` | `create`, `get` tasks |
 | `GET sessions/{name}` | `get sessions` |
@@ -196,7 +197,13 @@ leaves the earlier conversation's resources on the cluster, and Bridge says so
 once. Quitting Bridge deletes nothing: the last conversation's Agent, Tasks and
 Session stay in the namespace.
 
-Each place keeps its own conversation for Try a task:
+Anyone who can read Agents in the namespace can read a conversation's Agent. The
+Navigator's Agent on a cluster carries only Bridge's bundled instructions and
+documentation: Bridge never sends a cluster the names or descriptions of the
+agents saved on this computer, so on a cluster the Navigator asks which agent to
+use.
+
+Each place keeps its own conversation, for Try a task and for the Navigator:
 this computer has one, and each cluster has one by its remembered place.
 Switching the selected place shows that place's conversation, or an empty one,
 and never continues or confirms another place's turns; nothing is deleted on a
@@ -206,6 +213,11 @@ connection is shown read-only until New conversation. Bridge keeps up to eight
 conversations while it is open; beyond that it drops the least recently used
 idle one, and a dropped cluster conversation's resources are deleted, or kept
 and said, exactly as New conversation would.
+
+The Navigator runs on this computer only when the installed workspace says it
+accepts the Navigator's `bridge-nav-*` names. A workspace from an earlier
+release does not, so Bridge sends it nothing and Home says the workspace is too
+old, offering a cluster connected in this run and Designer instead.
 
 ### Observer
 

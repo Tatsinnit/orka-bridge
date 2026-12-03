@@ -19,6 +19,8 @@ import { startFresh } from '../setup/fresh';
 import { removeModel } from '../setup/modelState';
 import { upgradeCall } from '../setup/upgrade-api';
 import { previewRequested } from './gate';
+import { parseReply } from '../home/cards';
+import { navigatorCall } from '../home/navigator-api';
 
 // A saved job's commands as the preview answers them: native's refusal text, or a snapshot the app's own validator reads.
 async function jobCall(command: 'job_run_start' | 'agent_run_status' | 'agent_run_cancel', id: string, prompt = '') {
@@ -163,7 +165,7 @@ describe('preview backend replies', () => {
     expect(await sendPreflight(remote.targetId, remote.providerId, SAMPLE_DOCUMENT_ID)).toMatchObject({ canSend: false });
   });
 
-  it('runs Try a task on a cluster connected in this run', async () => {
+  it('runs Try a task and the Navigator on a cluster connected in this run', async () => {
     await preview('scenario=clusterReady&speed=1000');
     const selected = await selectCluster('team-dev');
     const place = { targetId: selected.target.id, providerId: selected.providers[0].id };
@@ -173,6 +175,15 @@ describe('preview backend replies', () => {
     expect(await chatCall('agent_chat_status', SAMPLE_DOCUMENT_ID)).toMatchObject({ ok: true, snapshot: { versions: [] } });
     const task = await chatCall('agent_chat_status', SAMPLE_DOCUMENT_ID, undefined, place);
     expect(task).toMatchObject({ ok: true, snapshot: { versions: [{ turns: [{ phase: 'Succeeded', tools: [{ name: 'web_fetch' }, { name: 'web_fetch' }] }] }] } });
+    expect(await navigatorCall('agent_chat_send', '', 'What is a Task?', place)).toMatchObject({ ok: true, thinksWith: { kind: 'cluster' } });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    // The second message continues the same conversation on the same cluster.
+    expect(await navigatorCall('agent_chat_send', '', 'And a Session?', place)).toMatchObject({ ok: true });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const nav = await navigatorCall('agent_chat_status', '', undefined, place);
+    expect(nav.ok && nav.snapshot.versions.map(version => version.turns.length)).toEqual([2]);
+    const here = await navigatorCall('agent_chat_status', '');
+    expect(here.ok && here.snapshot.versions).toEqual([]);
   });
 
   it('refuses a cluster conversation before the cluster is connected in this run', async () => {
@@ -472,6 +483,40 @@ describe('preview backend replies', () => {
     const pair = await agentCall('agent_open', undefined, documentId);
     expect(isTestDraft(pair.tests)).toBe(true);
     expect(pair.agent).toContain('name: "issue-helper"');
+  });
+
+  it('passes the Navigator validator in every Navigator scenario, with valid cards', async () => {
+    const expected = { navThinking: undefined, navReplyFailed: undefined, navExplain: 'explain', navTask: 'task', navTaskFails: 'task', navAgent: 'agent' } as const;
+    for (const [name, kind] of Object.entries(expected)) {
+      await preview(`scenario=${name}`);
+      const status = await navigatorCall('agent_chat_status', '');
+      expect(status).toMatchObject({ ok: true, thinksWith: { kind: 'copilot', model: 'gpt-5.6-terra' } });
+      const turn = status.ok ? status.snapshot.versions.at(-1)!.turns[0] : undefined;
+      expect(turn?.answer ? parseReply(turn.answer).card?.kind : undefined).toBe(kind);
+    }
+    await preview('scenario=navThinking');
+    expect(await navigatorCall('agent_chat_status', '')).toMatchObject({ ok: true, snapshot: { busy: true, canSend: false } });
+    await preview('scenario=navReplyFailed');
+    expect(await navigatorCall('agent_chat_status', '')).toMatchObject({ ok: true, snapshot: { busy: false, versions: [{ turns: [{ phase: 'Failed', answer: null }] }] } });
+    await preview('scenario=navNoModel');
+    expect(await navigatorCall('agent_chat_status', '')).toMatchObject({ ok: true, thinksWith: null, snapshot: { canSend: false } });
+  });
+
+  it('answers the Navigator with scripted replies and admits one turn at a time', async () => {
+    await preview('scenario=connected&speed=1000');
+    expect(await navigatorCall('agent_chat_send', '', 'Review new pull requests on my repo automatically.')).toMatchObject({ ok: true, snapshot: { busy: true } });
+    // While the Navigator answers, a task cannot start, as native authoring admits one turn.
+    expect(await chatCall('agent_chat_send', SAMPLE_DOCUMENT_ID, 'Read https://example.com')).toMatchObject({ ok: false });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const done = await navigatorCall('agent_chat_status', '');
+    const answer = done.ok ? done.snapshot.versions[0].turns[0].answer! : '';
+    expect(parseReply(answer)).toMatchObject({ card: undefined, sources: ['orka:guides/repository-monitors.md'] });
+    expect(await navigatorCall('agent_chat_new', '')).toMatchObject({ ok: true });
+    expect(await navigatorCall('agent_chat_send', '', 'Read https://example.com')).toMatchObject({ ok: true });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const proposal = await navigatorCall('agent_chat_status', '');
+    expect(proposal.ok && proposal.snapshot.versions).toHaveLength(2);
+    expect(proposal.ok && parseReply(proposal.snapshot.versions[1].turns[0].answer!).card).toEqual({ kind: 'task', agent: 'web-reader', task: 'Read https://example.com' });
   });
 
   it('reports the signed-out GitHub CLI as a sign-in failure', async () => {

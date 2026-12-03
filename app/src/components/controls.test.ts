@@ -35,6 +35,8 @@ describe('shared control styles', () => {
     expect(css).toContain(':root:not([data-focus="pointer"]) :is(.nav-composer, .try-composer):has(textarea:focus-visible) { outline: calc(var(--border-editing) + 1px) solid var(--color-focus); outline-offset: calc(-1 * var(--border-editing)); }');
     // A click into a text field keeps a quiet ink edge rather than no indicator.
     expect(css).toMatch(/:root\[data-focus="pointer"\] :is\(input, textarea\)\.field:focus-visible \{ outline: var\(--border-editing\) solid var\(--color-text\);/);
+    // The detached ring with a page-coloured gap around the message box is gone.
+    expect(readFileSync('src/home/home.css', 'utf8')).not.toMatch(/box-shadow:[^;]*--color-focus|outline: 0/);
     // Every rule that removes an outline, with the rule that draws its replacement or why none is drawn.
     const removals = readdirSync('src', { recursive: true }).filter(file => String(file).endsWith('.css')).sort()
       .flatMap(file => [...readFileSync(`src/${file}`, 'utf8').matchAll(/([^{}]+)\{[^}]*outline: (?:none|0)\b/g)].map(([, selector]) => `${file}: ${selector.replace(/\/\*[\s\S]*?\*\//g, '').trim()}`));

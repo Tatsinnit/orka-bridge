@@ -4,9 +4,10 @@ import { useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { helpDetails, workspaceRecovery, type WorkspaceFailure } from './recovery-info';
 import { preflightRecovery, type PreflightFailure } from './preflight-state';
+import SetUpLater from '../firstrun/SetUpLater';
 
 // `onFresh` is offered when ordinary recovery can't proceed: Start a fresh workspace, as a second way forward.
-export default function Recovery({ detail, preflightFailure, failure, disabled, onRetry, onCluster, onFresh, helpLines }: { detail?: string | null; preflightFailure?: PreflightFailure; failure?: WorkspaceFailure; disabled: boolean; onRetry: () => void; onCluster?: () => void; onFresh?: () => void; helpLines?: string[] }) {
+export default function Recovery({ detail, preflightFailure, failure, disabled, onRetry, onCluster, onSetUpLater, onFresh, helpLines }: { detail?: string | null; preflightFailure?: PreflightFailure; failure?: WorkspaceFailure; disabled: boolean; onRetry: () => void; onCluster?: () => void; onSetUpLater?: () => void; onFresh?: () => void; helpLines?: string[] }) {
   const [expanded, setExpanded] = useState(false);
   const [notice, setNotice] = useState('');
   const [quitting, setQuitting] = useState(false);
@@ -40,7 +41,10 @@ export default function Recovery({ detail, preflightFailure, failure, disabled, 
     <Disclosure label={expanded ? 'Hide details' : 'Show details'} open={expanded} controls="workspace-failure-details" onOpenChange={setExpanded}>
     {expanded && <div id="workspace-failure-details" className="workspace-progress-details"><p>Stage: {info.stage}</p><pre tabIndex={0}>{preflightFailure ? info.summary : detail || 'No further error details were reported.'}</pre></div>}</Disclosure>
     </div>
-    {onCluster && <Button kind="secondary" className="workspace-fallback" disabled={disabled} onClick={onCluster}>Use a cluster you already have instead</Button>}
+    {onSetUpLater ? <div className="workspace-step-actions guided-later-row">
+      {onCluster && <Button kind="secondary" className="workspace-fallback" disabled={disabled} onClick={onCluster}>Use a cluster you already have instead</Button>}
+      <SetUpLater onClick={onSetUpLater} />
+    </div> : onCluster && <Button kind="secondary" className="workspace-fallback" disabled={disabled} onClick={onCluster}>Use a cluster you already have instead</Button>}
     <p className="muted" role="status">{notice}</p>
   </div>;
 }
