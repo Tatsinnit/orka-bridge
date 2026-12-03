@@ -50,10 +50,12 @@ export function workspaceView(status: SetupStatus, { stopping = false, starting 
 export function setupView(status: SetupStatus | undefined, { checking = false, stopping = false, starting = false, workspace = false, model = 'idle', check, initialAutomatic = false, job = false }: { checking?: boolean; stopping?: boolean; starting?: boolean; workspace?: boolean; model?: ModelState; check?: CheckStepState; initialAutomatic?: boolean; job?: boolean } = {}): SetupView {
   // A saved first job counts three steps: setting up the workspace, connecting the AI and running the job.
   const count = job ? firstJobSteps : setupSteps;
+  // A Copilot choice checked on this computer waits for the workspace; say so beside the workspace's progress.
+  const aiWaiting = model === 'checked' ? ', AI checked' : model === 'checking' ? ', checking the AI sign-in' : '';
   const view = (place: SetupView['place'], step: number, line: string, detail: string, tone: Tone, done = false): SetupView => ({
     place, step, done, line, detail, tone,
     tabLine: !done && step > 0 && (tone === 'busy' || tone === 'needs-you') ? `Setting up, step ${step} of ${count}` : line,
-    footerLine: !done && step > 0 && (tone === 'busy' || tone === 'needs-you') ? `${step === (job ? 1 : 2) ? 'Getting your workspace ready' : line}, step ${step} of ${count}` : line,
+    footerLine: !done && step > 0 && (tone === 'busy' || tone === 'needs-you') ? `${step === (job ? 1 : 2) ? `Getting your workspace ready${aiWaiting}` : line}, step ${step} of ${count}` : line,
     status: ({ busy: 'running', 'needs-you': 'needs-you', wait: 'not-started', ready: 'passed', bad: 'failed', stale: 'stale' } as const)[tone],
     action: done ? 'Manage' : step === (job ? 2 : 3) ? 'Connect the AI' : place === 'local' ? 'Continue setup' : 'Set up',
   });
@@ -72,7 +74,7 @@ export function setupView(status: SetupStatus | undefined, { checking = false, s
   const modelStep = job ? 2 : 3;
   const runStep = job ? 3 : 4;
   switch (status.localVm) {
-    case 'starting': return view(place, workspaceStep, 'Starting the workspace', 'Starting the workspace', 'busy');
+    case 'starting': return view(place, workspaceStep, `Starting the workspace${aiWaiting}`, `Starting the workspace${aiWaiting}`, 'busy');
     case 'failed': {
       if (workspaceExited(status)) return view(place, workspaceStep, 'Workspace stopped', workspaceRecovery(status.workspaceFailure).summary, 'needs-you');
       const line = status.preflightFailure ? preflightRecovery(status.preflightFailure).summary : 'Setup failed';
@@ -86,8 +88,8 @@ export function setupView(status: SetupStatus | undefined, { checking = false, s
       if (status.model === 'locked') return view(place, modelStep, 'AI not connected', 'AI not connected', 'wait');
       if (model === 'failed' || model === 'resetFailed' || model === 'removalFailed') return view(place, modelStep, 'AI not connected', 'The AI needs to be set up again', 'needs-you');
       if (model !== 'connected') {
-        const detail = { resetting: 'Resetting the AI connection…', connecting: 'Connecting the AI…', removing: 'Removing the AI sign-in…', queued: 'AI queued', idle: 'Connect the AI' }[model];
-        return view(place, modelStep, detail, detail, model === 'idle' ? 'needs-you' : model === 'queued' ? 'wait' : 'busy');
+        const detail = { resetting: 'Resetting the AI connection…', connecting: 'Connecting the AI…', removing: 'Removing the AI sign-in…', queued: 'AI queued', checking: 'Connecting the AI…', checked: 'AI queued', idle: 'Connect the AI' }[model];
+        return view(place, modelStep, detail, detail, model === 'idle' ? 'needs-you' : model === 'queued' || model === 'checked' ? 'wait' : 'busy');
       }
       if (job) return view(place, runStep, 'Run your job', 'The saved job is ready to run.', 'wait');
       // Test evidence can need attention after setup; only the initial automatic run is a setup stage.
@@ -96,7 +98,7 @@ export function setupView(status: SetupStatus | undefined, { checking = false, s
       const line = !done ? 'Run your first agent' : check ? { passed: 'Workspace ready', failed: 'Its test failed', running: 'Running test', stale: 'Tests need running', unknown: 'Test result unknown' }[check] : 'Workspace ready';
       return view(place, runStep, line, 'AI connected', check || !done ? tone : 'ready', done);
     }
-    default: return view(place, workspaceStep, 'Getting the workspace ready', 'Getting the workspace ready', 'busy');
+    default: return view(place, workspaceStep, `Getting the workspace ready${aiWaiting}`, `Getting the workspace ready${aiWaiting}`, 'busy');
   }
 }
 

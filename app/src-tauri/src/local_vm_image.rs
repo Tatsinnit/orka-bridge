@@ -56,7 +56,7 @@ impl ReleaseImage {
         }
         Err(ImageError::WorkspaceVersionUnsupported)
     }
-    fn validate_host(&self, host: &HostTarget) -> Result<ResolvedImage, ImageError> {
+    pub(super) fn validate_host(&self, host: &HostTarget) -> Result<ResolvedImage, ImageError> {
         let resolved = crate::runtime::manifest::resolve_image(&self.pin, &self.manifest, host)?;
         self.validate(resolved.identity(), resolved.target())?;
         Ok(resolved)

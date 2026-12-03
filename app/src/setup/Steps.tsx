@@ -10,18 +10,26 @@ import { modelDetails } from './recovery-info';
 import { type ExamplePair, loadExample, type SetupStatus, type WorkspaceProgress } from './state';
 import './steps.css';
 import { readForm } from '../designer/agent-form';
+import { WorkspaceInside } from './Workspace';
 import { builtInTools } from '../designer/built-in-tools';
 import { testDefinitions } from '../designer/test-definitions';
 
 export type CheckStepState = 'running' | 'passed' | 'failed' | 'unknown' | 'stale';
 
 type Props = {
+  // Start a fresh workspace is replacing this workspace: its step says so instead of its last state.
+  replacing?: boolean;
   upgrade?: ReactNode; updating?: boolean; updateBlocked?: boolean; ordinaryRecovery?: boolean;
   status: SetupStatus; busy: boolean; stopping: boolean; error?: string; modelState?: ModelState; firstCheck?: CheckStepState;
   modelUnavailable?: boolean;
   job?: boolean; jobResult?: boolean;
   firstTestResult?: { failed: number }; initialAutomatic?: boolean; onCheckFirstTest?: () => void; onChooseProvider?: () => void;
   onCancel: () => void; onRestart: () => void; onCluster?: () => void; onOpenExample: () => void;
+  // Start a fresh workspace, offered on a failure the ordinary recovery can't get past.
+  onFresh?: () => void; helpLines?: string[];
+  // Outside the guided first run, a ready workspace keeps What's inside and its deliberate Start a fresh workspace…,
+  // whatever the AI and the first test: the setup card is this workspace's own card until setup finishes.
+  onFreshWorkspace?: () => void; memoryBytes?: number | null;
   // Outside the guided first run, a workspace that is getting ready is one card beside the AI card, without the steps.
   cards?: boolean;
 };
@@ -42,13 +50,13 @@ function useStepTime(progress: WorkspaceProgress | null | undefined): string | u
 }
 const rowClass: Record<Status, string> = { passed: 'step-done', failed: 'step-failed', running: 'step-current', 'needs-you': 'step-current', stale: 'step-waiting', 'not-started': 'step-waiting' };
 // Completed rows stay in place; only the active row opens its progress.
-function stepRows({ status, stopping, updating, updateBlocked, error, modelState = 'idle', firstCheck, initialAutomatic, job = false, jobResult = false }: Pick<Props, 'status' | 'stopping' | 'updating' | 'updateBlocked' | 'error' | 'modelState' | 'firstCheck' | 'initialAutomatic' | 'job' | 'jobResult'>) {
+function stepRows({ status, stopping, updating, updateBlocked, error, modelState = 'idle', firstCheck, initialAutomatic, replacing, job = false, jobResult = false }: Pick<Props, 'status' | 'stopping' | 'updating' | 'updateBlocked' | 'error' | 'modelState' | 'firstCheck' | 'initialAutomatic' | 'replacing' | 'job' | 'jobResult'>) {
   const view = setupView(status, { stopping, model: modelState, check: firstCheck, initialAutomatic, job });
   const failed = status.localVm === 'failed';
   const paused = status.localVm === 'cancelled' || status.localVm === 'closed';
   const connected = modelState === 'connected';
   const infra = stopping ? null : infraProgress(status);
-  const workspace: [Status, string] = updating ? ['running', 'Updating'] : updateBlocked ? ['needs-you', 'Needs you'] : stopping || status.localVm === 'closing' ? ['running', 'Stopping']
+  const workspace: [Status, string] = replacing ? ['running', 'Replacing'] : updating ? ['running', 'Updating'] : updateBlocked ? ['needs-you', 'Needs you'] : stopping || status.localVm === 'closing' ? ['running', 'Stopping']
     : status.localVm === 'ready' ? ['passed', 'Ready']
     : workspaceExited(status) ? ['needs-you', 'Stopped'] : failed ? ['failed', "Couldn't start"] : paused ? ['needs-you', 'Paused']
     : infra ? ['running', status.localVm === 'starting' ? 'Starting' : 'Getting ready'] : ['not-started', 'Waiting'];
@@ -56,6 +64,7 @@ function stepRows({ status, stopping, updating, updateBlocked, error, modelState
     : modelState === 'failed' ? ['needs-you', 'Needs you'] : connected ? ['passed', 'Connected']
     : modelState === 'resetting' ? ['running', 'Resetting'] : modelState === 'connecting' ? ['running', 'Connecting'] : modelState === 'removing' ? ['running', 'Removing sign-in']
     : modelState === 'queued' ? ['not-started', 'Queued']
+    : modelState === 'checking' ? ['running', 'Checking sign-in'] : modelState === 'checked' ? ['not-started', 'Checked, waiting']
     : status.localVm === 'ready' ? status.model === 'locked' ? ['not-started', 'Unavailable'] : ['needs-you', 'Needs you']
     : canQueueModel(status) ? ['not-started', 'Pick any time'] : ['not-started', 'Waiting'];
   // A kept result belongs to an earlier workspace until this one is ready with its model connected.
@@ -81,15 +90,15 @@ export function SetupProgress(props: Props) {
   const progress = status.workspaceProgress;
   const stepTime = useStepTime(progress);
   const copying = !stopping && status.localVm === 'installing' && progress?.phase === 'materializing';
-  const stateLine = error ? 'Workspace status is unavailable.' : props.updating ? 'Updating the workspace. Your agent files are kept.' : props.updateBlocked ? 'Workspace recovery needs attention.' : stopping ? 'Stopping the workspace…' : ready ? 'Your workspace is ready on this computer.'
+  const stateLine = error ? 'Workspace status is unavailable.' : props.replacing ? 'Bridge is replacing this workspace with a fresh one. Your agent files are kept.' : props.updating ? 'Updating the workspace. Your agent files are kept.' : props.updateBlocked ? 'Workspace recovery needs attention.' : stopping ? 'Stopping the workspace…' : ready ? 'Your workspace is ready on this computer.'
     : paused ? 'Setup is paused. Choose Start again to resume.' : status.localVm === 'starting' ? 'Starting the workspace…'
     : status.localVm === 'closing' ? 'Stopping the workspace…'
     : status.localVm === 'notIntegrated' ? 'Workspace setup is not included in this build. Nothing will be downloaded or started.'
     : `${setupActivity(status) ?? 'Getting the cluster files ready'}…`;
   // A paused setup waits on the creator, as the board marks it.
-  const pill: Status = error ? 'needs-you' : props.updating ? 'running' : props.updateBlocked ? 'needs-you' : paused ? 'needs-you' : view.status;
-  const workspaceReady = ready && !error && !stopping && !props.updating && !props.updateBlocked;
-  const workspaceWord = error ? 'Status unavailable' : props.updating ? 'Updating' : props.updateBlocked ? 'Needs you' : stopping || status.localVm === 'closing' ? 'Stopping' : workspaceReady ? 'Ready' : failed ? workspaceExited(status) ? 'Stopped' : "Couldn't start" : paused ? 'Needs you' : undefined;
+  const pill: Status = error ? 'needs-you' : props.updating || props.replacing ? 'running' : props.updateBlocked ? 'needs-you' : paused ? 'needs-you' : view.status;
+  const workspaceReady = ready && !error && !stopping && !props.updating && !props.updateBlocked && !props.replacing;
+  const workspaceWord = error ? 'Status unavailable' : props.replacing ? 'Replacing' : props.updating ? 'Updating' : props.updateBlocked ? 'Needs you' : stopping || status.localVm === 'closing' ? 'Stopping' : workspaceReady ? 'Ready' : failed ? workspaceExited(status) ? 'Stopped' : "Couldn't start" : paused ? 'Needs you' : undefined;
   const settingUp = ['preparing', 'installing', 'starting'].includes(status.localVm);
   // While the workspace is getting ready the step says so; the head carries no second running word.
   const pillShown = cards || workspaceWord !== undefined || !(pill === 'running' && settingUp);
@@ -143,10 +152,12 @@ export function SetupProgress(props: Props) {
         {props.firstTestResult && <Button type="button" kind={props.firstCheck === 'stale' || props.firstCheck === 'unknown' || props.firstCheck === 'running' ? 'secondary' : 'primary'} disabled={busy || !!error} onClick={onOpenExample}>See what it answered</Button>}
       </>}{!needsModel && <Button type="button" kind="secondary" disabled={busy || !!error} onClick={onOpenExample}>Read its instructions</Button>}</>}
     </div>}
+    {workspaceReady && <WorkspaceInside id="setup-workspace-inside" memoryBytes={props.memoryBytes} freshDisabled={busy}
+      onFresh={(props.ordinaryRecovery ?? !props.upgrade) ? props.onFreshWorkspace : undefined} />}
   </section>;
 }
 
-export function SetupSteps(props: Pick<Props, 'status' | 'busy' | 'stopping' | 'error' | 'modelState' | 'firstCheck' | 'initialAutomatic' | 'onRestart' | 'onCluster' | 'upgrade' | 'updating' | 'updateBlocked' | 'ordinaryRecovery' | 'job' | 'jobResult'> & { workspaceDetails?: ReactNode }) {
+export function SetupSteps(props: Pick<Props, 'status' | 'busy' | 'stopping' | 'error' | 'modelState' | 'firstCheck' | 'initialAutomatic' | 'onRestart' | 'onCluster' | 'upgrade' | 'updating' | 'updateBlocked' | 'ordinaryRecovery' | 'onFresh' | 'helpLines' | 'job' | 'jobResult'> & { workspaceDetails?: ReactNode }) {
   const { status, busy, error, onRestart, onCluster } = props;
   const { view, failed, rows } = stepRows(props);
   return <ol className="steps-four" aria-label="Setup steps">
@@ -156,7 +167,7 @@ export function SetupSteps(props: Pick<Props, 'status' | 'busy' | 'stopping' | '
         {/* A saved job's three rows start at the workspace, so its rows sit one place earlier. */}
         {index === (props.job ? 0 : 1) && props.workspaceDetails && <div className="step-more">{props.workspaceDetails}</div>}
         {failed && (props.ordinaryRecovery ?? !props.upgrade) && index === (props.job ? 0 : 1) && <div className="step-more">
-          <Recovery key={status.localVmError} detail={status.localVmError} preflightFailure={status.preflightFailure} failure={status.workspaceFailure} disabled={busy || !!error} onRetry={onRestart} onCluster={onCluster} /></div>}
+          <Recovery key={status.localVmError} detail={status.localVmError} preflightFailure={status.preflightFailure} failure={status.workspaceFailure} disabled={busy || !!error} onRetry={onRestart} onCluster={onCluster} onFresh={props.onFresh} helpLines={props.helpLines} /></div>}
       </li>; })}
     </ol>;
 }

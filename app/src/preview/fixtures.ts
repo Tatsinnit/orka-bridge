@@ -38,6 +38,16 @@ export const workspaceFailures = {
     workspaceFailure: { operation: 'verify', cause: 'workspaceVersionUnsupported', codes: [] },
     localVmError: 'Starting the local VM failed: Runtime operation failed: Image(WorkspaceVersionUnsupported)',
   },
+  // A fresh workspace set aside but not finished: native keeps the workspace stopped until it is.
+  freshUnfinished: {
+    workspaceFailure: { operation: 'verify', cause: 'preparation', codes: [] },
+    localVmError: 'Bridge must finish starting a fresh workspace before starting the local cluster.',
+  },
+  // Start a fresh workspace stopped the workspace, but its stop could not be confirmed (no scenario of its own).
+  stopUnconfirmed: {
+    workspaceFailure: { operation: 'stop', cause: 'stopUnconfirmed', codes: [] },
+    localVmError: 'Stopping the local VM failed: startupStopFailed: Workspace stop did not complete.',
+  },
 } as const;
 export type FailureScenario = keyof typeof workspaceFailures;
 
@@ -60,6 +70,12 @@ export function upgradeStatus(state: UpgradeState, transaction: string, credenti
 // AI connection errors, as SetupError serialises them.
 export const keyRejected = (vendor: 'openai' | 'anthropic') => ({ kind: 'modelCredentialRejected', message: 'The model company did not accept this key.', vendor });
 export const keyInvalid = { kind: 'modelKeyInvalid', message: "Paste the whole key with the selected company's key prefix." };
+// The workspace's image predates API keys: refused before anything is saved or sent.
+export const keyUnsupported = (vendor: 'openai' | 'anthropic') => ({ kind: 'modelKeyUnsupported', message: 'The workspace on this computer cannot use an API key. Its image predates API-key connections.', vendor });
+// The workspace's connect tool refuses to remove the previous AI connection, as on a real Windows run.
+export const reconnectRefused = { kind: 'modelReconnect', message: 'Bridge could not remove the previous AI connection from the local cluster. The saved sign-in was kept.', cleanup: ['disconnectRetainedModel', 'refused'] };
+// A connect was sent and its answer never arrived: the workspace may keep a connection Bridge can't name.
+export const reconnectUnknown = { kind: 'modelReconnect', message: 'Bridge could not remove the previous AI connection from the local cluster. The saved sign-in was kept.', cleanup: ['connectionUnknown', 'refused'] };
 export const modelGuest = { kind: 'modelGuest', message: 'The guest model handler is unavailable or is not idle.' };
 export const installationMismatch = (installation: string, savedInstallation: string, credentialSlot: string) => ({
   kind: 'modelInstallationMismatch', message: "Bridge's saved AI connection is from an earlier setup.",

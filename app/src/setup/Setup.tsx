@@ -6,7 +6,7 @@ import Places from '../clusters/Places';
 import { Button } from '../components/Button';
 import { Disclosure } from '../components/Disclosure';
 import type { Place } from '../overview/api';
-import { armFirstTest, firstTestAttempted, firstTestPending, retireFirstTest } from './first-test';
+import { armFirstTest, firstTestAttempted, firstTestPending, rearmFirstTest, rearmFirstTestForFresh, retireFirstTest } from './first-test';
 import Model, { type ModelState } from './Model';
 import Preflight from './Preflight';
 import { canQueueModel, setupView, workspaceExited } from './progress';
@@ -24,12 +24,15 @@ import type { RunSnapshot } from '../designer/run-api';
 import FirstPass from './FirstPass';
 import JobRun from './JobRun';
 import { workspaceRecovery } from './recovery-info';
+import FreshWorkspace from './FreshWorkspace';
+import { type FreshShown, freshDetails, freshKey, startFresh } from './fresh';
 
 // A size and its unit stay on one line: "34.4 GB." never wraps to leave "GB." alone.
 function KeepUnits({ text }: { text: string }) {
   return text.split(/(\d+(?:\.\d+)? GB\.?)/).map((part, index) => index % 2 ? <span key={index} className="no-break">{part}</span> : part);
 }
 const pending = (state: LocalVmState) => ['preparing', 'installing', 'starting', 'closing'].includes(state);
+const failureKey = (status?: SetupStatus) => status?.workspaceFailure ? `${status.workspaceFailure.operation}/${status.workspaceFailure.cause}` : undefined;
 export type UpgradeNotice = 'recovery' | 'required' | 'error' | 'unknown' | 'checking' | 'busy';
 // showCluster opens a remembered cluster's card, or Add a cluster without one, as the Clusters list does; showLocal opens This computer.
 export type LocalClusterControl = { showPlaces: () => void; showLocal: () => void; showCluster: (place?: Place, selected?: boolean) => void };
@@ -81,8 +84,16 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
     setUpgradeBusy(value); setUpgradeKnown(false);
     setCheck(check => check + 1);
   }, []);
+  // Start a fresh workspace: asked from the stuck AI card, a failure the ordinary recovery can't pass, or Manage.
+  const [freshAsk, setFreshAsk] = useState(false);
+  const [freshWorking, setFreshWorking] = useState(false);
+  const [freshReply, setFreshReply] = useState<FreshShown>();
+  // A reply that couldn't be read: native's status settles it, by a change from what it showed before the action.
+  const freshWatch = useRef<{ before?: string; sawReplacing: boolean }>(undefined);
+  // While Start a fresh workspace replaces the workspace, native holds the workspace's lock: that busy is this action's own.
+  const freshReplacing = freshWorking || (status?.workspaceFresh ?? freshReply)?.state === 'replacing';
   const upgrading = upgradeBusy || !!upgrade?.busy && !!upgrade.canCancel && !upgradeObservation.pending;
-  const occupied = !!upgrade?.busy && !upgrading && !upgradeObservation.pending;
+  const occupied = !!upgrade?.busy && !upgrading && !upgradeObservation.pending && !freshReplacing;
   const recoveryOnly = !!upgrade && ['sourceSelected', 'sourceRetained', 'incomplete', 'restoring', 'restored', 'conflict'].includes(upgrade.state);
   const notice: UpgradeNotice | undefined = upgradeObservation.pending ? 'checking' : occupied ? 'busy' : !upgradeKnown && (status?.workspaceReplaced || !!upgrade && upgrade.state !== 'none' || firstTestPending()) ? 'unknown' : recoveryOnly ? 'recovery' : upgrade?.state === 'eligible' ? 'required' : upgrade?.error ? 'error' : undefined;
   const reportedUpgrade = useRef(false);
@@ -92,6 +103,11 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   const [busy, setBusy] = useState(true);
   const [sending, setSending] = useState(false);
   const [pendingAction, setPendingAction] = useState<'start' | 'cancel'>();
+  const [freshDismissed, setFreshDismissed] = useState<string>();
+  // A new workspace gets a new AI card: nothing the old one learned applies to it.
+  const [freshGeneration, setFreshGeneration] = useState(0);
+  // The failure a Try again was pressed on; the same failure again means ordinary recovery can't pass it.
+  const [retriedFailure, setRetriedFailure] = useState<string>();
   useEffect(() => {
     if (sending || upgrading || notice || reportedUpgrade.current) onWorkspaceAction?.(sending || upgrading || occupied || upgradeObservation.pending, sending && pendingAction !== 'start', upgrading, notice);
     reportedUpgrade.current = sending || upgrading || !!notice;
@@ -207,11 +223,24 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
     const request = ++epoch.current;
     void setupStatus().then(result => {
       if (request !== epoch.current) return;
-      const returning = returningSession.current;
       if (result.ok) {
+        // A fresh workspace (also one native finished at launch) is a new first setup: its first test runs again, once.
+        const fresh = result.status.workspaceFresh;
+        if (fresh?.state === 'replaced' && rearmFirstTestForFresh(fresh.transaction)) {
+          returningSession.current = false;
+          if (!initialStatus.current) setWorkspace(false);
+        }
+        const watch = freshWatch.current;
+        if (watch && fresh) {
+          if (fresh.state === 'replacing') { watch.sawReplacing = true; setFreshReply(undefined); }
+          else if (watch.sawReplacing || freshKey(fresh) !== watch.before) {
+            freshWatch.current = undefined; setFreshReply(undefined);
+            if (fresh.state === 'replaced') replacedWorkspace(fresh.transaction);
+          }
+        }
         if (initialStatus.current) {
           // A saved choice also exists mid-setup. Only a retired first-test intent proves a returning session.
-          setWorkspace(result.status.selected === 'localVm' && result.status.localVm !== 'notIntegrated' && returning && !result.status.firstJob && !result.status.firstJobUnreadable); initialStatus.current = false;
+          setWorkspace(result.status.selected === 'localVm' && result.status.localVm !== 'notIntegrated' && returningSession.current && !result.status.firstJob && !result.status.firstJobUnreadable); initialStatus.current = false;
         }
         workspaceReplaced.current ||= !!result.status.workspaceReplaced;
         if (workspaceReplaced.current) result.status.workspaceReplaced = true;
@@ -359,6 +388,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
     if (action === 'start' && status.selected === 'localVm' && !['cancelled', 'closed', 'failed'].includes(status.localVm)) return;
     // Observation must not invalidate an explicit selection awaiting its reply.
     const firstStart = action === 'start' && status.selected !== 'localVm';
+    const retrying = action === 'start' && status.localVm === 'failed' ? failureKey(status) : undefined;
     if (firstStart && !pendingJob) armFirstTest();
     clearTimeout(timer.current);
     ++epoch.current;
@@ -372,7 +402,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
     onWorkspaceAction?.(false);
     setSending(false); setPendingAction(undefined);
     if (result.ok) {
-      if (action === 'start') ++ordinaryRestartEpoch.current;
+      if (action === 'start') { ++ordinaryRestartEpoch.current; setRetriedFailure(retrying); }
       focusChoice.current = true; setStatus(result.status);
     }
     else { setError(result.message); }
@@ -384,14 +414,58 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
     else timer.current = setTimeout(() => setCheck(value => value + 1), 1000);
   }
 
-  const changing = sending || upgradeBusy || !!upgrade?.busy || upgradeObservation.pending;
+  const changing = sending || upgradeBusy || !!upgrade?.busy || upgradeObservation.pending || freshWorking;
+  // An unconfirmed reply stays in view until native's status shows what happened.
+  const freshStatus = freshReply?.state === 'unconfirmed' ? freshReply : status?.workspaceFresh ?? freshReply;
+  const shownKey = freshKey(freshStatus);
+  const freshShown = freshStatus && shownKey !== freshDismissed ? freshStatus : undefined;
+  // Native says when the action can't start (a workspace update's history); then it isn't offered.
+  const freshPlan = status?.workspaceFreshPlan;
+  const freshBlocked = freshPlan?.blocked;
+  const freshLines = freshDetails(freshStatus, freshPlan);
+  // An unfinished fresh workspace is the only way forward: the workspace card's own retry can't start it.
+  const freshUnfinished = freshStatus?.state === 'interrupted' || freshStatus?.state === 'conflict';
+  // Offered beside a failure the ordinary recovery can't get past: different cluster files, or the same failure after a retry.
+  const failure = status?.localVm === 'failed' && !status.preflightFailure ? status.workspaceFailure : undefined;
+  const freshOffered = !!failure && !['stopUnconfirmed', 'forcedStop', 'network'].includes(failure.cause) && !['download', 'requirements', 'stop'].includes(failure.operation)
+    && (['workspaceVersionUnsupported', 'workspaceUpdateRequired'].includes(failure.cause) || retriedFailure === failureKey(status)) && !freshBlocked;
+  function askFresh() {
+    if (changing || !status || status.selected !== 'localVm' || freshBlocked) return;
+    setFreshAsk(true); setFreshDismissed(undefined); setPanel('local');
+  }
+  async function confirmFresh() {
+    if (mutation.current || freshWorking) return;
+    setFreshAsk(false); setFreshWorking(true); setFreshDismissed(undefined); setFreshReply(undefined);
+    clearTimeout(timer.current); ++epoch.current;
+    mutation.current = true;
+    onWorkspaceAction?.(true, true);
+    const before = freshKey(status?.workspaceFresh);
+    freshWatch.current = undefined;
+    const result = await startFresh();
+    mutation.current = false;
+    if (!mounted.current) return;
+    onWorkspaceAction?.(false);
+    setFreshWorking(false); setFreshReply(result ?? { state: 'unconfirmed' });
+    // A lost reply is not a refusal: the replacement may have run. The status reads that follow settle it.
+    if (!result) freshWatch.current = { before, sawReplacing: false };
+    else if (result.state === 'replaced') replacedWorkspace(result.transaction);
+    setCheck(value => value + 1);
+  }
+  // The new workspace sets up as on a new computer: the ordinary first-setup screen, its AI card ready to connect.
+  function replacedWorkspace(transaction: string) {
+    setWorkspace(false); setRetriedFailure(undefined); setFreshGeneration(value => value + 1);
+    // A new workspace runs its first test automatically again, once the AI is connected; once per replacement.
+    if (!rearmFirstTestForFresh(transaction)) rearmFirstTest();
+  }
   const upgradePanel = upgrade && upgrade.state !== 'none' ? <Upgrade status={upgrade} savedConnectionInAiCard={workspace} ordinaryRestartEpoch={ordinaryRestartEpoch.current} observation={upgradeObservation} canUseCredential={status?.localVm === 'ready' || upgrade.state === 'consumed'} disabled={sending || (!!status && pending(status.localVm)) || !!error || !upgradeKnown} onBusy={upgradeAction} onChange={value => { observeUpgrade(value); setCheck(check => check + 1); }} onCheck={() => { void checkWorkspace(); }} /> : undefined;
   const continueAction = <Button type="button" kind="primary" aria-describedby={location === 'local' && requirements ? 'preflight-reason' : undefined} disabled={busy || !status || !!error || (location === 'local' && (changing || !ordinaryRecovery || status.localVm !== 'notIntegrated' && requirements !== null && preflightBlocked))} onClick={() => { if (location === 'cluster') chooseCluster(); else void chooseLocal(); }}>Continue</Button>;
   useImperativeHandle(ref, () => ({ showPlaces() { if (view !== 'places') back(); }, showLocal() { openLocal(); }, showCluster(item?: Place, selected = false) { chooseCluster(item, selected); } }));
   const titleId = active ? 'page-title' : undefined;
   if (!status && !error) return <><h1 id={titleId}>Clusters</h1><p role="status">Checking the workspace…</p></>;
+  // Native's fresh-workspace plan also says whether first install would reuse a download already on this computer.
+  const downloaded = status?.workspaceFreshPlan?.image.kind === 'cached';
   // On a build without the local cluster the cluster route is the way on: the Clusters list, with This computer's reason beside Add a cluster.
-  if (welcome && status) return <Welcome titleId={titleId} onStart={startJob} onExample={start} onCluster={localOff ? start : () => chooseCluster()} unavailable={localOff} requirements={requirements} />;
+  if (welcome && status) return <Welcome titleId={titleId} onStart={startJob} onExample={start} onCluster={localOff ? start : () => chooseCluster()} unavailable={localOff} requirements={requirements} downloaded={downloaded} />;
   if (jobRunMode && firstJob) return <JobRun key={firstJob.id} job={firstJob} active={active} discarding={discardingJob} discardError={jobError} onDiscard={() => { void discardJob(); }} onResultAvailable={recordJobResult} onResultInvalidated={clearJobResult} onManageConnection={() => setLeaveJobRun(true)} />;
   if (firstJobUnreadable) return <div className="places-workspace">
     <div className="workspace-heading places-heading"><h1 ref={heading} tabIndex={-1} id={titleId}>Saved job needs attention</h1></div>
@@ -419,7 +493,9 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   const upgradeAttention = !error && (upgrading || !!notice && (notice !== 'unknown' || status?.workspaceReplaced));
   const upgradeLine = upgrading ? 'Updating workspace' : upgradeObservation.pending ? 'Checking workspace files' : occupied ? 'Workspace is busy' : notice === 'recovery' ? 'Workspace recovery needs attention' : 'Workspace update needs attention';
   // The returning workspace's line repeats its detail ("Workspace ready"), so the list shows the detail once.
-  const placesView = upgradeAttention ? { ...presentation, line: upgradeLine, detail: 'Your agent files are kept.', status: upgrading || occupied || upgradeObservation.pending ? 'running' as const : 'needs-you' as const, done: false, action: 'Manage' } : workspace ? { ...presentation, line: presentation.detail } : presentation;
+  // An unfinished fresh workspace is what This computer waits on, not a failed start.
+  const freshView = freshStatus?.state === 'interrupted' ? "Bridge didn't finish starting a fresh workspace" : freshStatus?.state === 'conflict' ? "Bridge found workspace folders it didn't expect" : undefined;
+  const placesView = freshView ? { ...presentation, line: freshView, detail: freshView, status: 'needs-you' as const, done: false, action: 'Manage' } : upgradeAttention ? { ...presentation, line: upgradeLine, detail: 'Your agent files are kept.', status: upgrading || occupied || upgradeObservation.pending ? 'running' as const : 'needs-you' as const, done: false, action: 'Manage' } : workspace ? { ...presentation, line: presentation.detail } : presentation;
   const updateBlocked = !!notice && (notice !== 'unknown' || !!status?.workspaceReplaced);
   // On This computer, an update's reusable connection is offered in the AI card, unusable until the workspace starts.
   const savedConnection = workspace && upgrade?.state === 'eligible' && upgrade.credential === 'eligible';
@@ -455,7 +531,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
                 <label htmlFor="workspace-local">On this computer</label>{localOff ? <span className="chip">{unavailableCopy.line}</span> : <span className="chip">Recommended</span>}
                 <div className="workspace-option-detail">
                   {localOff ? <p className="workspace-option-req" id="workspace-local-off">{unavailableCopy.reason}</p>
-                    : <p className="workspace-option-req">{requirements ? <KeepUnits text={setupNeeds(requirements)} /> : requirements === undefined ? "Reading this build's requirements…" : 'Requirements are not available yet for this build.'}</p>}
+                    : <p className="workspace-option-req">{requirements ? <KeepUnits text={setupNeeds(requirements, downloaded)} /> : requirements === undefined ? "Reading this build's requirements…" : 'Requirements are not available yet for this build.'}</p>}
                   {location === 'local' && view === 'local' && !error && status && requirements && status.localVm !== 'notIntegrated' && <Preflight requiredMemoryBytes={requirements.memoryBytes} onBlocked={setPreflightBlocked} onFailed={setPreflightFailed} onCluster={() => { if (firstJob) chooseCluster(); else { setLocation('cluster'); document.getElementById('workspace-cluster')?.focus(); } }} />}
                   {!localOff && !(location === 'local' && preflightFailed) && <Disclosure label="What's inside" open={inside} controls="workspace-inside" onOpenChange={setInside}>
                     <div id="workspace-inside" hidden={!inside}>
@@ -477,17 +553,20 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
           </section>
         </>}
         <div className="setup-column setup-main">
+        <FreshWorkspace asking={freshAsk} working={freshWorking} status={freshShown} plan={freshPlan} onConfirm={() => { void confirmFresh(); }} onCancel={() => setFreshAsk(false)} onDismiss={() => setFreshDismissed(shownKey)} />
         {!workspace && !selected && upgradePanel}
-        {workspace && status && <Workspace ordinaryRecovery={ordinaryRecovery} updating={upgrading} updateBlocked={!!notice && (notice !== 'unknown' || !!status.workspaceReplaced)} upgrade={upgradePanel} status={status} busy={changing || recoveryOnly} stopping={sending && pendingAction !== 'start'} starting={sending && pendingAction === 'start'} error={error} onStart={() => { void chooseLocal(); }} onCancel={() => { void chooseLocal('cancel'); }} onCluster={() => chooseCluster()} active={active && view === 'local'} />}
-        {!workspace && selected && status && <SetupProgress job={!!firstJob} jobResult={jobResultReady} ordinaryRecovery={ordinaryRecovery} updating={upgrading} updateBlocked={!!notice && (notice !== 'unknown' || !!status.workspaceReplaced)} upgrade={upgradePanel} modelUnavailable={modelUnavailable} onChooseProvider={() => setProviderChange(value => value + 1)} status={status} firstCheck={firstJob ? undefined : firstCheck} firstTestResult={firstJob ? undefined : firstTestResult} initialAutomatic={firstJob ? false : initialAutomatic} onCheckFirstTest={firstJob ? undefined : onCheckFirstTest} busy={sending || upgradeBusy || !!upgrade?.busy && !ordinaryStarting || upgradeObservation.pending || recoveryOnly} stopping={sending && pendingAction !== 'start'} error={error} modelState={modelMounted ? modelState : 'idle'} onCancel={() => { void chooseLocal('cancel'); }} onRestart={() => { void chooseLocal(); }} onCluster={() => chooseCluster()} onOpenExample={openExample} cards={twoCards} />}
+        {workspace && status && !freshUnfinished && <Workspace replacing={freshReplacing} ordinaryRecovery={ordinaryRecovery} updating={upgrading} updateBlocked={!!notice && (notice !== 'unknown' || !!status.workspaceReplaced)} upgrade={upgradePanel} status={status} busy={changing || recoveryOnly} stopping={sending && pendingAction !== 'start'} starting={sending && pendingAction === 'start'} error={error} onStart={() => { void chooseLocal(); }} onCancel={() => { void chooseLocal('cancel'); }} onCluster={() => chooseCluster()} active={active && view === 'local'} onFresh={freshBlocked ? undefined : askFresh} freshOffered={freshOffered} helpLines={freshLines} memoryBytes={requirements?.memoryBytes} />}
+        {!workspace && selected && status && !freshUnfinished && <SetupProgress job={!!firstJob} jobResult={jobResultReady} replacing={freshReplacing} ordinaryRecovery={ordinaryRecovery} updating={upgrading} updateBlocked={!!notice && (notice !== 'unknown' || !!status.workspaceReplaced)} upgrade={upgradePanel} modelUnavailable={modelUnavailable} onChooseProvider={() => setProviderChange(value => value + 1)} status={status} firstCheck={firstJob ? undefined : firstCheck} firstTestResult={firstJob ? undefined : firstTestResult} initialAutomatic={firstJob ? false : initialAutomatic} onCheckFirstTest={firstJob ? undefined : onCheckFirstTest} busy={sending || upgradeBusy || !!upgrade?.busy && !ordinaryStarting || upgradeObservation.pending || recoveryOnly} stopping={sending && pendingAction !== 'start'} error={error} modelState={modelMounted ? modelState : 'idle'} onCancel={() => { void chooseLocal('cancel'); }} onRestart={() => { void chooseLocal(); }} onCluster={() => chooseCluster()} onOpenExample={openExample} cards={twoCards} onFresh={freshOffered ? askFresh : undefined} helpLines={freshLines} onFreshWorkspace={freshBlocked ? undefined : askFresh} memoryBytes={requirements?.memoryBytes} />}
         </div>
         <div className="setup-column setup-side">
-        {workspace && status?.localVm !== 'ready' && <section className="card workspace-ai-waiting"><h2>AI</h2>{savedConnection ? <>
+        {/* The AI card waits out a replacement: the new workspace starts without the old connection. */}
+        {freshReplacing && !modelMounted && <section className="card workspace-ai-waiting"><h2>AI</h2><p className="muted">Connect the AI again once the fresh workspace is ready.</p></section>}
+        {workspace && status?.localVm !== 'ready' && !(freshReplacing && !modelMounted) && <section className="card workspace-ai-waiting"><h2>AI</h2>{savedConnection ? <>
           <p>A saved connection can be reused without connecting automatically.</p>
           <Button type="button" kind="secondary" disabled>Use saved connection</Button>
           <p className="muted">Start the workspace before changing its saved connection</p>
-        </> : <p className="muted">{status && (['cancelled', 'closed'].includes(status.localVm) || workspaceExited(status)) ? 'Start the workspace before connecting the AI.' : 'Waiting for the workspace to start.'}</p>}</section>}
-        {status && modelMounted && <div className="setup-model-slot" hidden={workspace && status.localVm !== 'ready'}><Model key={upgrade?.credential === 'transferred' ? 'shared' : 'ordinary'} sharedConnection={upgrade?.credential === 'transferred'} title={workspace ? 'AI' : undefined} inline={!workspace && !twoCards && !status.workspaceReplaced && canQueueModel(status)} setupCard={!workspace} connectStep={firstJob ? 2 : 3} changeRequest={providerChange} onPlaceCard={view === 'places'} recoveryTarget={view === 'places' ? placeRecovery : null} enabled={status.model === 'available'} queueable={!status.workspaceReplaced && canQueueModel(status)} paused={!!error || changing} away={cluster} primary={status.localVm === 'ready'} onConnectRequest={() => { chooseComputer(); if (view === 'places') setPanel('local'); }} onState={observeModel} onSettled={() => setCheck(value => value + 1)} /></div>}
+        </> : <p className="muted">{freshUnfinished ? 'Connect the AI again once the fresh workspace is finished.' : status && (['cancelled', 'closed'].includes(status.localVm) || workspaceExited(status)) ? 'Start the workspace before connecting the AI.' : 'Waiting for the workspace to start.'}</p>}</section>}
+        {status && modelMounted && <div className="setup-model-slot" hidden={workspace && status.localVm !== 'ready'}><Model key={`${upgrade?.credential === 'transferred' ? 'shared' : 'ordinary'}-${freshGeneration}`} diagnostic={status.localVmError} helpLines={freshLines} onFreshWorkspace={askFresh} freshBlocked={freshBlocked} sharedConnection={upgrade?.credential === 'transferred'} title={workspace ? 'AI' : undefined} inline={!workspace && !twoCards && !status.workspaceReplaced && canQueueModel(status)} setupCard={!workspace} connectStep={firstJob ? 2 : 3} changeRequest={providerChange} onPlaceCard={view === 'places'} recoveryTarget={view === 'places' ? placeRecovery : null} enabled={status.model === 'available'} queueable={!status.workspaceReplaced && canQueueModel(status)} paused={!!error || changing} away={cluster} primary={status.localVm === 'ready'} onConnectRequest={() => { chooseComputer(); if (view === 'places') setPanel('local'); }} onState={observeModel} onSettled={() => setCheck(value => value + 1)} /></div>}
         {!workspace && !twoCards && selected && !firstJob && status && status.localVm !== 'ready' && status.localVm !== 'failed' && <Meet onRead={openExample} onName={onExampleName} />}
         </div>
       </div>

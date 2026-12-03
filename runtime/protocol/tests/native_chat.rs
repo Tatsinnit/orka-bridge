@@ -13,6 +13,8 @@ pub mod chat;
 pub mod chat_cluster;
 #[path = "../../../app/src-tauri/tests/native_chat_cluster.rs"]
 mod cluster_tests;
+#[path = "../../../app/src-tauri/src/copilot_preflight.rs"]
+pub mod copilot_preflight;
 #[cfg(debug_assertions)]
 #[path = "../../../app/src-tauri/src/dev_image.rs"]
 pub mod dev_image;
@@ -40,5 +42,7 @@ pub mod setup;
 mod shared;
 #[path = "../../../app/src-tauri/tests/native_chat.rs"]
 mod tests;
+#[path = "../../../app/src-tauri/src/workspace_fresh.rs"]
+pub mod workspace_fresh;
 #[path = "../../../app/src-tauri/src/workspace_upgrade.rs"]
 pub mod workspace_upgrade;

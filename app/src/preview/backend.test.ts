@@ -10,11 +10,13 @@ import { agentCall, SAMPLE_DOCUMENT_ID } from '../designer/agent-api';
 import { createDocument } from '../designer/documents-api';
 import { isRunSnapshot, runCall } from '../designer/run-api';
 import { isTestDraft } from '../designer/test-definitions';
-import { connectKey, connectModel, resetModel } from '../setup/modelState';
+import { checkCopilot, connectKey, connectModel, resetModel } from '../setup/modelState';
 import { readPreflight } from '../setup/preflight-state';
 import { workspaceRequirements } from '../setup/requirements';
 import { cancelLocal, selectLocal, setupStatus } from '../setup/state';
 import { beginFirstJob, discardFirstJob, discardUnreadableFirstJob } from '../setup/first-job';
+import { startFresh } from '../setup/fresh';
+import { removeModel } from '../setup/modelState';
 import { upgradeCall } from '../setup/upgrade-api';
 import { previewRequested } from './gate';
 
@@ -287,7 +289,37 @@ describe('preview backend replies', () => {
     expect(mismatch).toMatchObject({ ok: false, category: 'modelInstallationMismatch' });
     expect(!mismatch.ok && mismatch.recovery).toBeTruthy();
     expect(await resetModel()).toMatchObject({ ok: true });
-    expect(await connectModel()).toMatchObject({ ok: true, connection: { kind: 'copilot' } });
+    expect(await connectModel(undefined, 'gpt-6.1-terra')).toMatchObject({ ok: true, connection: { kind: 'copilot', model: 'gpt-6.1-terra' } });
+  });
+
+  it('lists the Copilot catalog through the model validators and connects only with a chosen model', async () => {
+    await preview('scenario=ready&speed=100');
+    const check = await checkCopilot();
+    expect(check).toMatchObject({ ok: true, catalog: { account: 'octocat', preselected: 'gpt-5.6-terra' } });
+    expect(check.ok && check.catalog.models.length).toBeGreaterThan(3);
+    const choice = await connectModel();
+    expect(choice).toMatchObject({ ok: false, category: 'modelCopilotChooseModel', catalog: { preselected: 'gpt-5.6-terra' } });
+    expect(await connectModel(undefined, 'gpt-5.6-sol')).toMatchObject({ ok: true, connection: { kind: 'copilot', model: 'gpt-5.6-sol' } });
+    expect(await readWorkspaceCatalog(new AbortController().signal)).toMatchObject({ defaultModel: 'gpt-5.6-sol' });
+  });
+
+  it.each([
+    ['copilotDenied', 'modelCopilotAccessDenied'],
+    ['copilotUnreachable', 'modelCopilotUnreachable'],
+  ])('%s refuses the check and the connect with a typed outcome', async (name, category) => {
+    await preview(`scenario=${name}&speed=100`);
+    expect(await checkCopilot()).toMatchObject({ ok: false, category, account: 'octocat' });
+  });
+
+  it('copilotModelFallback, copilotNoModel and copilotChoiceGone shape the picker', async () => {
+    await preview('scenario=copilotModelFallback&speed=100');
+    const fallback = await checkCopilot();
+    expect(fallback).toMatchObject({ ok: true, catalog: { preselected: 'gpt-6.1-terra' } });
+    expect(fallback.ok && fallback.catalog.models.some(m => m.id === 'gpt-5.6-terra')).toBe(false);
+    await preview('scenario=copilotNoModel&speed=100');
+    expect(await checkCopilot()).toEqual({ ok: true, catalog: { account: 'octocat', models: [] } });
+    await preview('scenario=copilotChoiceGone&speed=100');
+    expect(await checkCopilot()).toMatchObject({ ok: true, catalog: { preselected: 'gpt-6.1-terra' } });
   });
 
   it('passes the cluster validators for denied and unreachable clusters', async () => {
@@ -448,8 +480,45 @@ describe('preview backend replies', () => {
     await vi.waitFor(async () => expect(await setupStatus()).toMatchObject({ ok: true, status: { localVm: 'ready' } }), { timeout: 5000 });
     expect(await connectModel()).toMatchObject({ ok: false, category: 'modelCaptureFailed' });
   });
-  it('reports a workspace that uses different cluster files as a failed start', async () => {
+  it('refuses cleanup until a fresh workspace replaces the stuck one, then sets up as a first install', async () => {
+    await preview('scenario=aiStuck&speed=100');
+    expect(await connectModel()).toMatchObject({ ok: false, category: 'modelReconnect', cleanup: ['disconnectRetainedModel', 'refused'] });
+    expect(await removeModel()).toMatchObject({ ok: false, category: 'modelReconnect' });
+    const replaced = await startFresh();
+    expect(replaced).toMatchObject({ state: 'replaced', ai: 'removed', cleaning: true });
+    expect(replaced?.state === 'replaced' && replaced.reclaimable[0]).toMatch(/\\discarded-[0-9a-f-]{36}$/);
+    // The ordinary first-setup screen: the workspace getting ready, the AI card free to check Copilot early.
+    const getting = await setupStatus();
+    expect(getting).toMatchObject({ ok: true, status: { selected: 'localVm', workspaceFresh: { state: 'replaced' } } });
+    expect(getting.ok && ['preparing', 'installing'].includes(getting.status.localVm)).toBe(true);
+    expect(await checkCopilot()).toMatchObject({ ok: true });
+    await vi.waitFor(async () => expect(await setupStatus()).toMatchObject({ ok: true, status: { workspaceFresh: { cleaning: false, reclaimable: [] } } }), { timeout: 5000 });
+  });
+
+  it('reports a fresh workspace refused when the stop is unconfirmed, and one whose old folder is left', async () => {
+    await preview('scenario=freshStopUnconfirmed&speed=100');
+    expect(await startFresh()).toEqual({ state: 'refused', reason: 'stopUnconfirmed', restarted: false });
+    expect(await setupStatus()).toMatchObject({ ok: true, status: { localVm: 'failed', workspaceFailure: { cause: 'stopUnconfirmed' }, workspaceFresh: { state: 'refused' } } });
+    await preview('scenario=freshReclaimable&speed=100');
+    const replaced = await startFresh();
+    await vi.waitFor(async () => expect(await setupStatus()).toMatchObject({ ok: true, status: { workspaceFresh: { cleaning: false, reclaimable: replaced?.state === 'replaced' ? replaced.reclaimable : [] } } }), { timeout: 5000 });
     await preview('scenario=wsVersionUnsupported&speed=100');
     expect(await setupStatus()).toMatchObject({ ok: true, status: { localVm: 'failed', workspaceFailure: { cause: 'workspaceVersionUnsupported' } } });
+    expect(await startFresh()).toMatchObject({ state: 'replaced' });
+  });
+
+  it('reports the plan, an unfinished fresh workspace and folders Bridge did not expect', async () => {
+    await preview('scenario=freshDownload&speed=100');
+    expect(await setupStatus()).toMatchObject({ ok: true, status: { workspaceFreshPlan: { image: { kind: 'download', bytes: 1_967_572_914 } } } });
+    await preview('scenario=freshBlocked&speed=100');
+    expect(await setupStatus()).toMatchObject({ ok: true, status: { workspaceFreshPlan: { blocked: 'updateHistory' } } });
+    expect(await connectModel()).toMatchObject({ ok: false, cleanup: ['disconnectRetainedModel', 'refused'] });
+    await preview('scenario=freshInterrupted&speed=100');
+    expect(await setupStatus()).toMatchObject({ ok: true, status: { localVm: 'failed', workspaceFresh: { state: 'interrupted' } } });
+    expect(await startFresh()).toMatchObject({ state: 'replaced' });
+    await preview('scenario=freshConflict&speed=100');
+    const conflict = await setupStatus();
+    expect(conflict).toMatchObject({ ok: true, status: { localVm: 'failed', workspaceFresh: { state: 'conflict' } } });
+    expect(await startFresh()).toMatchObject({ state: 'conflict' });
   });
 });

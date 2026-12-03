@@ -18,7 +18,7 @@ use std::{
 pub(crate) mod fs;
 #[path = "image_cache_verify.rs"]
 pub(crate) mod verification;
-use verification::{cancelled, marker, publish_marker, record, verify_set};
+use verification::{cancelled, marker, publish_marker, record, record_for, verify_set};
 #[derive(Clone)]
 pub struct ImageCache {
     root: Arc<Dir>,
@@ -130,6 +130,80 @@ pub(crate) fn not_reparse(file: &File) -> Result<(), ImageError> {
     }
     let _ = file;
     Ok(())
+}
+// Used by the native factory, which is built only for the shipping platforms.
+#[cfg_attr(
+    not(any(
+        all(windows, target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
+/// What the cache at `path` keeps for one manifest, judged without writing and without hashing
+/// the image: by the markers and manifest that `verified` checks, as it checks them, before it
+/// hashes the image itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retained {
+    /// No ready marker: first install downloads the image.
+    Absent,
+    /// Ready, with its generation marker and the pinned manifest exactly as the cache writes them.
+    Ready,
+    /// A ready marker, or what it vouches for, that `verified` refuses: first install could
+    /// neither use nor replace it.
+    Damaged,
+}
+#[cfg_attr(
+    not(any(
+        all(windows, target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn retained(path: &Path, manifest_sha256: &str) -> Retained {
+    use std::ffi::OsStr;
+    let judged = || -> Result<Retained, ImageError> {
+        let mut dir = match Dir::open_ambient_dir(
+            path.parent().ok_or(ImageError::UnsafePath)?,
+            cap_std::ambient_authority(),
+        ) {
+            Ok(parent) => parent,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Retained::Absent),
+            Err(e) => return Err(storage(e)),
+        };
+        let names: [&OsStr; 4] = [
+            path.file_name().ok_or(ImageError::UnsafePath)?,
+            OsStr::new("images"),
+            OsStr::new("v2"),
+            OsStr::new(manifest_sha256),
+        ];
+        for name in names {
+            match read_directory(&dir, name)? {
+                Some(next) => dir = next,
+                None => return Ok(Retained::Absent),
+            }
+        }
+        if !marker(&dir, "ready.json", &record_for(manifest_sha256, "ready"))? {
+            return Ok(Retained::Absent);
+        }
+        let stage = read_directory(&dir, "generation-1")?.ok_or(ImageError::Integrity)?;
+        if !marker(
+            &stage,
+            "generation.json",
+            &record_for(manifest_sha256, "generation"),
+        )? {
+            return Err(ImageError::Integrity);
+        }
+        let mut bytes = Vec::new();
+        regular(&stage, "manifest.json", false, false)?
+            .take(8 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(storage)?;
+        if format!("{:x}", Sha256::digest(&bytes)) != manifest_sha256 {
+            return Err(ImageError::Integrity);
+        }
+        Ok(Retained::Ready)
+    };
+    judged().unwrap_or(Retained::Damaged)
 }
 pub(crate) fn read_directory(
     parent: &Dir,

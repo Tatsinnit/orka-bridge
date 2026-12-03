@@ -8,9 +8,12 @@ pub(crate) fn cancelled(closed: &tokio::sync::watch::Receiver<bool>) -> Result<(
     }
 }
 pub(super) fn record(image: &ResolvedImage, kind: &str) -> Vec<u8> {
+    record_for(&image.identity.manifest_sha256, kind)
+}
+pub(super) fn record_for(manifest_sha256: &str, kind: &str) -> Vec<u8> {
     serde_json::to_vec(
         &serde_json::json!({"schemaVersion":"bridge-image-cache/v1", "kind":kind,
-        "manifestSha256":image.identity.manifest_sha256, "generation":1}),
+        "manifestSha256":manifest_sha256, "generation":1}),
     )
     .expect("fixed cache record")
 }

@@ -6,6 +6,7 @@ pub mod chat;
 pub mod chat_cluster;
 pub mod clusters;
 pub mod copilot_environment;
+pub mod copilot_preflight;
 #[cfg(debug_assertions)]
 pub mod dev_image;
 pub mod engine;
@@ -23,4 +24,5 @@ pub mod send;
 pub mod send_summary;
 pub mod setup;
 pub mod shutdown;
+pub mod workspace_fresh;
 pub mod workspace_upgrade;

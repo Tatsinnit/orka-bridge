@@ -4,17 +4,35 @@ import { createPortal } from 'react-dom';
 import { Button } from '../components/Button';
 import { StatusPill } from '../components/DesignSystem';
 import { Disclosure } from '../components/Disclosure';
-import { companies, connectKey, connectModel, copilotModel, type KeyVendor, keyFailure, type ModelConnection, type ModelFailure, type ModelRecovery, removeModel, resetModel, validKey } from './modelState';
+import { checkCopilot, companies, connectKey, connectModel, type CopilotCatalog, isPreflightCategory, type KeyVendor, keyFailure, type ModelConnection, type ModelFailure, type ModelRecovery, removeModel, resetModel, validKey } from './modelState';
 import type { HelpTopic } from './recovery-info';
+import type { FreshRefusal } from './fresh';
 
-export type ModelState = 'idle' | 'queued' | 'connecting' | 'removing' | 'resetting' | 'resetFailed' | 'removalFailed' | 'connected' | 'failed';
+// `checking` and `checked` are a Copilot choice checked on this computer while the workspace is still on its way.
+export type ModelState = 'idle' | 'queued' | 'checking' | 'checked' | 'connecting' | 'removing' | 'resetting' | 'resetFailed' | 'removalFailed' | 'connected' | 'failed';
 const ghLogin = 'gh auth login --hostname github.com --web';
+// What to do next after a Copilot preflight refusal; nothing reached the workspace.
+function preflightStep(error: ModelFailure, hasSignIn: boolean): { summary: string; step: string; command?: string } | undefined {
+  const again = hasSignIn ? ' Bridge saved an earlier sign-in: remove it first, then connect again.' : ' Then press Check again.';
+  switch (error.category) {
+    case 'modelCopilotTokenType': return { summary: error.message, step: `Sign in to GitHub CLI again with your browser in your terminal.${again}`, command: ghLogin };
+    case 'modelCopilotSignInRejected': return { summary: error.message, step: `Sign in again with GitHub CLI in your terminal.${again}`, command: ghLogin };
+    case 'modelCopilotAccessDenied': return { summary: `GitHub Copilot isn't available to ${error.account ?? 'this GitHub account'}.`, step: 'Check the account has Copilot, or that your organisation allows Copilot in the command line. Or use your own API key.' };
+    case 'modelCopilotUnreachable': return { summary: error.message, step: "Check this computer's internet connection, then press Check again." };
+    case 'modelCopilotMalformed': return { summary: error.message, step: 'Press Check again. If it happens again, copy the details for help.' };
+    case 'modelCopilotModelNotOffered': return { summary: `${error.wanted ?? 'The chosen model'} isn't offered to ${error.account ?? 'this GitHub account'} any more.`, step: 'Choose another model, then press Connect the AI.' };
+  }
+}
 // `enabled` is native permission to touch credentials. `queueable` only permits remembering the
 // creator's choice while the workspace is still arriving. `away` means another place was chosen.
 // Each increase of changeRequest explicitly asks to change the AI provider.
 // `setupCard` is first setup's own AI card beside the steps: a Copilot failure takes the card, as its own story.
-export default function Model({ title = 'Connect the AI', enabled, queueable = false, paused = false, away = false, primary = true, changeRequest = 0, sharedConnection = false, recoveryTarget, choiceTarget, inline = false, onPlaceCard = false, setupCard = false, connectStep = 3, onState, onSettled, onConnectRequest }: {
-  sharedConnection?: boolean; title?: string; choiceTarget?: HTMLElement | null; inline?: boolean; setupCard?: boolean; connectStep?: number;
+// `diagnostic` is the workspace card's detail line (the guest's typed Connect diagnostic), copied for help.
+// `helpLines` are further finite lines for help, such as a fresh workspace's outcome.
+// `onFreshWorkspace` asks for Start a fresh workspace, the way out when the workspace refuses cleanup;
+// `freshBlocked` is native's reason it can't start, and then the card keeps its own retry instead.
+export default function Model({ title = 'Connect the AI', enabled, queueable = false, paused = false, away = false, primary = true, changeRequest = 0, sharedConnection = false, recoveryTarget, choiceTarget, inline = false, onPlaceCard = false, setupCard = false, connectStep = 3, diagnostic, helpLines, onState, onSettled, onConnectRequest, onFreshWorkspace, freshBlocked }: {
+  sharedConnection?: boolean; title?: string; choiceTarget?: HTMLElement | null; inline?: boolean; setupCard?: boolean; connectStep?: number; diagnostic?: string | null; helpLines?: string[]; onFreshWorkspace?: () => void; freshBlocked?: FreshRefusal;
   enabled: boolean; queueable?: boolean; paused?: boolean; away?: boolean; primary?: boolean; changeRequest?: number; recoveryTarget?: HTMLElement | null; onPlaceCard?: boolean; onState?: (state: ModelState) => void; onSettled?: () => void; onConnectRequest?: () => void;
 }) {
   // In-memory consent only. It never carries a credential and is consumed once.
@@ -22,6 +40,13 @@ export default function Model({ title = 'Connect the AI', enabled, queueable = f
   const [choice, setChoice] = useState<'copilot' | 'key'>('copilot');
   const [vendor, setVendor] = useState<KeyVendor>('anthropic');
   const [connection, setConnection] = useState<ModelConnection>();
+  // The account's Copilot models, fetched live, and the person's choice among them.
+  const [catalog, setCatalog] = useState<CopilotCatalog>();
+  const [model, setModel] = useState<string>();
+  const [picking, setPicking] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [reconnectFailures, setReconnectFailures] = useState(0);
+  const checkRequest = useRef(0);
   const keyField = useRef<HTMLInputElement>(null);
   const [hasKey, setHasKey] = useState(false);
   const clearKey = useCallback(() => { if (keyField.current) keyField.current.value = ''; setHasKey(false); }, []);
@@ -61,6 +86,8 @@ export default function Model({ title = 'Connect the AI', enabled, queueable = f
   const [details, setDetails] = useState(false);
   // Set when the creator asks to see the provider choices again under a Copilot failure on the setup card.
   const [anotherChoice, setAnotherChoice] = useState(false);
+  // Learned from native's refusal: this workspace can't use your own API key. A new workspace remounts the card.
+  const [keysUnsupported, setKeysUnsupported] = useState(false);
   const [removed, setRemoved] = useState(false);
   const [connected, setConnected] = useState(false);
   const [attempted, setAttempted] = useState(false);
@@ -86,9 +113,9 @@ export default function Model({ title = 'Connect the AI', enabled, queueable = f
     return () => { epoch.current++; };
   }, [enabled]);
   useEffect(() => {
-    onState?.(!enabled ? queued ? 'queued' : 'idle' : busy === 'connect' ? 'connecting' : busy === 'remove' ? 'removing' : busy === 'reset' ? 'resetting' : ready ? 'connected' : error ? failedAction === 'reset' ? 'resetFailed' : failedAction === 'remove' || error.category === 'modelKeyCleanup' ? 'removalFailed' : 'failed' : queued ? 'queued' : 'idle');
-  }, [enabled, busy, ready, error, queued, failedAction, onState]);
-  useEffect(() => { if (away || !enabled) clearKey(); if (away) setQueued(false); }, [away, enabled, clearKey]);
+    onState?.(!enabled ? error && failedAction === 'connect' ? 'failed' : queued ? checking ? 'checking' : catalog ? 'checked' : 'queued' : 'idle' : busy === 'connect' ? 'connecting' : busy === 'remove' ? 'removing' : busy === 'reset' ? 'resetting' : ready ? 'connected' : error ? failedAction === 'reset' ? 'resetFailed' : failedAction === 'remove' || error.category === 'modelKeyCleanup' ? 'removalFailed' : 'failed' : queued ? 'queued' : 'idle');
+  }, [enabled, busy, ready, error, queued, failedAction, onState, checking, catalog]);
+  useEffect(() => { if (away || !enabled) clearKey(); if (away) { setQueued(false); checkRequest.current++; setChecking(false); } }, [away, enabled, clearKey]);
   useEffect(() => {
     // Setup can stay mounted under a hidden tab or cluster page.
     const observer = new MutationObserver(() => { if (root.current?.closest('[hidden]')) clearKey(); });
@@ -143,7 +170,7 @@ export default function Model({ title = 'Connect the AI', enabled, queueable = f
       : root.current?.querySelector<HTMLElement>('.model-choice input:checked:not(:disabled)');
     (target ?? heading.current)?.focus();
   });
-  async function perform(action: 'connect' | 'remove' | 'reset') {
+  async function perform(action: 'connect' | 'remove' | 'reset', chosen = model) {
     if (!enabled || paused || active.current || (action === 'connect' && ready)) return;
     if ((action === 'remove' || action === 'reset') && sharedConnection) return;
     if (action === 'reset' && !recovery) return;
@@ -160,22 +187,45 @@ export default function Model({ title = 'Connect the AI', enabled, queueable = f
     if (action === 'remove') setChanging(false);
     if (action === 'reset') setResetAttempts(value => value + 1);
     if (action !== 'connect') setConnected(false);
-    const result = await (action === 'reset' ? resetModel() : action === 'remove' ? removeModel() : choice === 'key' && key ? connectKey(vendor, key) : connectModel(choice === 'key' ? vendor : undefined));
+    const result = await (action === 'reset' ? resetModel() : action === 'remove' ? removeModel() : choice === 'key' && key ? connectKey(vendor, key) : choice === 'key' ? connectModel(vendor) : connectModel(undefined, chosen));
     if (request !== epoch.current) return;
     active.current = false; setBusy(undefined);
+    if (!result.ok && result.catalog && (result.category === 'modelCopilotChooseModel' || result.category === 'modelCopilotModelNotOffered')) {
+      // The sign-in is good: show the account's models. Nothing was saved or sent to the workspace.
+      const list = result.catalog;
+      const pick = chosen && list.models.some(m => m.id === chosen) ? chosen : list.preselected;
+      setCatalog(list); setModel(pick); setAttempted(before.attempted); setRemoved(before.removed);
+      if (result.category === 'modelCopilotChooseModel') {
+        setError(undefined);
+        // On first setup's own card the preselected model, named on the card, is the person's confirmation.
+        if (setupCard && !picking && pick && !chosen) { void perform('connect', pick); return; }
+        setPicking(true);
+      } else { setPicking(true); setError(result); }
+      onSettled?.();
+      return;
+    }
     if (result.ok) {
-      setConnected(action === 'connect'); setRemoved(action !== 'connect'); setChanging(false);
+      setConnected(action === 'connect'); setRemoved(action !== 'connect'); setChanging(false); setReconnectFailures(0);
       if (action === 'reset') { setResetDone(true); setRecovery(undefined); setAttempted(false); setDetails(false); if (anotherProvider) setChoice('key'); }
       if (action === 'connect') {
-        const info = result.connection ?? { kind: 'copilot', model: copilotModel };
-        setConnection(info); setChoice(info.kind);
-        if (info.kind === 'key') setVendor(info.vendor);
-      } else setConnection(undefined);
+        const info: ModelConnection | undefined = result.connection ?? (choice === 'copilot' && chosen ? { kind: 'copilot', model: chosen } : undefined);
+        setConnection(info); if (info) setChoice(info.kind); setPicking(false); setReconnectFailures(0);
+        if (info?.kind === 'key') setVendor(info.vendor);
+      } else { setConnection(undefined); setCatalog(undefined); setModel(undefined); setPicking(false); }
     } else {
       if (result.vendor) { setChoice('key'); setVendor(result.vendor); }
       if (action === 'connect' && result.category === 'modelBusy') { setAttempted(before.attempted); setRemoved(before.removed); }
       if (['modelCaptureUnavailable', 'modelCaptureFailed', 'modelCaptureInvalid', 'modelCaptureTimedOut'].includes(result.category)) setAttempted(false);
+      // A refused preflight saved nothing: this attempt adds no sign-in to remove.
+      if (isPreflightCategory(result.category)) { setAttempted(before.attempted); setRemoved(before.removed); }
+      // The workspace's image predates API keys: native refused before saving or sending anything, so there is no
+      // saved key to remove or check again, and this workspace stays without keys until it is replaced.
+      if (result.category === 'modelKeyUnsupported') { setAttempted(before.attempted); setRemoved(before.removed); setKeysUnsupported(true); }
       setError(result);
+      // Consecutive refusals: the workspace said no to removing the previous connection. Any other outcome starts over,
+      // so an uncertain one still gets its Check again.
+      const refusal = result.category === 'modelReconnect' && (!result.cleanup || result.cleanup[1] === 'refused');
+      setReconnectFailures(count => refusal ? count + 1 : 0);
       if (result.recovery && (action === 'reset' || result.category === 'modelInstallationMismatch')) setRecovery(result.recovery);
       else if (action === 'reset') setRecovery(value => value && { ...value, resetStage: undefined });
       if ((choice === 'key' || result.vendor) && ['modelCredentialRejected', 'modelProviderUnreachable', 'modelModelUnavailable'].includes(result.category)) setRemoved(true);
@@ -189,8 +239,13 @@ export default function Model({ title = 'Connect the AI', enabled, queueable = f
   async function copy() {
     if (!error) return;
     try {
-      await navigator.clipboard.writeText(['Bridge AI connection', `Operation: ${failedAction === 'reset' ? 'Resetting AI connection' : failedAction === 'remove' ? 'Removing sign-in' : 'Connecting AI'}`, `Category: ${error.category}`,
+      // Finite categories, ids and the workspace's own diagnostic line only: never a token or an e-mail.
+      await navigator.clipboard.writeText(['Bridge AI connection', `Operation: ${failedAction === 'reset' ? 'Resetting AI connection' : failedAction === 'remove' ? 'Removing sign-in' : checking || !enabled ? 'Checking the AI sign-in' : 'Connecting AI'}`, `Category: ${error.category}`,
+        ...(isPreflightCategory(error.category) ? [`Copilot preflight: ${error.category.replace('modelCopilot', '')}`] : []),
+        ...(error.wanted ? [`Chosen model: ${error.wanted}`] : []),
         ...(error.cleanup ? [`Cleanup operation: ${error.cleanup[0]}`, `Cleanup class: ${error.cleanup[1]}`] : []),
+        ...(diagnostic ? [`Workspace detail: ${diagnostic}`] : []),
+        ...(helpLines ?? []),
         ...error.codes.map(code => `OS code: ${code}`),
         ...(recovery ? [`Installation: ${recovery.installation}`, `Saved installation: ${recovery.savedInstallation}`, `Native credential slot: ${recovery.credentialSlot}`, `Reset stage: ${recovery.resetStage ?? (failedAction === 'reset' ? 'Unconfirmed' : 'Not started')}`] : [])].join('\n'));
       setNotice('Details copied. No keys or sign-in tokens are included.');
@@ -199,7 +254,23 @@ export default function Model({ title = 'Connect the AI', enabled, queueable = f
   function choose() {
     onConnectRequest?.();
     refocus.current = document.activeElement === retry.current ? 'connect' : undefined;
-    if (enabled) void perform('connect'); else if (choice === 'copilot' && queueable && !paused) { setQueued(true); setExpanded(false); changeButton.current?.focus(); }
+    if (enabled) void perform('connect'); else if (choice === 'copilot' && queueable && !paused) { setQueued(true); setExpanded(false); changeButton.current?.focus(); void precheck(); }
+  }
+  // While the workspace is on its way: check the GitHub CLI sign-in and list the account's models on
+  // this computer. Nothing is saved or sent to the workspace; Connect checks again if this goes stale.
+  async function precheck() {
+    // The latest request wins; one the person cancelled or moved away from is dropped.
+    const request = ++checkRequest.current;
+    setChecking(true); setError(undefined); setFailedAction('connect'); setNotice('');
+    const result = await checkCopilot();
+    if (request !== checkRequest.current) return;
+    setChecking(false);
+    if (result.ok) {
+      setCatalog(result.catalog);
+      setModel(value => value && result.catalog.models.some(m => m.id === value) ? value : result.catalog.preselected);
+      if (!result.catalog.models.length) setQueued(false);
+    } else if (isPreflightCategory(result.category) || result.category.startsWith('modelCapture')) { setQueued(false); setError(result); }
+    // Otherwise this build couldn't check early: the choice stays queued and Connect checks before the workspace is touched.
   }
   const cliUnavailable = !removalFailed && error?.category === 'modelCaptureUnavailable';
   const signInCheck = !removalFailed && error && ['modelCaptureFailed', 'modelCaptureInvalid', 'modelCaptureTimedOut'].includes(error.category);
@@ -208,7 +279,7 @@ export default function Model({ title = 'Connect the AI', enabled, queueable = f
   // Bridge couldn't read a sign-in, so nothing was saved or sent.
   const nothingRead = !!cliUnavailable || !!signInCheck;
   // A route's own error and help notice belong to that route: changing route clears them.
-  function chooseKind(kind: 'copilot' | 'key') { clearKey(); setQueued(false); setChoice(kind); setError(undefined); setNotice(''); setAnotherChoice(false); }
+  function chooseKind(kind: 'copilot' | 'key') { clearKey(); setQueued(false); setChoice(kind); setError(undefined); setNotice(''); setAnotherChoice(false); setPicking(false); }
   const keyMode = choice === 'key';
   const keyProblem = keyMode && error && !removalFailed;
   // A key the company refused, or one that isn't whole, is an error on the field itself.
@@ -287,10 +358,24 @@ export default function Model({ title = 'Connect the AI', enabled, queueable = f
     <p id="model-key-help" className="muted">Stored on this computer, never in your agent files.</p>
     <a href={`https://${company.site}`} onClick={event => { event.preventDefault(); void help(vendor === 'openai' ? 'openaiKey' : 'anthropicKey'); }}>Where do I get a key?</a>
   </div>;
+  const noModels = !!catalog && !catalog.models.length;
+  const picker = !!catalog?.models.length && <div className="model-picker">
+    <label htmlFor="model-copilot-model">Model</label>
+    <select id="model-copilot-model" className="field" value={model ?? ''} disabled={!!busy || checking} onChange={event => { setModel(event.currentTarget.value); if (error?.category === 'modelCopilotModelNotOffered') setError(undefined); }}>
+      {catalog.models.map(m => <option key={m.id} value={m.id}>{m.name ? `${m.id} · ${m.name}` : m.id}</option>)}
+    </select>
+    <p className="muted">The models your Copilot plan offers for agents, as GitHub lists them.</p>
+  </div>;
+  // Copilot's model comes from the account's own list; before the check there is nothing to name.
+  const copilotModelLine = noModels ? <p>GitHub Copilot doesn't offer {catalog.account ?? 'this GitHub account'} a model Bridge can use for agents. Check the account's Copilot plan, or use your own API key.</p>
+    : catalog && model && setupCard && !picking ? <p className="model-chosen">Model <code>{model}</code> <Button type="button" kind="quiet" aria-label="Change model" disabled={!!busy || checking} onClick={() => setPicking(true)}>Change</Button></p>
+    : catalog ? picker
+    : <p className="muted">Bridge checks your GitHub sign-in, then lists the models your Copilot plan offers.</p>;
   // What the selected choice means: on first setup it sits inside the selected option; elsewhere it follows both options.
   const choiceDetail = <>
+    {keyMode && keysUnsupported && !error && <p className="muted">The workspace on this computer can't use your own API key yet. Choose GitHub Copilot instead.</p>}
     {keyMode ? keyForm : !connecting && <p className="muted">Use GitHub Copilot. GitHub CLI must be installed and signed in to github.com.</p>}
-    <p>Model <code>{keyMode ? company.model : copilotModel}</code>, a good default.</p>
+    {keyMode ? <p>Model <code>{company.model}</code>, a good default.</p> : copilotModelLine}
     {!enabled && keyMode ? <p className="muted">Bridge can't queue a key. Enter it once the workspace is ready.</p>
       : !enabled && (queueable || queued) ? (!compact || expanded) && <p className="muted">Choose now to connect automatically when the workspace is ready.</p>
       : !enabled ? <p className="muted">Start the workspace before connecting the AI.</p>
@@ -305,13 +390,26 @@ export default function Model({ title = 'Connect the AI', enabled, queueable = f
     {cliUnavailable && <Button type="button" kind={setupFailure ? 'secondary' : 'quiet'} onClick={() => { void help('githubCliInstall'); }}>Install GitHub CLI</Button>}
     {(cliUnavailable || signInCheck) && <Button type="button" kind="quiet" onClick={() => { void help('githubSignIn'); }}>Sign-in help</Button>}
   </>;
-  const copyAction = error && <Button type="button" kind={setupFailure ? 'secondary' : 'quiet'} onClick={() => { void copy(); }}>Copy details for help</Button>;
-  const nextStep = cliUnavailable ? 'Install GitHub CLI if needed, then sign in to github.com in your terminal:'
+  const preflight = error && !removalFailed && !keyMode ? preflightStep(error, hasSignIn) : undefined;
+  // Cleanup refused twice in a row, after one Check again or Retry removal: a host-only reset can't clear the workspace's
+  // own record of the old connection, so the card offers a fresh workspace instead of another round.
+  // One rule for every stuck class: a connection Bridge can't name (connectionUnknown) can never be removed from here,
+  // so it is stuck at once; a refusal is stuck once Check again or Retry removal was refused again.
+  const stuck = error?.category === 'modelReconnect' && (error.cleanup?.[0] === 'connectionUnknown' || reconnectFailures >= 2);
+  const freshAction = stuck && !!onFreshWorkspace && !sharedConnection && !freshBlocked;
+  const summary = preflight?.summary ?? error?.message;
+  const nextStep = preflight?.step ?? (stuck ? freshAction ? "Bridge can't remove it from here, and resetting Bridge's saved connection wouldn't clear the workspace's own record. A fresh workspace is the sure way back: Bridge replaces the workspace on this computer, keeps your agent files, and you connect the AI again."
+    : freshBlocked === 'updateHistory' ? "Bridge can't remove it from here, and resetting Bridge's saved connection wouldn't clear the workspace's own record. A fresh workspace would, but this workspace came from a workspace update and Bridge keeps the earlier workspace so it can be restored, so it can't start one over that yet. Try again later, or copy the details for whoever helps you with Bridge. Your agent files are kept."
+    : freshBlocked ? "Bridge can't remove it from here, and resetting Bridge's saved connection wouldn't clear the workspace's own record. A fresh workspace isn't available right now. Try again later, or copy the details for whoever helps you with Bridge. Your agent files are kept."
+    : "Bridge can't remove it from here, and resetting Bridge's saved connection wouldn't clear the workspace's own record. A fresh workspace is the sure way back. Copy the details for whoever helps you with Bridge. Your agent files are kept."
+    : cliUnavailable ? 'Install GitHub CLI if needed, then sign in to github.com in your terminal:'
     : signedOut ? 'Sign in to github.com with GitHub CLI in your terminal, then press Check again:'
     : signInCheck ? 'Check your GitHub CLI sign-in in your terminal:'
     : error?.category === 'modelBusy' ? 'Wait for the other operation to finish, then press Check again.'
-    : 'Press Check again to reconnect. If it happens again, copy the details for help.';
-  const command = cliUnavailable || signedOut ? ghLogin : signInCheck ? 'gh auth status --hostname github.com' : undefined;
+    : 'Press Check again to reconnect. If it happens again, copy the details for help.');
+  const command = preflight ? preflight.command : cliUnavailable || signedOut ? ghLogin : signInCheck ? 'gh auth status --hostname github.com' : undefined;
+  const otherRoute = error?.category === 'modelCopilotAccessDenied' && !hasSignIn && !busy && <Button type="button" kind="secondary" onClick={() => chooseKind('key')}>Use your own API key</Button>;
+  const copyAction = error && <Button type="button" kind={setupFailure ? 'secondary' : 'quiet'} onClick={() => { void copy(); }}>Copy details for help</Button>;
   const reconnectHint = !removalFailed && <p className="muted">Check again reconnects the AI using your saved sign-in when available.</p>;
   // A key that is cleared after a refusal waits for the next one: the action keeps its place and says what it needs.
   const awaitingKey = keyMode && !hasKey && !hasSignIn && !!enabled && !paused && !busy;
@@ -325,15 +423,18 @@ export default function Model({ title = 'Connect the AI', enabled, queueable = f
     {queued || busy ? !headBusy && <div ref={status} role={queued ? 'status' : undefined} tabIndex={-1} className="model-state">
       {!queuedCard && <StatusPill state={ready ? 'passed' : queued ? 'not-started' : 'running'}>{busy === 'remove' ? 'Removing' : ready ? 'Connected' : queued ? 'Queued' : keyMode ? 'Checking' : 'Connecting'}</StatusPill>}
       {busy && (busy === 'remove' || !keyMode) && <span className="status-description">{busy === 'remove' ? keyMode ? 'Removing key…' : 'Removing sign-in…' : 'Connecting the AI…'}</span>}
-      {queued && <><span className="status-description">Connects when the workspace is ready.</span>{(!compact || expanded) && <Button type="button" kind="secondary" aria-label={compact ? undefined : 'Cancel queued connection'} onClick={() => { setQueued(false); if (compact) { setExpanded(false); changeButton.current?.focus(); } }}>{compact ? "Don't connect automatically" : 'Cancel'}</Button>}</>}
+      {queued && <><span className="status-description">{checking ? 'Checking your GitHub sign-in. Connects when the workspace is ready.' : catalog && model ? `GitHub Copilot is ready: ${catalog.account ? `signed in as ${catalog.account}, ` : ''}model ${model}. Connects when the workspace is ready.` : 'Connects when the workspace is ready.'}</span>{catalog && model && (!compact || expanded) && <Button type="button" kind="quiet" aria-label="Change model" onClick={() => { setQueued(false); setPicking(true); }}>Change</Button>}{(!compact || expanded) && <Button type="button" kind="secondary" aria-label={compact ? undefined : 'Cancel queued connection'} onClick={() => { setQueued(false); checkRequest.current++; setChecking(false); if (compact) { setExpanded(false); changeButton.current?.focus(); } }}>{compact ? "Don't connect automatically" : 'Cancel'}</Button>}</>}
     </div>
-    : !ready && !removalFailed && <Button key="model-connect" ref={retry} type="button" kind={primary ? 'primary' : 'secondary'} className={awaitingKey && primary ? 'model-connect-waiting' : undefined} aria-describedby={awaitingKey ? fieldError ? 'model-key-error' : 'model-key-help' : undefined} disabled={(!enabled && (!queueable || keyMode)) || paused || !!busy || (keyMode && !hasKey && !hasSignIn)} onClick={choose}>
-      {error && failedAction === 'connect' ? 'Check again' : 'Connect the AI'}
+    : freshAction ? <Button key="model-fresh" ref={retry} type="button" kind="primary" disabled={paused || !!busy} onClick={onFreshWorkspace}>Start a fresh workspace</Button>
+    // Without keys on this workspace, the way forward is the other route, not another try with a key.
+    : keyMode && keysUnsupported && !hasSignIn && !ready ? <Button key="model-copilot" ref={retry} type="button" kind="primary" disabled={paused || !!busy} onClick={() => chooseKind('copilot')}>Use GitHub Copilot</Button>
+    : !ready && !removalFailed && <Button key="model-connect" ref={retry} type="button" kind={primary ? 'primary' : 'secondary'} className={awaitingKey && primary ? 'model-connect-waiting' : undefined} aria-describedby={awaitingKey ? fieldError ? 'model-key-error' : 'model-key-help' : undefined} disabled={(!enabled && (!queueable || keyMode)) || paused || !!busy || (keyMode && !hasKey && !hasSignIn) || (!keyMode && noModels && !error)} onClick={choose}>
+      {error && failedAction === 'connect' && error.category !== 'modelCopilotModelNotOffered' ? 'Check again' : 'Connect the AI'}
     </Button>}
     {ready && !changing && <Button ref={changeButton} type="button" kind="quiet" title={actionReason} disabled={paused || !!busy} aria-expanded={false} onClick={event => { if (document.activeElement === event.currentTarget) changeFocus.current = 'panel'; setChanging(true); }}>Change</Button>}
-    {removalFailed && removalAction}
+    {removalFailed && !freshAction && removalAction}
     {setupFailure ? failureHelp : <>{copyAction}{failureHelp}</>}
-    {!ready && !removalFailed && removalAction}
+    {!ready && !removalFailed && !freshAction && removalAction}
     </>}
   </div>;
   const content = <section ref={root} className={portaled || compact && choiceTarget ? 'setup-model' : `card setup-model${compact ? ' model-compact' : setupCard && !ready ? ' model-connect' : ''}`} aria-labelledby="model-title" aria-busy={!!busy} onFocusCapture={() => { focusWithin.current = true; }} onBlurCapture={event => { if (event.relatedTarget) focusWithin.current = !!root.current?.contains(event.relatedTarget); }} onKeyDown={event => { if (event.key === 'Escape' && !busy && (changing || confirmRemoval || compact && expanded)) { event.stopPropagation(); closeChange(); } }}>
@@ -350,7 +451,7 @@ export default function Model({ title = 'Connect the AI', enabled, queueable = f
     <div hidden={compact && !expanded}>
     {actionReason && (paused || busy && !headBusy || removalFailed) && <p className="muted">{actionReason}</p>}
     {!ready && busy !== 'remove' && !removalFailed && <>
-      {queuedCard ? <p>{keyMode ? 'Your own API key' : 'GitHub Copilot'} · <code>{keyMode ? company.model : copilotModel}</code></p>
+      {queuedCard ? <p>{keyMode ? 'Your own API key' : 'GitHub Copilot'}{(keyMode || model) && <> · <code>{keyMode ? company.model : model}</code></>}</p>
         : !connecting && choicesShown ? <><fieldset className="model-choice" title={providerReason}>
         <legend className="sr-only">AI connection</legend>
         {option('copilot', 'GitHub Copilot')}
@@ -365,23 +466,26 @@ export default function Model({ title = 'Connect the AI', enabled, queueable = f
     </>}
     {setupFailure ? <>
       <div className="workspace-failure" role="alert"><div className="workspace-failure-explanation">
-        <p className="failure-summary">{error.message}</p>
+        <p className="failure-summary">{summary}</p>
         <p>{nextStep}</p>
         {command && <pre>{command}</pre>}
-        <p className="muted">{nothingRead ? 'Nothing was sent to your workspace.' : 'Your workspace and agent files are kept. A sign-in may already have been saved.'}</p>
+        {error.category === 'modelCopilotModelNotOffered' && picker}
+        <p className="muted">{preflight || nothingRead ? 'Nothing was sent to your workspace.' : 'Your workspace and agent files are kept. A sign-in may already have been saved.'}</p>
       </div></div>
       {actions}
+      {otherRoute && <div className="workspace-step-actions">{otherRoute}</div>}
       <div className="workspace-step-actions model-copy-row">{copyAction}</div>
-      {reconnectHint}
+      {!freshAction && reconnectHint}
       {/* Choosing again leaves this route's failure behind: its error and help notice go with it. */}
       {!anotherChoice && !hasSignIn && !busy && <Button type="button" kind="quiet" className="model-another" onClick={() => { setError(undefined); setNotice(''); setAnotherChoice(true); }}>Choose another provider</Button>}
     </> : <div className={callout ? 'workspace-failure' : undefined} role={callout ? 'alert' : undefined}>
       <div className={callout ? 'workspace-failure-explanation' : undefined}>
-        {callout && <><p className="failure-summary">{removalFailed && error.category === 'unknown' ? `Bridge could not confirm ${keyMode ? 'key' : 'sign-in'} removal.` : keyMode ? keyFailure(error, vendor) : error.message}</p>
-        {!keyProblem && <><p>{removalFailed ? 'Press Retry removal to retry cleanup. If it happens again, copy the details for help.' : nextStep}</p>
+        {callout && <><p className="failure-summary">{removalFailed && error.category === 'unknown' ? `Bridge could not confirm ${keyMode ? 'key' : 'sign-in'} removal.` : keyMode ? keyFailure(error, vendor) : summary}</p>
+        {!keyProblem && <><p>{removalFailed && !stuck ? 'Press Retry removal to retry cleanup. If it happens again, copy the details for help.' : nextStep}</p>
         {command && <pre>{command}</pre>}
-        <p>{nothingRead ? 'Nothing was sent to your workspace.' : `Your workspace and agent files are kept. ${removalFailed ? 'Removal has not been confirmed.' : 'A sign-in may already have been saved.'}`}</p>
-        {reconnectHint}</>}
+        <p>{preflight || nothingRead ? 'Nothing was sent to your workspace.' : `Your workspace and agent files are kept. ${removalFailed ? 'Removal has not been confirmed.' : 'A sign-in may already have been saved.'}`}</p>
+        {otherRoute}
+        {!preflight && !freshAction && reconnectHint}</>}
         </>}
         {actions}
       </div>

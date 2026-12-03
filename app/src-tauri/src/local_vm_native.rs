@@ -432,6 +432,48 @@ impl LocalFactory for NativeFactory {
             .take();
         Ok(())
     }
+    fn fresh_image(&self) -> crate::workspace_fresh::FreshImage {
+        use crate::workspace_fresh::{download_sizes, image_cached, FreshImage};
+        match &self.source {
+            image::ImageSource::Pinned { profile, .. } => {
+                if image_cached(&self.cache, &profile.pin.manifest_sha256) {
+                    FreshImage::Cached
+                } else {
+                    FreshImage::Download {
+                        bytes: download_sizes(&profile.manifest).map(|(download, _)| download),
+                    }
+                }
+            }
+            #[cfg(debug_assertions)]
+            image::ImageSource::Development => FreshImage::Unknown,
+        }
+    }
+    fn fresh_download_check(&self) -> crate::local_vm::FreshCheck<'_> {
+        use crate::workspace_fresh::{cached_check, download_check, download_sizes};
+        Box::pin(async move {
+            let (profile, host) = match &self.source {
+                image::ImageSource::Pinned { profile, host } => (profile, host),
+                #[cfg(debug_assertions)]
+                image::ImageSource::Development => return Ok(()),
+            };
+            // First install would refuse an image this host cannot use, so nothing moves for it.
+            let resolved = profile
+                .validate_host(host)
+                .map_err(|_| (crate::workspace_fresh::Refusal::Unavailable, None))?;
+            // A cached image is hashed in full before anything is stopped or retired.
+            let cache = self.cache.clone();
+            let cached = tokio::task::spawn_blocking(move || cached_check(&cache, &resolved))
+                .await
+                .unwrap_or(Some(Err(crate::workspace_fresh::Refusal::Unavailable)));
+            if let Some(cached) = cached {
+                return cached.map_err(|reason| (reason, None));
+            }
+            let needed = download_sizes(&profile.manifest).map(|(_, needed)| needed);
+            download_check(&self.cache, &profile.pin, needed.unwrap_or(0))
+                .await
+                .map_err(|reason| (reason, needed))
+        })
+    }
     /// Explicit replace/retry already renamed A and created B under this exact
     /// root; keep that live journal so an ordinary later start reuses its
     /// still-live new-only authority instead of reopening from scratch.

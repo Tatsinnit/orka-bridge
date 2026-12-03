@@ -11,7 +11,7 @@ import { sidebarPreference } from '../chrome/sidebar';
 import { themePreference } from '../chrome/theme';
 import {
   clusterCatalog, type Credential, contextTargets, createdSeed, deniedAccess, kubeContexts, failingClusterPlace, failingClusterProvider, failingClusterTarget, type FailureScenario,
-  installationMismatch, keyInvalid, keyRejected, modelGuest, sendRows, unreachableCluster, upgradeStatus, workspaceFailures,
+  installationMismatch, keyInvalid, keyRejected, keyUnsupported, modelGuest, reconnectRefused, reconnectUnknown, sendRows, unreachableCluster, upgradeStatus, workspaceFailures,
 } from './fixtures';
 
 export const scenarios = {
@@ -34,7 +34,16 @@ export const scenarios = {
   wsRestore: 'Interrupted update, restore offered',
   wsRecovery: 'Interrupted update, setup incomplete',
   wsVersionUnsupported: 'Workspace uses different cluster files',
+  aiStuck: 'Workspace refuses to remove the previous AI connection',
+  aiUnknown: "The workspace may keep an AI connection Bridge can't name",
+  freshStopUnconfirmed: "Start a fresh workspace: the stop can't be confirmed",
+  freshReclaimable: "Start a fresh workspace: the old workspace can't be deleted",
+  freshDownload: 'Start a fresh workspace: the download must be fetched again',
+  freshInterrupted: "Start a fresh workspace: set aside but not finished",
+  freshConflict: "Start a fresh workspace: folders Bridge didn't expect",
+  freshBlocked: "Start a fresh workspace isn't available after a workspace update",
   keyRejected: 'API key not accepted',
+  keyUnsupported: "API keys aren't available on this workspace",
   aiMismatch: 'Saved AI connection from an earlier setup',
   clusterDenied: 'Cluster access denied',
   clusterUnreachable: "Can't reach the cluster",
@@ -49,10 +58,17 @@ export const scenarios = {
   clusterContexts: 'Add a cluster with kubectl contexts',
   wsStarting: 'First setup, the workspace starting',
   wsReadyNoAi: 'First setup left with the workspace ready and no AI',
+  wsReinstall: 'Reopened after an interrupted first install: Bridge installs it again from the start',
   firstDownloadFails: 'First run: the workspace download fails once',
+  firstCached: 'First run with the workspace download already on this computer',
   firstTestFails: 'First run: the first test fails',
   firstTestStale: 'First run: the first test needs running again',
   firstTestUnknown: 'First run: the first test result is unknown',
+  copilotDenied: 'First run: GitHub Copilot not available to the account',
+  copilotModelFallback: 'First run: the usual model is not offered, another is preselected',
+  copilotNoModel: 'First run: the account offers no usable model',
+  copilotUnreachable: "First run: this computer can't reach GitHub Copilot",
+  copilotChoiceGone: 'First run: a saved model choice is no longer offered',
   noWorkspace: 'First run on a build without the local cluster',
   noWorkspaceChosen: 'A build without the local cluster, this computer chosen earlier',
   jobSaved: 'First run: a job saved from Welcome, setup not started',
@@ -83,7 +99,8 @@ let gh: Gh = (['missing', 'signedOut', 'signedIn'] as const).find(value => value
 
 const now = () => Date.now() * speed;
 // The first-run scenarios start as a new computer does and differ only where they say.
-const firstRun = scenario === 'firstDownloadFails' || scenario === 'firstTestFails' || scenario === 'firstTestStale' || scenario === 'firstTestUnknown';
+const copilotScenario = scenario.startsWith('copilot');
+const firstRun = scenario === 'firstDownloadFails' || scenario === 'firstCached' || scenario === 'firstTestFails' || scenario === 'firstTestStale' || scenario === 'firstTestUnknown' || copilotScenario;
 // noWorkspace…: a build without the local cluster (a Linux build) reports this computer as not integrated.
 const noWorkspace = scenario === 'noWorkspace' || scenario === 'noWorkspaceChosen';
 // job…: a first job saved from Welcome is native intent, kept across launches until it is discarded.
@@ -92,12 +109,27 @@ const fresh = scenario === 'jobSaved' || scenario === 'jobUnreadable' || scenari
 let downloadFails = scenario === 'firstDownloadFails';
 let selected: 'localVm' | null = fresh ? null : 'localVm';
 // wsStarting opens a first setup 12 seconds into starting, after the files were checked and installed.
-let startedAt: number | null = scenario === 'restart' ? now() : scenario === 'wsStarting' ? now() - (timing.verify + timing.copy + 12) * 1000 : null;
+// wsReinstall: native retired a first install that never booted at launch, so install starts again from checking.
+let startedAt: number | null = scenario === 'restart' || scenario === 'wsReinstall' ? now() : scenario === 'wsStarting' ? now() - (timing.verify + timing.copy + 12) * 1000 : null;
 let reopened = scenario === 'restart';
 let stopped: 'cancelled' | 'closed' | null = null;
 // jobReady and the job… scenarios that end differently open with the workspace ready and the AI connected.
 const jobRunScenario = scenario === 'jobReady' || scenario === 'jobPartly' || scenario === 'jobNotDone' || scenario === 'jobUnknown' || scenario === 'jobBusy';
 let modelConnected = jobRunScenario || scenario === 'connected' || scenario === 'runFails' || scenario === 'clusterReady';
+// Preview data only: an account's Copilot catalog as the AI card's picker shows it.
+const previewModels = [{ id: 'gpt-5.6-terra', name: 'GPT-5.6 Terra' }, { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra' }, { id: 'gpt-5.6-sol' }, { id: 'gpt-5.6-luna' }, { id: 'claude-sonnet-5.5' }, { id: 'gemini-4-neon' }, { id: 'gpt-4.1' }];
+const copilotModels = scenario === 'copilotNoModel' ? [] : scenario === 'copilotModelFallback' || scenario === 'copilotChoiceGone' ? previewModels.slice(1) : previewModels;
+// The same preference order as native: it only picks the preselected row.
+const preselected = ['gpt-5.6-terra', 'gpt-6.1-terra', 'gpt-5.6-sol', 'gpt-5.6-luna', 'gpt-4.1'].find(id => copilotModels.some(m => m.id === id)) ?? copilotModels[0]?.id;
+const copilotCatalog = () => ({ account: 'octocat', models: copilotModels, ...(preselected ? { preselected } : {}) });
+let connectedModel = modelConnected ? 'gpt-5.6-terra' : null;
+let staleChoice = scenario === 'copilotChoiceGone';
+function copilotRefusal() {
+  if (gh === 'missing') throw { kind: 'modelCaptureUnavailable' };
+  if (gh === 'signedOut') throw { kind: 'modelCaptureFailed' };
+  if (scenario === 'copilotDenied') throw { kind: 'modelCopilotAccessDenied', account: 'octocat' };
+  if (scenario === 'copilotUnreachable') throw { kind: 'modelCopilotUnreachable', account: 'octocat' };
+}
 
 // Deterministic 64-hex digest; the preview only needs stable, distinct source ids.
 function digest(text: string) {
@@ -154,7 +186,7 @@ function status() {
   const p = phase();
   return {
     selected, localVm: p.localVm, localVmError: null, model: p.localVm === 'ready' ? 'available' : 'locked', modelSupported: true,
-    workspaceProgress: p.progress,
+    workspaceProgress: p.progress, ...freshReport(),
     ...(p.localVm === 'failed' ? downloadFails
       ? { localVmError: 'Downloading the workspace failed: connection reset', workspaceFailure: { operation: 'download', cause: 'network', codes: [] } }
       : { preflightFailure: 'virtualizationDisabled' } : {}),
@@ -410,11 +442,11 @@ function clusterReply(command: string, args?: Record<string, unknown>): unknown 
 // Scenarios that open in states the ordinary walk can't reach. Replies come from ./fixtures; a command
 // a scenario doesn't own falls through to the ordinary script in handle().
 const unscripted = Symbol('unscripted');
-const added = !['fresh', 'ready', 'connected', 'restart', 'ghMissing', 'ghSignedOut', 'runFails', 'vmFailed', 'clusterReady', 'clusterContexts', 'wsStarting', 'wsReadyNoAi', 'firstDownloadFails', 'firstTestFails', 'firstTestStale', 'firstTestUnknown', 'jobSaved', 'jobReady', 'jobPartly', 'jobNotDone', 'jobUnknown', 'jobBusy', 'jobUnreadable'].includes(scenario);
+const added = !['fresh', 'ready', 'connected', 'restart', 'ghMissing', 'ghSignedOut', 'runFails', 'vmFailed', 'clusterReady', 'clusterContexts', 'wsStarting', 'wsReadyNoAi', 'wsReinstall', 'firstDownloadFails', 'firstCached', 'firstTestFails', 'firstTestStale', 'firstTestUnknown', 'jobSaved', 'jobReady', 'jobPartly', 'jobNotDone', 'jobUnknown', 'jobBusy', 'jobUnreadable'].includes(scenario);
 const upgradeScenario = scenario === 'wsUpdate' || scenario === 'wsRestore' || scenario === 'wsRecovery';
 const sendScenario = ['sendBlocked', 'sendRunning', 'sendFailed', 'sendPassed', 'sendLocalFailed'].includes(scenario);
 const remoteScenario = sendScenario || scenario === 'clusterDenied' || scenario === 'clusterUnreachable';
-let failed: FailureScenario | null = Object.hasOwn(workspaceFailures, scenario) ? scenario as FailureScenario : null;
+let failed: FailureScenario | null = Object.hasOwn(workspaceFailures, scenario) ? scenario as FailureScenario : scenario === 'freshInterrupted' || scenario === 'freshConflict' ? 'freshUnfinished' : null;
 let replaced = scenario === 'wsRestore' || scenario === 'wsRecovery';
 let credential: Credential = scenario === 'wsUpdate' ? 'eligible' : 'absent';
 let upgrade = upgradeScenario ? upgradeStatus(scenario === 'wsUpdate' ? 'eligible' : scenario === 'wsRestore' ? 'sourceRetained' : 'incomplete', uuid('upgrade'), credential) : null;
@@ -456,7 +488,38 @@ function clusterPlace() {
 }
 function failedStatus(name: FailureScenario) {
   const { localVmError, workspaceFailure } = workspaceFailures[name];
-  return { selected: 'localVm', localVm: 'failed', localVmError, model: 'locked', modelSupported: true, workspaceFailure, ...(replaced ? { workspaceReplaced: true } : {}) };
+  return { selected: 'localVm', localVm: 'failed', localVmError, model: 'locked', modelSupported: true, workspaceFailure, ...(replaced ? { workspaceReplaced: true } : {}), ...freshReport() };
+}
+// Start a fresh workspace, as native reports it in the setup snapshot. aiStuck: the workspace refuses to remove the
+// previous AI connection until it is replaced. The old workspace waits in a Bridge-owned folder until it is deleted.
+const retiredFolder = (transaction: string) => `C:\\Users\\you\\AppData\\Local\\ai.orka.bridge\\discarded-${transaction}`;
+let freshWorkspace: Record<string, unknown> | null = scenario === 'freshInterrupted' ? { state: 'interrupted', transaction: uuid('fresh-interrupted') }
+  : scenario === 'freshConflict' ? { state: 'conflict', found: ['C:\\Users\\you\\AppData\\Local\\ai.orka.bridge\\local-vm-v1', retiredFolder(uuid('fresh-conflict'))] } : null;
+let cleanupRefused = scenario === 'aiStuck' || scenario === 'freshBlocked' || scenario === 'aiUnknown';
+const refusal = () => scenario === 'aiUnknown' ? reconnectUnknown : reconnectRefused;
+// Native's plan: whether the action can start, and whether first install reuses the cached download.
+// A new computer has nothing downloaded yet; elsewhere first install reuses the download already here.
+const freshPlan = () => ({ ...(scenario === 'freshBlocked' ? { blocked: 'updateHistory' } : {}), image: scenario === 'freshDownload' ? { kind: 'download', bytes: 1_967_572_914 } : fresh && !selected && scenario !== 'firstCached' ? { kind: 'download' } : { kind: 'cached' } });
+function freshReport() { return { workspaceFreshPlan: freshPlan(), ...(freshWorkspace ? { workspaceFresh: freshWorkspace } : {}) }; }
+let freshCount = 0;
+async function freshStart() {
+  if (freshWorkspace?.state === 'replacing' || startedAt !== null) return { state: 'refused', reason: 'busy', restarted: false };
+  if (freshWorkspace?.state === 'conflict') return freshWorkspace;
+  freshWorkspace = { state: 'replacing' };
+  await wait(2);
+  if (scenario === 'freshStopUnconfirmed') {
+    failed = 'stopUnconfirmed';
+    freshWorkspace = { state: 'refused', reason: 'stopUnconfirmed', restarted: false };
+    return freshWorkspace;
+  }
+  // First install from the cached download: a new workspace, nothing saved for the AI.
+  const transaction = uuid(`fresh-${++freshCount}`);
+  failed = null; stopped = null; selected = 'localVm'; startedAt = now(); reopened = false;
+  modelConnected = false; connectedModel = null; mismatch = false; cleanupRefused = false;
+  const current = { state: 'replaced', transaction, ai: 'removed', reclaimable: [retiredFolder(transaction)], cleaning: true };
+  freshWorkspace = current;
+  void wait(3).then(() => { if (freshWorkspace === current) freshWorkspace = { ...current, cleaning: false, reclaimable: scenario === 'freshReclaimable' ? current.reclaimable : [] }; });
+  return freshWorkspace;
 }
 const modelOf = (doc: Doc) => (/^model: (.+)$/m.exec(doc.agent)?.[1] ?? 'gpt-5.6-terra').replace(/^"|"$/g, '');
 const toolsOf = (doc: Doc) => doc.name === 'web-reader' ? ['web_fetch'] : [];
@@ -598,6 +661,11 @@ async function scenarioReply(command: string, args?: Record<string, unknown>): P
       if (!upgrade) break;
       return 'notCancellable';
     case 'setup_connect_key': {
+      if (scenario === 'keyUnsupported') {
+        await wait(0.3);
+        if (!ready()) throw modelGuest;
+        throw keyUnsupported(args?.vendor === 'anthropic' ? 'anthropic' : 'openai');
+      }
       if (scenario !== 'keyRejected') break;
       await wait(2);
       if (!ready()) throw modelGuest;
@@ -608,10 +676,19 @@ async function scenarioReply(command: string, args?: Record<string, unknown>): P
       throw keyRejected(vendor);
     }
     case 'setup_connect_model':
+      if (cleanupRefused) {
+        await wait(2);
+        if (!ready()) throw modelGuest;
+        throw refusal();
+      }
       if (!mismatch) break;
       await wait(2);
       if (!ready()) throw modelGuest;
       throw installationMismatch(installation, uuid('earlier-installation'), uuid('credential-slot'));
+    case 'setup_remove_model':
+      if (!cleanupRefused) break;
+      await wait(1);
+      throw refusal();
     case 'setup_reset_model':
       if (scenario !== 'aiMismatch') break;
       await wait(1);
@@ -727,20 +804,31 @@ async function commandReply(command: string, args?: Record<string, unknown>): Pr
     case 'setup_change_local': await wait(1); selected = null; stopped = null; startedAt = null; modelConnected = false; return status();
     case 'setup_example': return { agent: agentSource, tests: testSource };
     case 'setup_open_help': return null;
-    case 'setup_connect_model':
+    case 'setup_check_model':
+      await wait(1);
+      copilotRefusal();
+      return copilotCatalog();
+    case 'setup_connect_model': {
       await wait(2);
       if (!ready()) throw { kind: 'modelGuest' };
-      if (gh === 'missing') throw { kind: 'modelCaptureUnavailable' };
-      if (gh === 'signedOut') throw { kind: 'modelCaptureFailed' };
-      modelConnected = true;
-      return { ready: true, connection: { kind: 'copilot', model: 'gpt-5.6-terra', account: 'octocat' } };
-    case 'setup_remove_model': case 'setup_reset_model': await wait(1); modelConnected = false; return { ready: false };
-    case 'workspace_upgrade_status': return upgradeNone;
+      copilotRefusal();
+      const model = typeof args?.model === 'string' ? args.model : undefined;
+      if (!model && modelConnected && connectedModel) return { ready: true, connection: { kind: 'copilot', model: connectedModel, account: 'octocat' } };
+      if (staleChoice && !model) throw { kind: 'modelCopilotModelNotOffered', wanted: 'gpt-5.6-terra', ...copilotCatalog() };
+      if (!model) throw { kind: 'modelCopilotChooseModel', ...copilotCatalog() };
+      if (!copilotModels.some(m => m.id === model)) throw { kind: 'modelCopilotModelNotOffered', wanted: model, ...copilotCatalog() };
+      modelConnected = true; connectedModel = model; staleChoice = false;
+      return { ready: true, connection: { kind: 'copilot', model, account: 'octocat' } };
+    }
+    case 'setup_remove_model': case 'setup_reset_model': await wait(1); modelConnected = false; connectedModel = null; return { ready: false };
+    // As native: Start a fresh workspace holds the workspace's lock, so the update status reads busy meanwhile.
+    case 'workspace_upgrade_status': return freshWorkspace?.state === 'replacing' ? { ...upgradeNone, busy: true } : upgradeNone;
+    case 'workspace_fresh_start': return freshStart();
     case 'workspace_catalog':
       if (!ready() || !modelConnected) throw 'catalogUnavailable';
       return {
-        defaultModel: 'gpt-5.6-terra',
-        models: { state: 'ready', items: [{ id: 'gpt-5.6-terra', pickerEnabled: true, chatSupported: true }, { id: 'claude-sonnet-5-5', pickerEnabled: true, chatSupported: true }] },
+        defaultModel: connectedModel ?? 'gpt-5.6-terra',
+        models: { state: 'ready', items: [...new Set([connectedModel ?? 'gpt-5.6-terra', 'gpt-5.6-terra', 'claude-sonnet-5-5'])].map(id => ({ id, pickerEnabled: true, chatSupported: true })) },
         tools: { state: 'ready', items: [{ kind: 'builtin', name: 'web_fetch', description: 'Fetch a web page and return its text.' }, { kind: 'builtin', name: 'web_search', description: 'Search the web.' }] },
       };
     case 'agents_list': return [...docs].map(([id, doc]) => ({ id, name: doc.name, path: pair(id).path, available: true }));
@@ -842,7 +930,7 @@ export function installPreview() {
     for (const key of Object.keys(localStorage)) if (key.startsWith('bridge.') && key !== themePreference && key !== sidebarPreference) localStorage.removeItem(key);
     if (!fresh) localStorage.setItem('bridge.welcomeSeen.v1', '1');
     // wsStarting and wsReadyNoAi are a first setup still under way, so their first test is still pending.
-    if (!fresh) localStorage.setItem('bridge.firstTest.v1', scenario === 'wsStarting' || scenario === 'wsReadyNoAi' ? 'pending' : 'attempted');
+    if (!fresh) localStorage.setItem('bridge.firstTest.v1', scenario === 'wsStarting' || scenario === 'wsReadyNoAi' || scenario === 'wsReinstall' ? 'pending' : 'attempted');
   } catch { /* Storage is optional in the preview. */ }
   (globalThis as { isTauri?: boolean }).isTauri = true;
   mockWindows('main');

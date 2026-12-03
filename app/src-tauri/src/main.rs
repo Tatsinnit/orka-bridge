@@ -391,6 +391,7 @@ impl From<bridge_engine::setup::ModelSetupState> for ModelReply {
 #[tauri::command]
 async fn setup_connect_model(
     vendor: Option<bridge_runtime_protocol::ModelVendor>,
+    model: Option<String>,
     state: tauri::State<'_, Arc<SetupStore>>,
     vm: tauri::State<'_, Arc<LocalVm>>,
 ) -> Result<ModelReply, SetupError> {
@@ -398,9 +399,18 @@ async fn setup_connect_model(
         vm.connect_saved_key_model(Arc::clone(state.inner()), vendor)
             .await?
     } else {
-        vm.connect_model(Arc::clone(state.inner())).await?
+        vm.connect_model(Arc::clone(state.inner()), model).await?
     };
     Ok(model.into())
+}
+
+/// Host-only: checks the GitHub CLI sign-in and the Copilot model with GitHub while
+/// the workspace is still on its way. Saves nothing and touches no workspace.
+#[tauri::command]
+async fn setup_check_model(
+    state: tauri::State<'_, Arc<SetupStore>>,
+) -> Result<bridge_engine::setup::CopilotCheck, SetupError> {
+    Arc::clone(state.inner()).check_copilot_async().await
 }
 
 #[tauri::command]
@@ -785,6 +795,19 @@ async fn workspace_upgrade_remove<R: tauri::Runtime>(
         .await
         .map_err(|_| "The saved connection could not be removed.")
 }
+/// Start a fresh workspace. The renderer supplies nothing: paths, the workspace and the saved
+/// AI connection are all native-selected. A refusal is a state in the reply, not an error.
+#[tauri::command]
+async fn workspace_fresh_start<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    vm: tauri::State<'_, Arc<LocalVm>>,
+    store: tauri::State<'_, Arc<SetupStore>>,
+) -> Result<bridge_engine::workspace_fresh::FreshStatusDto, &'static str> {
+    let (data, local, _) = upgrade_paths(&app)?;
+    Ok(vm
+        .start_fresh_workspace(data, local, store.inner().clone())
+        .await)
+}
 #[tauri::command]
 async fn workspace_upgrade_cancel(
     vm: tauri::State<'_, Arc<LocalVm>>,
@@ -979,6 +1002,38 @@ fn main() {
                 app.path().app_data_dir().ok(),
                 app.path().app_local_data_dir().ok(),
             ));
+            // An interrupted fresh workspace finishes, or is undone, before anything opens one.
+            let fresh = match (app.path().app_data_dir(), app.path().app_local_data_dir()) {
+                (Ok(data), Ok(local)) => bridge_engine::workspace_fresh::recover_startup(
+                    &data,
+                    &local,
+                    &store,
+                    &bridge_engine::runtime::credential_store::OsCredentialStore,
+                ),
+                _ => Ok(None),
+            };
+            // A first install that never finished starts again from scratch, as a fresh
+            // workspace would: nothing else can open it.
+            let (fresh, discarded) = match (
+                fresh,
+                app.path().app_data_dir(),
+                app.path().app_local_data_dir(),
+            ) {
+                (Ok(status), Ok(data), Ok(local))
+                    if status.as_ref().is_none_or(|status| !status.blocks_launch()) =>
+                {
+                    match bridge_engine::workspace_fresh::discard_unfinished_install(
+                        &data,
+                        &local,
+                        &store,
+                        &bridge_engine::runtime::credential_store::OsCredentialStore,
+                    ) {
+                        Ok(cleaning) => (Ok(status), cleaning),
+                        Err(unfinished) => (Ok(Some(unfinished)), false),
+                    }
+                }
+                (fresh, _, _) => (fresh, false),
+            };
             let recovery = match (app.path().app_data_dir(), app.path().app_local_data_dir()) {
                 (Ok(data), Ok(local)) => {
                     bridge_engine::workspace_upgrade::recover_startup(&data, &local)
@@ -990,16 +1045,33 @@ fn main() {
                 app.path().app_data_dir().ok(),
                 app.path().app_local_data_dir().ok(),
             );
-            let vm = if recovery.is_ok() {
+            // A settled fresh workspace never blocks a launch; an unfinished one keeps the
+            // workspace stopped and says what Bridge found (seed_fresh blocks it).
+            let vm = if recovery.is_ok() && fresh.is_ok() {
                 vm
             } else {
                 vm.for_recovery()
             };
+            let fresh_cleanup = match fresh {
+                Ok(Some(dto)) => {
+                    let cleaning = matches!(
+                        dto,
+                        bridge_engine::workspace_fresh::FreshStatusDto::Replaced {
+                            cleaning: true,
+                            ..
+                        }
+                    );
+                    vm.seed_fresh(dto);
+                    cleaning
+                }
+                _ => false,
+            } || discarded;
             vm.set_workspace_replaced(recovery.as_ref().copied().unwrap_or(true));
             if let (Ok(data), Ok(local)) =
                 (app.path().app_data_dir(), app.path().app_local_data_dir())
             {
                 vm.seed_upgrade_status(&data, &local);
+                vm.set_fresh_root(data, local);
             }
             #[cfg(debug_assertions)]
             startup_marker("local VM configured");
@@ -1052,7 +1124,11 @@ fn main() {
             )?;
             #[cfg(debug_assertions)]
             startup_marker("ready");
+            let paths = (app.path().app_data_dir(), app.path().app_local_data_dir());
             tauri::async_runtime::spawn(async move {
+                if let (true, Ok(data), Ok(local)) = (fresh_cleanup, paths.0, paths.1) {
+                    vm.clean_fresh_workspace(data, local);
+                }
                 if local_vm::resume_selected(store, &vm).await.is_err() {
                     eprintln!("The saved setup choice could not be read.");
                 }

@@ -72,6 +72,15 @@ test('Start with an example remembers the welcome without starting a workspace, 
   expect(ipc.mock.calls.some(([command]) => command === 'setup_select_local')).toBe(false);
 });
 
+test('a download already on this computer reads as already downloaded on Welcome and the choice', async () => {
+  native({ ...unselected, workspaceFreshPlan: { image: { kind: 'cached' } } }); const user = userEvent.setup(); render(<App />);
+  expect(await screen.findByText('Already downloaded')).toBeTruthy();
+  expect(screen.queryByText(/Mostly a/)).toBeNull();
+  await user.click(screen.getByRole('button', { name: 'Start with an example' }));
+  await user.click(await screen.findByRole('button', { name: 'Set up' }));
+  expect(await screen.findByText((_, node) => node?.tagName === 'P' && node.textContent === 'Already downloaded. Needs virtualization and 6.4 GB of memory.')).toBeTruthy();
+});
+
 test('welcome chrome advances only after Start with an example, including with denied preference storage', async () => {
   native(); vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new DOMException('Denied', 'SecurityError'); });
   const user = userEvent.setup(); render(<App />);

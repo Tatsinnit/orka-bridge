@@ -30,7 +30,7 @@ globally to install dependencies.
 
 For quick UI work without a VM, start the dev server from `app/` with `npm run dev` and open `http://127.0.0.1:1420/?scenario=fresh`. In development builds only, a `scenario` query loads a scripted stand-in for the native commands (`app/src/preview/backend.ts`), so screens can be walked and captured in any browser. Scenarios are `fresh`, `ready`, `connected`, `restart`, `ghMissing`, `ghSignedOut`, `runFails` and `vmFailed`. Add `speed=20` to shorten waits, `clean` to hide the scenario toolbar and `page=Overview`, `Designer` or `Clusters` to open that page. Like the app, the preview opens on Welcome until it is dismissed (`fresh`, `ghMissing`, `ghSignedOut`, `vmFailed`), and on Clusters otherwise. The preview is not native verification: it never runs a VM, an agent or a model.
 
-These scenarios open states the ordinary walk can't reach. The workspace ones open on This computer (`wsReadyNoAi` on Clusters), `memoryLow`, `checkAtStart`, `noWorkspace` and the `first…` ones open on Welcome, the `job…` ones on a saved job's setup screen, and the rest open on Clusters; the steps say where the state appears.
+These scenarios open states the ordinary walk can't reach. The workspace ones open on This computer (`wsReadyNoAi` on Clusters), `memoryLow`, `checkAtStart`, `noWorkspace`, the `first…` and the `copilot…` ones open on Welcome, the `job…` ones on a saved job's setup screen, and the rest open on Clusters; the steps say where the state appears.
 
 | Scenario | State | Where it appears |
 | --- | --- | --- |
@@ -43,15 +43,31 @@ These scenarios open states the ordinary walk can't reach. The workspace ones op
 | `wsUpdate` | This version needs a new workspace | Opens there |
 | `wsRestore` | Interrupted update, restore offered | Opens there |
 | `wsRecovery` | Interrupted update, setup incomplete | Opens there |
-| `wsVersionUnsupported` | The workspace uses different cluster files, with Open the matching Bridge version | Opens there |
-| `wsStarting` | First setup, the workspace starting with its progress | Opens there |
-| `wsReadyNoAi` | A first setup left with the workspace ready and no AI | Opens on Clusters; This computer → Connect the AI |
+| `wsVersionUnsupported` | The workspace uses different cluster files; Start a fresh workspace sits beside Open the matching Bridge version | Opens there |
+| `wsStarting` | First setup, the workspace starting with its progress; Connect the AI checks the GitHub sign-in at once and waits with the account and model | Opens there |
+| `wsReadyNoAi` | A first setup left with the workspace ready and no AI: the setup card keeps What's inside and Start a fresh workspace… | Opens on Clusters; This computer → Connect the AI |
+| `wsReinstall` | Reopened after a first install that never booted: native retired it at launch and installs again from the start, as an ordinary first install | Opens there |
 | `firstDownloadFails` | First run: the workspace download fails partway, then Try again finishes it | Start with an example → Set up → Continue |
+| `firstCached` | First run on a computer that already has the workspace's download: Welcome and the choice say Already downloaded | Welcome, then Start with an example → Set up |
 | `firstTestFails` | First run: the first agent's test fails | Start with an example → Set up → Continue, then Connect the AI |
 | `firstTestStale` | First run: the first test's result is from an earlier edit, so it needs running again | Start with an example → Set up → Continue, then Connect the AI |
 | `firstTestUnknown` | First run: the first test's result can't be confirmed | Start with an example → Set up → Continue, then Connect the AI |
+| `copilotDenied` | First run: GitHub Copilot isn't available to the signed-in account, shown while the workspace downloads, with Use your own API key | Start with an example → Set up → Continue, then Connect the AI |
+| `copilotModelFallback` | First run: the account's models don't include the usual one, so another is preselected and named on the card | Start with an example → Set up → Continue, then Connect the AI |
+| `copilotNoModel` | First run: the account offers no model Bridge can use for agents | Start with an example → Set up → Continue, then Connect the AI |
+| `copilotUnreachable` | First run: this computer can't reach GitHub Copilot; Check again asks again | Start with an example → Set up → Continue, then Connect the AI |
+| `copilotChoiceGone` | First run: a saved model choice is no longer offered, so the card asks for another | Start with an example → Set up → Continue, wait for the workspace, then Connect the AI |
 | `keyRejected` | API key not accepted | This computer → Manage → Your own API key, enter a key starting `sk-`, Connect the AI |
+| `keyUnsupported` | The workspace's image can't use an API key: refused before anything is saved or sent | As `keyRejected` |
 | `aiMismatch` | Saved AI connection from an earlier setup | This computer → Manage → Connect the AI |
+| `aiStuck` | The workspace refuses to remove the previous AI connection: Check again once, then Start a fresh workspace, its confirmation, the replacement and the first-setup screen it lands on | This computer → Manage → Connect the AI, Check again, then Start a fresh workspace twice |
+| `aiUnknown` | The workspace may keep an AI connection Bridge can't name (an earlier connect never answered): Start a fresh workspace is offered at once | This computer → Manage → Connect the AI |
+| `freshStopUnconfirmed` | Start a fresh workspace refused because the workspace's stop can't be confirmed | This computer → Manage → What's inside → Start a fresh workspace…, then Start a fresh workspace |
+| `freshReclaimable` | Start a fresh workspace can't delete the previous workspace, and names its folder as space to reclaim | As `freshStopUnconfirmed`, then wait for the deletion |
+| `freshDownload` | The confirmation says first install downloads the workspace again, and how much | As `freshStopUnconfirmed`, up to the confirmation |
+| `freshInterrupted` | A fresh workspace set aside but not finished: Finish starting a fresh workspace, the workspace kept stopped until then | Opens there |
+| `freshConflict` | Folders Bridge didn't expect while finishing a fresh workspace, named with what to do | Opens there |
+| `freshBlocked` | After a workspace update: the stuck AI card keeps Check again and says why a fresh workspace isn't available | This computer → Manage → Connect the AI, then Check again |
 | `clusterDenied` | Cluster access denied | `team-dev` → Use this cluster |
 | `clusterUnreachable` | Can't reach the cluster | `team-dev` |
 | `clusterContexts` | kubectl contexts with one Orka installation (`team-dev`), two (`team-shared`), none (`kind-scratch`) and one that needs a ServiceAccount (`team-restricted`) | Add a cluster → kubectl context, then choose one; `team-restricted` asks for a ServiceAccount after Use this cluster |
