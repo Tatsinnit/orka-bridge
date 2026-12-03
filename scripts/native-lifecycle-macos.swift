@@ -101,6 +101,21 @@ func pressableAction(_ element: AXUIElement, _ label: String) -> Bool {
 func shownStrings(_ root: AXUIElement) -> [String] {
     nodes(root).flatMap { element in ["AXValue", "AXTitle", "AXDescription"].compactMap { attribute(element, $0) as? String } }
 }
+// One line of copy as drawn: WebKit exposes each inline element as its own static text, so a size kept on one line
+// ("6.4 GB" in a .no-break span, setup/Setup.tsx KeepUnits) splits its sentence into three nodes. Join each element's
+// static-text descendants in reading order (an inline element may also come through as a group around its text).
+func shownLines(_ root: AXUIElement) -> [String] {
+    func parts(_ element: AXUIElement, _ depth: Int) -> [String] {
+        (attribute(element, "AXChildren") as? [AXUIElement] ?? []).flatMap { child -> [String] in
+            if attribute(child, "AXRole") as? String == "AXStaticText" { return [attribute(child, "AXValue") as? String ?? ""] }
+            return depth < 2 && attribute(child, "AXRole") as? String == "AXGroup" ? parts(child, depth + 1) : []
+        }
+    }
+    return nodes(root).compactMap { element in
+        let line = parts(element, 0)
+        return line.count > 1 ? line.joined() : nil
+    }
+}
 func writableTextArea(_ element: AXUIElement) -> Bool {
     var writable = DarwinBoolean(false)
     return attribute(element, "AXRole") as? String == "AXTextArea" && AXUIElementIsAttributeSettable(element, "AXValue" as CFString, &writable) == .success && writable.boolValue
@@ -154,17 +169,56 @@ func windowInfo() -> (CGWindowID, CGRect)? {
         let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return nil }
     return (id, rect)
 }
+func bounds(_ element: AXUIElement) -> CGRect? {
+    guard let position = attribute(element, "AXPosition"), CFGetTypeID(position) == AXValueGetTypeID(),
+        let size = attribute(element, "AXSize"), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+    var point = CGPoint.zero; var extent = CGSize.zero
+    guard AXValueGetValue(position as! AXValue, .cgPoint, &point) && AXValueGetValue(size as! AXValue, .cgSize, &extent)
+        && extent.width > 0 && extent.height > 0 else { return nil }
+    return CGRect(origin: point, size: extent)
+}
+// A sidebar page button by name (the leftmost match), which places the page beside it.
+func sidebarButton(_ label: String) -> CGRect? {
+    nodes(AXUIElementCreateApplication(app!.processIdentifier)).filter { element in
+        attribute(element, "AXRole") as? String == "AXButton"
+            && ["AXTitle", "AXDescription"].contains { attribute(element, $0) as? String == label }
+    }.compactMap(bounds).min { $0.minX < $1.minX }
+}
+// The title bar's sidebar toggle by either name. It is an aria-pressed button, which WebKit can expose as AXCheckBox.
+func sidebarToggle() -> CGRect? {
+    nodes(AXUIElementCreateApplication(app!.processIdentifier)).filter { element in
+        ["AXButton", "AXCheckBox"].contains(attribute(element, "AXRole") as? String ?? "")
+            && ["AXTitle", "AXDescription"].contains { ["Collapse sidebar", "Expand sidebar"].contains(attribute(element, $0) as? String ?? "") }
+    }.compactMap(bounds).first
+}
+// CSS can draw authored copy in capitals (Designer's file-name section label). Text read back from the screen, or from
+// WebKit's accessibility values, is then the authored copy or exactly its capitals; any other casing is a mismatch.
+func showsText(_ text: String, _ expected: String) -> Bool { text.contains(expected) || text.contains(expected.uppercased()) }
 func capture(_ name: String, menu: Bool = false) throws {
+    // The page starts 8pt right of the sidebar's buttons and under the 44pt title bar, which ends 22pt below the
+    // centre of its sidebar toggle. Its content starts 16-30pt in, and art.css keeps its top-left corner solid paper.
+    var gutter = CGPoint.zero, pageTop = CGFloat(0)
     if !menu, let rect = windowInfo()?.1 {
+        guard let nav = sidebarButton("Clusters"), let toggle = sidebarToggle() else {
+            check(false, "Cannot locate the native sidebar beside the page"); return
+        }
+        pageTop = toggle.midY + 22; gutter = CGPoint(x: nav.maxX + 16, y: pageTop + 20)
         // File view now grows with its content. Restore the page heading after
         // end-of-file typing before testing its visible title in the capture.
-        let scroll = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
-            wheel1: 1000, wheel2: 0, wheel3: 0)
-        // A posted mouse move is asynchronous; bind the wheel to the page gutter
-        // instead of letting it inherit the previous position inside the textarea.
-        scroll?.location = CGPoint(x: rect.maxX - 20, y: rect.midY)
-        scroll?.post(tap: .cghidEventTap)
-        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.3))
+        for attempt in 0..<10 {
+            let heading = nodes(AXUIElementCreateApplication(app!.processIdentifier)).first {
+                attribute($0, "AXRole") as? String == "AXHeading" && (attribute($0, "AXTitle") as? String).map { showsText($0, "web-reader.agent.md") } == true
+            }.flatMap(bounds)
+            if attempt > 0, let heading, heading.minY >= pageTop { break }
+            let scroll = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                wheel1: 1000, wheel2: 0, wheel3: 0)
+            // A posted mouse move is asynchronous; bind the wheel to the page's own padding
+            // instead of letting it inherit the previous position inside the textarea. The
+            // window's right edge is now the panel's scrollbar and the chrome around it.
+            scroll?.location = CGPoint(x: gutter.x, y: rect.midY)
+            scroll?.post(tap: .cghidEventTap)
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.3))
+        }
     }
     let file = "\(output)/\(name).png"
     let options = menu ? ["-x", file] : ["-x", "-o", "-l", String(windowInfo()!.0), file]
@@ -175,11 +229,15 @@ func capture(_ name: String, menu: Bool = false) throws {
     if menu {
         check(seen.contains("Open Bridge") && seen.contains("Quit Bridge"), "Native menu not drawn in screenshot: \(seen)")
     } else {
-        check(seen.contains("web-reader.agent.md"), "Reopened window lost File editor view: \(seen)")
+        // Vision can put a space after a dot in the small mono label ("web-reader. agent.md", run 45942549528) or at a
+        // wrapped path's hyphen; compare the drawn file name without OCR's inserted spaces.
+        check(showsText(seen.replacingOccurrences(of: " ", with: ""), "web-reader.agent.md"), "Reopened window lost File editor view: \(seen)")
         // Render the PNG's profile into sRGB bytes; NSColor calibration changed the sampled values.
         guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: file) as CFURL, nil),
             let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
-            let pixel = image.cropping(to: CGRect(x: CGFloat(image.width - 8), y: CGFloat(image.height - 8), width: 1, height: 1)),
+            let rect = windowInfo()?.1,
+            let pixel = image.cropping(to: CGRect(x: ((gutter.x - rect.minX) * CGFloat(image.width) / rect.width).rounded(.down),
+                y: ((gutter.y - rect.minY) * CGFloat(image.height) / rect.height).rounded(.down), width: 1, height: 1)),
             let space = CGColorSpace(name: CGColorSpace.sRGB) else { fatalError("Cannot decode screenshot") }
         var rgba = [UInt8](repeating: 0, count: 4)
         let sampled = rgba.withUnsafeMutableBytes { bytes in
@@ -231,11 +289,9 @@ let pid = app!.processIdentifier
 let originalID = windowInfo()!.0
 var main = find(root, "main-window") { attribute($0, "AXRole") as? String == "AXWindow" }
 // The dark walk reuses the light walk's profile, so the welcome may already be dismissed.
-wait("Job start or Places did not appear") { nodes(main).contains { pressable($0, "See an example first") || pressableAction($0, "Set up") } }
-if let example = nodes(main).first(where: { pressable($0, "See an example first") }) {
-    press(example)
-}
-press(find(main, "Clusters after startup") { pressable($0, "Clusters") })
+currentStage = "launch-page"; print("STAGE: \(currentStage)")
+wait("Welcome or Places did not appear") { nodes(main).contains { pressable($0, "Start with an example") || pressableAction($0, "Set up") } }
+if let start = nodes(main).first(where: { pressable($0, "Start with an example") }) { press(start) }
 // Places owns the local entry: this computer's Set up action beside an empty cluster list.
 let setUp = find(main, "places-set-up") {
     pressableAction($0, "Set up") && shownStrings(main).contains { $0.contains("No other clusters added yet") }
@@ -252,7 +308,7 @@ wait("Computer requirements did not settle") {
 press(find(main, "workspace-inside") { pressable($0, "What's inside") })
 currentStage = "local-size-block"; print("STAGE: \(currentStage)")
 wait("Local size facts did not settle") {
-    let shown = shownStrings(main)
+    let shown = shownStrings(main) + shownLines(main)
     return [#"Needs virtualization(,| and) \d+\.\d GB of memory"#, #"Data disk can grow to \d+\.\d GB"#, #"Bridge checks the download before starting it\."#].allSatisfy { pattern in
         shown.contains { $0.range(of: pattern, options: .regularExpression) != nil }
     } && !shown.contains { $0.hasPrefix("Reading") || $0.contains("Unavailable in this build") }

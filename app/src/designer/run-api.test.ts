@@ -1,7 +1,7 @@
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { afterEach, expect, test, vi } from 'vitest';
 import { SAMPLE_DOCUMENT_ID } from './agent-api';
-import { isRunSnapshot, runCall } from './run-api';
+import { isRunSnapshot, jobRunStart, runCall } from './run-api';
 afterEach(() => { clearMocks(); vi.unstubAllGlobals(); });
 const base = { state: 'complete', canRun: true, report: { verdict: 'passed', cases: [{ id: 'one', question: 'What is the answer?', phase: 'Succeeded', answer: '42', completedTools: [], verdict: 'passed', assertions: [{ id: 'answer', kind: 'contains', expected: '42', verdict: 'passed' }] }] }, acknowledged: [], pending: null, error: null };
 test('only automatic first-test admission opts into the bundled-source check', async () => {
@@ -117,4 +117,32 @@ test('missing or malformed evidence and impossible local stages fail closed', ()
   expect(isRunSnapshot({ ...base, stage: null })).toBe(false);
   expect(isRunSnapshot({ ...base, stage: 'private-stage' })).toBe(false);
   expect(isRunSnapshot({ ...base, model: 4 })).toBe(false);
+});
+
+// Shapes from the native job tests: the job's result is only in `job`, never a stage report, beside the cancellation
+// fields native sends in every snapshot.
+const jobId = '5f0c2a1e-7b3d-4c8e-9a61-2d4f8b0e6c13';
+const outcome = { stage: 'review', instructions: 'Fetch the page and reply with its title only.', tools: ['web_fetch'], answer: 'The title is Example Domain.', used: ['web_fetch'], review: { verdict: 'done', summary: 'It gives the page title.', gaps: [] }, startedAt: 1, finishedAt: 2 };
+const job = { documentId: jobId, busy: null, state: 'complete', stage: 'done', canRun: true, canCancel: false, canRetryCancellation: false, canCheckCancellation: false, cancellation: 'none', modelConnected: true, source: null, model: 'gpt-5.6-terra', report: null, acknowledged: [], pending: null, error: null, job: outcome };
+test('a native job snapshot carries its outcome, never a report, and may end with a job error', () => {
+  expect(isRunSnapshot(job)).toBe(true);
+  for (const error of ['draft', 'answer', 'review', 'model']) expect(isRunSnapshot({ ...job, error, job: { ...outcome, review: null } })).toBe(true);
+  expect(isRunSnapshot({ ...job, report: base.report })).toBe(false);
+  for (const change of [{ stage: 'check' }, { tools: ['code_exec'] }, { review: { verdict: 'passed', summary: 'x', gaps: [] } }, { review: { ...outcome.review, gaps: Array(6).fill('gap') } }, { extra: 1 }, { finishedAt: -1 }]) {
+    expect(isRunSnapshot({ ...job, job: { ...outcome, ...change } })).toBe(false);
+  }
+});
+test('an agent snapshot stays readable while a job holds the workspace under its fixed name', () => {
+  expect(isRunSnapshot({ ...base, canRun: false, busy: { documentId: jobId, name: 'Your job' } })).toBe(true);
+  expect(isRunSnapshot({ ...base, canRun: false, busy: { documentId: jobId, name: 'Someone else' } })).toBe(false);
+});
+test('a job starts with its id and sentence, and native\'s refusals stay off the run screen', async () => {
+  vi.stubGlobal('isTauri', true);
+  const running = { ...job, state: 'running', stage: 'model', canRun: false, canCancel: true, busy: { documentId: jobId, name: 'Your job' }, job: { ...outcome, stage: 'draft', instructions: null, answer: null, used: [], review: null, finishedAt: null } };
+  const ipc = vi.fn((command: string) => command === 'job_run_start' ? running : Promise.reject('diagnostic detail'));
+  mockIPC(ipc);
+  expect(await jobRunStart(jobId, 'Tell me the title')).toEqual({ ok: true, snapshot: running });
+  expect(ipc.mock.calls[0]).toEqual(['job_run_start', { id: jobId, prompt: 'Tell me the title' }]);
+  mockIPC(() => Promise.reject('Connect the AI before running the job.'));
+  expect(await jobRunStart(jobId, 'Tell me the title')).toEqual({ ok: false, message: 'Bridge could not confirm the job start. Check its status before starting it again.' });
 });

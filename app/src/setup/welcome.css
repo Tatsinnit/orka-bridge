@@ -1,67 +1,138 @@
-.welcome-screen { width: min(100%, 900px); min-height: calc(100dvh - 48px); display: grid; grid-template-rows: auto auto auto auto auto 1fr auto; gap: var(--space-6); justify-items: start; font: var(--type-body); }
-.welcome-topline { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); }
-.welcome-brand { display: flex; align-items: center; gap: var(--space-2); font: var(--type-card); }
-.welcome-mark { filter: var(--mark-filter); }
-.welcome-screen .welcome-expert { padding-inline: 0; text-decoration: underline; text-underline-offset: 3px; }
-.welcome-screen h1 { font: var(--type-title); letter-spacing: -.017em; text-wrap: balance; }
-.job-intake { width: min(100%, 704px); display: grid; border: 1px solid var(--color-border-strong); border-radius: var(--radius-card); background: var(--color-card); }
-.job-intake textarea { width: 100%; min-height: 112px; resize: vertical; border: 0; border-radius: var(--radius-card) var(--radius-card) 0 0; padding: var(--space-4); background: transparent; color: var(--color-text); font: var(--type-reading); }
-.job-intake textarea:focus-visible { position: relative; z-index: 1; }
-.job-intake-actions { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding: 0 var(--space-4) var(--space-4); }
-.job-intake > [role="alert"] { margin: 0 var(--space-4) var(--space-4); color: var(--color-status-failed); }
-.welcome-journey { list-style: none; margin: 0; padding: var(--space-4) 0 0; width: min(100%, 704px); display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; border-top: 1px solid var(--color-border-strong); }
-.welcome-journey li { display: grid; gap: 4px; align-content: start; }
-.welcome-journey li + li { border-left: 1px solid var(--color-border-strong); padding-left: var(--space-4); }
-.welcome-journey li:not(:last-child) { padding-right: var(--space-4); }
-.welcome-journey b { font-size: var(--size-reading); line-height: 1.33333; }
-.welcome-journey span { color: var(--color-text-secondary); }
-.journey-number { font: var(--type-card); font-family: var(--font-mono); }
-.job-starters { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
-.welcome-privacy { align-self: end; color: var(--color-text-secondary); font: var(--type-small); letter-spacing: .03em; }
-.first-job-summary { display: flex; align-items: flex-start; flex-wrap: wrap; gap: var(--space-2) var(--space-4); max-width: 70ch; overflow-wrap: anywhere; }
-.first-job-summary > p { display: flex; gap: var(--space-2); }
-.first-job-summary b { flex: none; }
-.first-job-summary [role="alert"] { flex-basis: 100%; color: var(--color-status-failed); }
+/* Welcome: one centred column, sized with the window. The orca leads, then the question in the hero face, the job box
+   with its starters, the three setup promises, and the way in without typing: Start
+   with an example, the setup time beside it. Type and spacing grow with the window, within limits. */
+.welcome-screen {
+  /* One board pixel: the boards are drawn at 1200 by 820. */
+  --u: clamp(.78px, min(100vw / 1200, 100vh / 820), 1.55px);
+  width: 100%; max-width: calc(700 * var(--u)); margin-inline: auto; display: grid; justify-items: center; gap: calc(12 * var(--u)); text-align: center; font: var(--type-body);
+}
+.welcome-screen .art-orca { width: clamp(120px, min(16vw, 20vh), 400px); }
+.welcome-screen h1 { margin: 0; font: var(--type-display-hero); font-size: clamp(32px, min(4.6vw, 6.6vh), 84px); letter-spacing: var(--tracking-display); text-wrap: balance; }
+/* The job box: a strong card whose field reads as its writing area, its line and Save along the foot. */
+.job-intake { width: 100%; display: grid; gap: var(--space-2); box-sizing: border-box; padding: var(--space-2-5) var(--space-4) var(--space-3); border: var(--border-editing) solid var(--color-text); border-radius: var(--radius-card); background: var(--color-card); text-align: left; }
+.job-intake textarea { width: 100%; min-height: 52px; max-height: 30dvh; padding: var(--space-1) var(--space-0-5); border: 0; resize: none; background: transparent; color: var(--color-text); font: 400 17px/24px var(--font-ui); overflow-wrap: anywhere; }
+.job-intake textarea:disabled { color: var(--color-text-secondary); cursor: not-allowed; }
+.job-intake:has(textarea:disabled) { border: var(--border-control) solid var(--color-border-strong); background: var(--color-chrome); }
+.job-intake-actions { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-3); }
+.job-intake-line { min-width: 0; color: var(--color-text-secondary); font: 500 12.5px/16px var(--font-mono); font-variant-ligatures: none; }
+.job-intake-line[role="alert"] { margin: 0; color: var(--color-status-failed); font: var(--type-caption); }
+.job-starters { width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-top: calc(-4 * var(--u)); }
+.job-starters > .muted { font: var(--type-caption); }
+.welcome-journey { list-style: none; margin: var(--space-1) 0 0; padding: 0; width: 100%; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-top: 1px solid var(--color-border-strong); text-align: left; }
+.welcome-journey li { display: grid; gap: var(--space-0-5); align-content: start; padding: var(--space-2) var(--space-4) 0; }
+.welcome-journey li:first-child { padding-left: 0; }
+.welcome-journey li:last-child { padding-right: 0; }
+.welcome-journey li + li { border-left: 1px solid var(--color-border-strong); }
+.welcome-journey b { font: 600 14px/20px var(--font-ui); font-size: clamp(14px, calc(14 * var(--u)), 19px); }
+.welcome-journey span { font: 400 13px/20px var(--font-ui); font-size: clamp(12px, calc(13 * var(--u)), 17px); line-height: 1.45; color: var(--color-text-secondary); }
+.welcome-journey .journey-number { display: none; }
+/* No typing: Start with an example and the setup time beside it, then the way to a cluster. */
+.welcome-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--space-2) var(--space-4); margin-top: calc(4 * var(--u)); }
+.welcome-actions > :is(span, p) { font: 400 13px/16px var(--font-mono); font-size: clamp(12px, calc(13 * var(--u)), 17px); font-variant-ligatures: none; color: var(--color-text-secondary); }
+.welcome-actions p { max-width: 84ch; margin: 0; }
+.welcome-actions > .welcome-expert.button-quiet { flex-basis: 100%; justify-content: center; }
+.welcome-privacy { margin: 0; font: var(--type-label); letter-spacing: var(--tracking-label); color: var(--color-text-secondary); }
+/* The onward arrow is decoration: screen readers and textContent keep the button's own name. */
+.job-intake-actions > .button-primary::after,
+.local-preflight .workspace-step-actions > .button-primary::after { content: '→' / ''; font-size: 1.15em; font-weight: 400; line-height: 1; }
+/* Narrow windows keep every part on one screen: a smaller orca, the promises still in three columns, and Save
+   beside the box's line. */
+@media (max-width: 600px) {
+  .welcome-screen { gap: var(--space-1-5); }
+  .welcome-screen .art-orca { width: 88px; }
+  .welcome-journey { margin-top: 0; }
+  .job-intake { padding: var(--space-2) var(--space-3) var(--space-2-5); }
+  .job-intake textarea { height: 48px; min-height: 48px; font-size: 16px; }
+  .job-intake-line { font-size: 12px; }
+  .job-starters { gap: var(--space-1-5); }
+  .job-starters > .button { min-width: 0; padding-inline: var(--space-2); font-size: 12.5px; white-space: nowrap; }
+  .job-starters > .muted { display: none; }
+  .welcome-journey li { padding: var(--space-1-5) var(--space-2) 0; }
+  .welcome-journey b { font-size: 13px; line-height: 18px; }
+  .welcome-journey span { font-size: 12px; line-height: 16px; }
+  .welcome-actions { gap: var(--space-1) var(--space-3); margin-top: 0; }
+}
+
+/* A saved first job, under its setup heading: the job in the reading face, a mono label and a quiet way to discard it. */
+.first-job-summary { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--space-1) var(--space-4); max-width: 70ch; margin-top: var(--space-1); }
+.first-job-summary > p { display: flex; align-items: baseline; gap: var(--space-2-5); min-width: 0; margin: 0; }
+.first-job-summary b { flex: none; font: var(--type-label); letter-spacing: var(--tracking-label); text-transform: uppercase; color: var(--color-text-secondary); }
+.first-job-summary span { font: var(--type-body); overflow-wrap: anywhere; }
+.first-job-summary > .button-quiet { padding-inline: 0; }
+.first-job-summary [role="alert"] { flex-basis: 100%; margin: 0; color: var(--color-status-failed); }
+/* What connecting the AI does with the saved job, on its own line under it. */
+.first-job-summary > .first-job-notice { display: block; flex-basis: 100%; color: var(--color-text-secondary); font: var(--type-body); }
 .first-job-unreadable { max-width: 640px; display: grid; justify-items: start; gap: var(--space-3); }
-.workspace-heading { display: grid; gap: 8px; margin-bottom: 16px; }
-.workspace-heading h1 { font: var(--type-title); }
-.workspace-heading p { font: var(--type-body); }
-.workspace-choice { max-width: 760px; margin: 0; padding: 0; display: grid; gap: var(--space-4); font: var(--type-body); }
-.workspace-options { border: 0; padding: 0; margin: 0; display: grid; gap: 12px; min-width: 0; }
-.workspace-option { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 4px 12px; align-items: center; padding: 12px 16px; border: 1px solid var(--color-border-strong); border-radius: var(--radius-row); background: var(--color-page); }
-.workspace-selected { border: 2px solid var(--color-action); padding: 11px 15px; }
-.workspace-option > input { margin: 0; }
-.workspace-option > label { font-weight: 600; }
+.first-job-unreadable > p { margin: 0; }
 
+/* Page heading for Clusters and This computer: the title in the page display style, a mono label under it. */
+.workspace-heading { display: grid; gap: var(--space-1); margin-bottom: var(--space-4); }
+.workspace-heading h1 { margin: 0; font: var(--type-display-page); letter-spacing: var(--tracking-display-page); }
+.workspace-heading h1 code { font: var(--type-display-object); letter-spacing: var(--tracking-display-section); }
+.workspace-heading:not(:has(> .button)) > p { margin: 0; font: var(--type-label); letter-spacing: var(--tracking-label); text-transform: uppercase; color: var(--color-text-secondary); }
 
-.workspace-option-detail { grid-column: 2 / 4; color: var(--color-text-secondary); display: grid; gap: 8px; }
-.local-preflight > .card { width: 100%; max-width: 554px; min-width: 0; display: grid; gap: 16px; }
+/* First-run screens are narrower than the two-column setup. */
+.places-workspace:has(> div:not([hidden]) > .local-preflight),
+.places-workspace:has(> div:not([hidden]) > .workspace-setup-failed) { max-width: 700px; }
+.places-workspace:has(> .first-pass) { max-width: 760px; }
+
+/* Where agents run: the two choices are the cards; the chosen one is strong. */
+.workspace-choice { max-width: 700px; margin: 0; padding: 0; display: grid; gap: var(--space-4); font: var(--type-body); }
+.places-workspace .workspace-choice.local-preflight { max-width: 700px; }
+.local-preflight > .card { width: 100%; min-width: 0; display: grid; gap: var(--space-3); padding: 0; border: 0; background: none; }
+.local-preflight .workspace-choice-step { margin: 0; font: var(--type-label); letter-spacing: var(--tracking-label); text-transform: uppercase; color: var(--color-text-secondary); }
+.workspace-options { border: 0; padding: 0; margin: 0; display: grid; gap: var(--space-3); min-width: 0; }
+.workspace-option { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--space-2) var(--space-3); align-items: center; padding: var(--space-5); border: 1px solid var(--color-border-strong); border-radius: var(--radius-card); background: var(--color-card); }
+.workspace-selected { border: var(--border-control) solid var(--color-text); padding: calc(var(--space-5) - .5px); }
+.workspace-option > input { width: 18px; height: 18px; margin: 0; accent-color: var(--color-text); }
+.workspace-option > label { font: var(--type-display-section); font-weight: 700; letter-spacing: var(--tracking-display-section); cursor: pointer; }
+.workspace-option > .chip { font: var(--type-label); letter-spacing: var(--tracking-label); text-transform: uppercase; color: var(--color-text); padding: var(--space-0-5) var(--space-2); }
+.workspace-option-detail { grid-column: 2 / 4; color: var(--color-text-secondary); display: grid; gap: var(--space-2); }
+.workspace-option-detail p { margin: 0; }
+.workspace-option-detail p.workspace-option-req { font: var(--type-caption); font-family: var(--font-mono); font-variant-ligatures: none; }
+/* The lede and the disk detail sit inside What's inside, so they are not direct children of the detail. */
+.workspace-option-detail p.workspace-option-lede { font: var(--type-body); font-size: 15px; line-height: 21px; }
+/* Beside Continue: what it does next, in the boards' mono hint. */
+.workspace-continue-hint { font: 400 13px/18px var(--font-mono); font-variant-ligatures: none; color: var(--color-text-secondary); }
 .local-preflight .workspace-option { align-items: start; }
-.local-preflight .workspace-option > input { margin-top: 2px; }
+.local-preflight .workspace-option > input { margin-top: 3px; }
 .local-preflight .workspace-option-detail p, .workspace-preflight p { max-width: 65ch; overflow-wrap: anywhere; }
-.local-preflight #workspace-inside:not([hidden]) { display: grid; gap: 8px; }
-.local-preflight .workspace-choice-step { font: var(--type-body); }
-.workspace-preflight { display: grid; gap: 16px; }
+.local-preflight #workspace-inside:not([hidden]) { display: grid; gap: var(--space-2); }
+.local-preflight > .card > .workspace-step-actions { margin-top: var(--space-1); gap: var(--space-3) 18px; }
+.local-preflight > .card > .workspace-step-actions > .button-primary { min-width: 200px; min-height: var(--height-control-large); font: var(--type-control-large); }
+
+/* The computer check: quiet while it passes, a failed callout inside the local choice when it doesn't. */
+.workspace-preflight { display: grid; gap: var(--space-3); color: var(--color-text); }
+.workspace-preflight.alert { max-width: none; gap: var(--space-3); padding: var(--space-3) var(--space-4); }
 .workspace-preflight > [aria-live]:empty { display: none; }
-.workspace-preflight > [aria-live] { display: grid; gap: 16px; }
-.workspace-preflight > [aria-live] > section { display: grid; gap: 8px; }
-.workspace-preflight .preflight-result { color: var(--color-status-failed); display: flex; align-items: start; gap: 8px; }
-.workspace-preflight .preflight-result > .status-icon { flex: none; margin-top: 1px; }
-.workspace-preflight .disclosure { margin-left: 24px; }
-.workspace-preflight #preflight-memory-help { display: grid; gap: 8px; }
+.workspace-preflight > [aria-live] { display: grid; gap: var(--space-3); }
+.workspace-preflight > [aria-live] > section { display: grid; gap: var(--space-2); }
+.workspace-preflight .preflight-result { color: var(--color-status-failed); display: flex; align-items: start; gap: var(--space-2); }
+.workspace-preflight .preflight-result b { font-weight: 600; }
+.workspace-preflight .preflight-result > .status-icon { flex: none; }
+.workspace-preflight #preflight-memory-help { display: grid; gap: var(--space-2); }
 .workspace-preflight .workspace-step-actions { margin-top: 0; }
 .workspace-coming { position: relative; }
-.workspace-tip { display: none; position: absolute; z-index: 1; bottom: calc(100% + 6px); left: 0; background: var(--color-action); color: var(--color-action-text); border-radius: var(--radius-control); padding: 4px 8px; font-size: var(--size-small); white-space: nowrap; }
+.workspace-tip { display: none; position: absolute; z-index: 1; bottom: calc(100% + 6px); left: 0; background: var(--color-action); color: var(--color-action-text); border-radius: var(--radius-control); padding: var(--space-1) var(--space-2); font-size: var(--size-small); white-space: nowrap; }
 .workspace-coming:hover > .workspace-tip, .workspace-coming:focus-visible > .workspace-tip { display: block; }
 .workspace-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 @media (max-width: 700px) {
-  .welcome-screen { min-height: calc(100dvh - 32px); }
-  .welcome-topline, .job-intake-actions { align-items: flex-start; }
-  .job-intake-actions { flex-direction: column; }
-  .welcome-journey { grid-template-columns: minmax(0, 1fr); gap: var(--space-4); }
-  .welcome-journey li + li { border-left: 0; border-top: 1px solid var(--color-border); padding: var(--space-4) 0 0; }
-  .welcome-journey li:not(:last-child) { padding-right: 0; }
-  .workspace-option { grid-template-columns: auto minmax(0, 1fr); }
+  .workspace-option { grid-template-columns: auto minmax(0, 1fr); padding: var(--space-4); }
+  .workspace-selected { padding: calc(var(--space-4) - .5px); }
   .workspace-option > .pill, .workspace-option > .chip { grid-column: 2; justify-self: start; }
   .workspace-option-detail { grid-column: 2; }
+  .workspace-preflight.alert { padding: var(--space-3); }
 }
+
+/* Where agents run: the step label sits above the question, as on the boards. Its wrappers step aside so the label
+   can move; the controls keep their order. */
+.places-workspace:has(> div:not([hidden]) > .local-preflight) { display: flex; flex-direction: column; gap: var(--space-4); }
+.places-workspace:has(> div:not([hidden]) > .local-preflight) > .workspace-heading { margin: 0; }
+.places-workspace > div:not([hidden]):has(> .local-preflight), .places-workspace .local-preflight, .places-workspace .local-preflight > .card { display: contents; }
+.places-workspace .local-preflight .workspace-choice-step { order: -1; margin-bottom: calc(var(--space-2-5) - var(--space-4)); font-size: 12px; }
+.local-preflight .workspace-option > label { font-size: 20px; }
+.workspace-option-detail p.workspace-option-req { font-size: 13px; line-height: 18px; }
+.workspace-option-detail { font-size: 14px; }
+
+/* A size keeps its unit on the same line. */
+.no-break { white-space: nowrap; }

@@ -173,7 +173,7 @@ from a newly confirmed place until explicitly forgotten.
 
 ### Conversations on a cluster
 
-Chat runs on the selected cluster once it is connected in
+Try a task runs on the selected cluster once it is connected in
 this run and an AI connection is chosen for it. Each conversation creates, in the
 watched namespace, one `bridge-chat-agent-*` Agent on
 that AI connection, one `bridge-chat-task-*` Task of
@@ -196,7 +196,7 @@ leaves the earlier conversation's resources on the cluster, and Bridge says so
 once. Quitting Bridge deletes nothing: the last conversation's Agent, Tasks and
 Session stay in the namespace.
 
-Each place keeps its own conversation for Chat:
+Each place keeps its own conversation for Try a task:
 this computer has one, and each cluster has one by its remembered place.
 Switching the selected place shows that place's conversation, or an empty one,
 and never continues or confirms another place's turns; nothing is deleted on a

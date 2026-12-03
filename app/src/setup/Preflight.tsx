@@ -6,7 +6,8 @@ import { readPreflight, type HostPreflight } from './preflight-state';
 import { formatRequirementGB } from './requirements';
 import { StatusIcon } from '../components/DesignSystem';
 
-export default function Preflight({ requiredMemoryBytes, onBlocked, onCluster }: { requiredMemoryBytes: number; onBlocked: (blocked: boolean) => void; onCluster: () => void }) {
+// onFailed reports a finished check that found a problem, so the page can say why Continue is off.
+export default function Preflight({ requiredMemoryBytes, onBlocked, onFailed, onCluster }: { requiredMemoryBytes: number; onBlocked: (blocked: boolean) => void; onFailed?: (failed: boolean) => void; onCluster: () => void }) {
   const [answer, setAnswer] = useState<HostPreflight | 'atStart' | null>();
   const [checking, setChecking] = useState(true);
   const [attempt, setAttempt] = useState(0);
@@ -25,14 +26,15 @@ export default function Preflight({ requiredMemoryBytes, onBlocked, onCluster }:
   const status = checking ? 'Checking this computer before setup.' : atStart ? 'Bridge checks virtualization and memory when the workspace starts.' : uncertain ? `Bridge couldn't check ${unchecked} yet. It checks again when the workspace starts.` : failedVirtualization || memory === 'insufficient' ? '' : 'These checks do not change this computer.';
   useEffect(() => {
     let active = true;
-    onBlocked(true);
+    onBlocked(true); onFailed?.(false);
     void readPreflight(requiredMemoryBytes).then(value => {
       if (!active) return;
       setAnswer(value); setChecking(false);
-      onBlocked(!!value && value !== 'atStart' && (value.memory === 'insufficient' || !['ready', 'unknown'].includes(value.virtualization)));
+      const blocked = !!value && value !== 'atStart' && (value.memory === 'insufficient' || !['ready', 'unknown'].includes(value.virtualization));
+      onBlocked(blocked); onFailed?.(blocked);
     });
-    return () => { active = false; onBlocked(false); };
-  }, [attempt, requiredMemoryBytes, onBlocked]);
+    return () => { active = false; onBlocked(false); onFailed?.(false); };
+  }, [attempt, requiredMemoryBytes, onBlocked, onFailed]);
   async function help(next: boolean) {
     setVirtualHelp(next);
     if (!next) return;
@@ -46,7 +48,7 @@ export default function Preflight({ requiredMemoryBytes, onBlocked, onCluster }:
     try { await navigator.clipboard.writeText(details); setNotice('Details copied.'); }
     catch { setNotice("Couldn't copy details. The check results are shown above."); }
   }
-  return <section aria-label="Computer requirements" aria-busy={checking} className={`workspace-preflight${!checking && (failedVirtualization || memory === 'insufficient') ? ' workspace-failure-explanation' : ''}`}>
+  return <section aria-label="Computer requirements" aria-busy={checking} className={`workspace-preflight${!checking && (failedVirtualization || memory === 'insufficient') ? ' alert alert-failed' : ''}`}>
     <div aria-live="polite">
       {!checking && failedVirtualization && <section aria-label="Virtualization">
         <p className="preflight-result" role="alert"><StatusIcon state="failed" /><span><b>Virtualization: </b><span>{virtualization === 'disabled' ? 'Turned off or unavailable on this PC' : virtualization === 'hypervisorUnavailable' ? 'Windows Hypervisor Platform is unavailable' : 'Not supported on this Mac'}</span></span></p>
@@ -57,7 +59,7 @@ export default function Preflight({ requiredMemoryBytes, onBlocked, onCluster }:
           : 'Turn on Windows Hypervisor Platform in Windows features, then restart this PC.'}</p>}</Disclosure>
       </section>}
       {!checking && memory === 'insufficient' && result?.installedMemoryBytes != null && <section aria-label="Installed memory">
-        <p className="preflight-result" role="alert"><StatusIcon state="failed" /><span>{`${formatRequirementGB(result.installedMemoryBytes) === formatRequirementGB(requiredMemoryBytes) ? 'Not enough memory. ' : ''}This computer has ${formatRequirementGB(result.installedMemoryBytes)} of memory; Bridge needs ${formatRequirementGB(requiredMemoryBytes)}.`}</span></p>
+        <p className="preflight-result" role="alert"><StatusIcon state="failed" /><span><b>Not enough memory. </b><span>{`This computer has ${formatRequirementGB(result.installedMemoryBytes)} of memory; Bridge needs ${formatRequirementGB(requiredMemoryBytes)}.`}</span></span></p>
         <Disclosure label="About this check" open={memoryHelp} controls="preflight-memory-help" onOpenChange={setMemoryHelp}>
         {memoryHelp && <div id="preflight-memory-help"><p>This is installed RAM, not currently free memory.</p>
           <p>{`Required: ${requiredMemoryBytes.toLocaleString()} bytes.${result?.installedMemoryBytes != null ? ` Installed: ${result.installedMemoryBytes.toLocaleString()} bytes.` : ''}`}</p></div>}</Disclosure>
@@ -66,8 +68,8 @@ export default function Preflight({ requiredMemoryBytes, onBlocked, onCluster }:
     <p className={!status || !checking && !uncertain && !atStart && attempt === 0 ? 'sr-only' : 'muted'} id="preflight-reason" role="status" ref={reason} tabIndex={-1}>{status}</p>
     {!checking && (failedVirtualization || memory === 'insufficient') && <div className="workspace-step-actions">
       <Button type="button" kind="secondary" onClick={onCluster}>Use a cluster instead</Button>
-      {failedVirtualization && <><Button type="button" kind="secondary" onClick={() => { reason.current?.focus(); onBlocked(true); setChecking(true); setNotice(''); setAttempt(value => value + 1); }}>Check again</Button>
-      <Button type="button" kind="quiet" onClick={() => { void copy(); }}>Copy details for help</Button></>}
+      {failedVirtualization && <Button type="button" kind="secondary" onClick={() => { reason.current?.focus(); onBlocked(true); setChecking(true); setNotice(''); setAttempt(value => value + 1); }}>Check again</Button>}
+      <Button type="button" kind="quiet" onClick={() => { void copy(); }}>Copy details for help</Button>
     </div>}
     {notice && <p role="status">{notice}</p>}
   </section>;

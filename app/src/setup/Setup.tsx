@@ -1,4 +1,5 @@
 import { type Ref, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
+import type { ClustersView } from '../chrome/history';
 import { type ClusterPlaceSnapshot, clusterPlaces, type SelectedPlace } from '../clusters/api';
 import ClusterCard from '../clusters/ClusterCard';
 import Places from '../clusters/Places';
@@ -8,13 +9,14 @@ import type { Place } from '../overview/api';
 import { armFirstTest, firstTestAttempted, firstTestPending, retireFirstTest } from './first-test';
 import Model, { type ModelState } from './Model';
 import Preflight from './Preflight';
-import { canQueueModel, setupView } from './progress';
+import { canQueueModel, setupView, workspaceExited } from './progress';
 import { diskDetail, setupNeeds, type WorkspaceRequirements, workspaceRequirements } from './requirements';
 import { type CheckStepState, Meet, SetupProgress } from './Steps';
 import { cancelLocal, type LocalVmState, type SetupStatus, selectLocal, setupStatus } from './state';
 import Welcome, { hasSeenWelcome, welcomePreference } from './Welcome';
 import { beginFirstJob, discardFirstJob, discardUnreadableFirstJob } from './first-job';
 import Workspace from './Workspace';
+import { localUnavailable, unavailableCopy } from './availability';
 import Upgrade, { UpgradeObservation, type UpgradeObservationState } from './Upgrade';
 import { upgradeCall, type UpgradeStatus } from './upgrade-api';
 import './welcome.css';
@@ -23,13 +25,15 @@ import FirstPass from './FirstPass';
 import JobRun from './JobRun';
 import { workspaceRecovery } from './recovery-info';
 
+// A size and its unit stay on one line: "34.4 GB." never wraps to leave "GB." alone.
+function KeepUnits({ text }: { text: string }) {
+  return text.split(/(\d+(?:\.\d+)? GB\.?)/).map((part, index) => index % 2 ? <span key={index} className="no-break">{part}</span> : part);
+}
 const pending = (state: LocalVmState) => ['preparing', 'installing', 'starting', 'closing'].includes(state);
-const runtimeCopy = {
-  notIntegrated: 'Workspace setup is not included in this build. Nothing will be downloaded or started.',
-};
 export type UpgradeNotice = 'recovery' | 'required' | 'error' | 'unknown' | 'checking' | 'busy';
-export type LocalClusterControl = { showPlaces: () => void };
-export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onModelState, onWelcome, onExampleName, firstCheck, firstPass, modelUnavailable, firstTestResult, initialAutomatic, onCheckFirstTest, onStarting, onWorkspaceAction, onPlace, place, onLocalView, onWorkspaceMode, active = true }: {
+// showCluster opens a remembered cluster's card, or Add a cluster without one, as the Clusters list does; showLocal opens This computer.
+export type LocalClusterControl = { showPlaces: () => void; showLocal: () => void; showCluster: (place?: Place, selected?: boolean) => void };
+export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onModelState, onWelcome, onExampleName, firstCheck, firstPass, modelUnavailable, firstTestResult, initialAutomatic, onCheckFirstTest, onStarting, onWorkspaceAction, onPlace, placeChoice, place, accessLost = false, onLocalView, onWorkspaceMode, active = true, onView }: {
   ref?: Ref<LocalClusterControl>;
   onOpenExample: () => void; onOpenAgent?: () => void; active?: boolean;
   onStatus?: (status: SetupStatus | undefined) => void;
@@ -43,9 +47,15 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   onStarting?: () => void;
   onWorkspaceAction?: (pending: boolean, stopping?: boolean, updating?: boolean, notice?: UpgradeNotice) => void;
   onPlace?: (place: SelectedPlace) => void;
+  /** Advanced by every place choice, so a cluster's Use that returns after another choice leaves it alone. */
+  placeChoice?: { current: number };
   onLocalView?: (visible: boolean) => void;
+  /** The view shown, for Back and Forward: the list, This computer, or a cluster's page (no key: Add a cluster). */
+  onView?: (view: ClustersView) => void;
   onWorkspaceMode?: (returning: boolean) => void;
   place?: SelectedPlace;
+  /** The cluster in use can no longer authenticate and needs reconnecting. */
+  accessLost?: boolean;
 }) {
   const [status, setStatus] = useState<SetupStatus>();
   const [upgrade, setUpgrade] = useState<UpgradeStatus>();
@@ -100,8 +110,6 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   const recordJobResult = useCallback(() => setJobResultReady(true), []);
   const clearJobResult = useCallback(() => setJobResultReady(false), []);
   useEffect(() => { if (leaveJobRun && active) viewJobResult.current?.focus(); }, [leaveJobRun, active]);
-  const [stepChoice, setStepChoice] = useState<HTMLDivElement | null>(null);
-  const [stepRecovery, setStepRecovery] = useState<HTMLDivElement | null>(null);
   const [placeRecovery, setPlaceRecovery] = useState<HTMLDivElement | null>(null);
   const observeModel = useCallback((value: ModelState) => { setModelState(value); if (value === 'connected') setLeaveJobRun(false); onModelState?.(value); }, [onModelState]);
   const [check, setCheck] = useState(0);
@@ -135,12 +143,18 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   }, [firstPass, active, view, eligiblePayoff]);
   const [entry, setEntry] = useState<{ revision: number; current?: SelectedPlace; remembered?: Place }>();
   const [clusterName, setClusterName] = useState<string>();
+  const viewedCluster = view === 'cluster' ? entry?.remembered?.key ?? '' : undefined;
+  useEffect(() => { onView?.(viewedCluster === undefined ? { kind: view === 'local' ? 'local' : 'places' } : { kind: 'cluster', key: viewedCluster || undefined }); }, [view, viewedCluster, onView]);
   const [snapshot, setSnapshot] = useState<ClusterPlaceSnapshot>();
   const [snapshotUnavailable, setSnapshotUnavailable] = useState(false);
   const snapshotEpoch = useRef(0);
   const [requirements, setRequirements] = useState<WorkspaceRequirements | null>();
   const [preflightBlocked, setPreflightBlocked] = useState(true);
-  const [location, setLocation] = useState<'local' | 'cluster'>('local');
+  const [preflightFailed, setPreflightFailed] = useState(false);
+  const [chosenLocation, setLocation] = useState<'local' | 'cluster'>('local');
+  // A build without the local cluster can't choose this computer: the cluster is the only choice.
+  const localOff = localUnavailable(status);
+  const location = localOff ? 'cluster' : chosenLocation;
   const epoch = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -152,8 +166,10 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   if (!firstJob) jobRunEntered.current = false;
   else if (status?.selected === 'localVm' && status.localVm === 'ready' && modelState === 'connected') jobRunEntered.current = true;
   const welcome = !seen && !pendingJob && !!status && !error && status.selected !== 'localVm';
+  // Once the workspace is ready and the AI connected, a saved job's run screen replaces its setup until the person goes back.
   const jobRunMode = !!firstJob && jobRunEntered.current && !leaveJobRun && status?.selected === 'localVm' && status.localVm === 'ready';
-  useLayoutEffect(() => { onWelcome?.(active && (welcome || jobRunMode)); }, [active, welcome, jobRunMode, onWelcome]);
+  // Before paint, so the shell never draws a frame of Welcome's chrome over the job's setup or the other way round.
+  useLayoutEffect(() => { onWelcome?.(welcome); }, [welcome, onWelcome]);
   const readSnapshot = active && !welcome && (seen || !!error || !!status);
   useEffect(() => {
     if (!readSnapshot) return;
@@ -281,7 +297,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
     setSeen(true);
   }
   async function startJob(prompt: string) {
-    if (!status || mutation.current || busy || status.localVm === 'notIntegrated') return runtimeCopy.notIntegrated;
+    if (!status || mutation.current || busy || status.localVm === 'notIntegrated') return unavailableCopy.reason;
     clearTimeout(timer.current);
     ++epoch.current;
     mutation.current = true;
@@ -369,28 +385,29 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   }
 
   const changing = sending || upgradeBusy || !!upgrade?.busy || upgradeObservation.pending;
-  const upgradePanel = upgrade && upgrade.state !== 'none' ? <Upgrade status={upgrade} ordinaryRestartEpoch={ordinaryRestartEpoch.current} observation={upgradeObservation} canUseCredential={status?.localVm === 'ready' || upgrade.state === 'consumed'} disabled={sending || (!!status && pending(status.localVm)) || !!error || !upgradeKnown} onBusy={upgradeAction} onChange={value => { observeUpgrade(value); setCheck(check => check + 1); }} onCheck={() => { void checkWorkspace(); }} /> : undefined;
+  const upgradePanel = upgrade && upgrade.state !== 'none' ? <Upgrade status={upgrade} savedConnectionInAiCard={workspace} ordinaryRestartEpoch={ordinaryRestartEpoch.current} observation={upgradeObservation} canUseCredential={status?.localVm === 'ready' || upgrade.state === 'consumed'} disabled={sending || (!!status && pending(status.localVm)) || !!error || !upgradeKnown} onBusy={upgradeAction} onChange={value => { observeUpgrade(value); setCheck(check => check + 1); }} onCheck={() => { void checkWorkspace(); }} /> : undefined;
   const continueAction = <Button type="button" kind="primary" aria-describedby={location === 'local' && requirements ? 'preflight-reason' : undefined} disabled={busy || !status || !!error || (location === 'local' && (changing || !ordinaryRecovery || status.localVm !== 'notIntegrated' && requirements !== null && preflightBlocked))} onClick={() => { if (location === 'cluster') chooseCluster(); else void chooseLocal(); }}>Continue</Button>;
-  useImperativeHandle(ref, () => ({ showPlaces() { if (view !== 'places') back(); } }));
+  useImperativeHandle(ref, () => ({ showPlaces() { if (view !== 'places') back(); }, showLocal() { openLocal(); }, showCluster(item?: Place, selected = false) { chooseCluster(item, selected); } }));
   const titleId = active ? 'page-title' : undefined;
   if (!status && !error) return <><h1 id={titleId}>Clusters</h1><p role="status">Checking the workspace…</p></>;
-  if (welcome && status) return <Welcome titleId={titleId} onStart={startJob} onCluster={() => chooseCluster()} onExample={() => { start(); openExample(); }} unavailable={status.localVm === 'notIntegrated' ? runtimeCopy.notIntegrated : undefined} requirements={requirements} />;
+  // On a build without the local cluster the cluster route is the way on: the Clusters list, with This computer's reason beside Add a cluster.
+  if (welcome && status) return <Welcome titleId={titleId} onStart={startJob} onExample={start} onCluster={localOff ? start : () => chooseCluster()} unavailable={localOff} requirements={requirements} />;
   if (jobRunMode && firstJob) return <JobRun key={firstJob.id} job={firstJob} active={active} discarding={discardingJob} discardError={jobError} onDiscard={() => { void discardJob(); }} onResultAvailable={recordJobResult} onResultInvalidated={clearJobResult} onManageConnection={() => setLeaveJobRun(true)} />;
   if (firstJobUnreadable) return <div className="places-workspace">
     <div className="workspace-heading places-heading"><h1 ref={heading} tabIndex={-1} id={titleId}>Saved job needs attention</h1></div>
     <section className="card first-job-unreadable" aria-label="Unreadable saved job">
       <p role="alert">Bridge cannot read the saved job. It may have been written by a newer version or its file may be damaged.</p>
       <p className="muted">Discarding removes only this unreadable saved job. The workspace and agent files are kept.</p>
-      <Button type="button" kind="secondary" disabled={discardingJob} onClick={() => { void discardJob(); }}>{discardingJob ? 'Discarding…' : 'Discard unreadable job'}</Button>
+      <div className="workspace-step-actions"><Button type="button" kind="secondary" disabled={discardingJob} onClick={() => { void discardJob(); }}>{discardingJob ? 'Discarding…' : 'Discard unreadable job'}</Button></div>
       {jobError && <p role="alert">{jobError}</p>}
     </section>
   </div>;
   const selected = status?.selected === 'localVm';
   const modelRecovery = ['failed', 'resetFailed', 'removalFailed', 'resetting'].includes(modelState);
+  // A failed connection keeps the stage's name; the AI card beside the steps says what went wrong.
   const aiHeadings: Partial<Record<ModelState, string>> = {
     resetFailed: "The AI connection couldn't be reset",
     removalFailed: "The saved sign-in couldn't be removed",
-    failed: "The AI couldn't connect",
     resetting: 'Resetting the AI connection',
     connected: firstJob ? 'Run your job' : 'Run your first agent',
   };
@@ -398,68 +415,84 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   const localStage = status?.localVm === 'ready' ? aiHeading : status?.localVm === 'failed'
     ? status.preflightFailure ? 'Check this computer' : workspaceRecovery(status.workspaceFailure).heading : status?.localVm === 'cancelled' ? 'Setup paused'
     : status?.localVm === 'closed' ? 'Workspace stopped' : status?.localVm === 'closing' ? 'Stopping the workspace' : 'Getting your workspace ready';
-  const firstJobHeading = localStage;
   const presentation = setupView(error ? undefined : status, { stopping: sending && pendingAction !== 'start', starting: sending && pendingAction === 'start', workspace, model: modelState, check: firstCheck, initialAutomatic, job: !!firstJob });
   const upgradeAttention = !error && (upgrading || !!notice && (notice !== 'unknown' || status?.workspaceReplaced));
   const upgradeLine = upgrading ? 'Updating workspace' : upgradeObservation.pending ? 'Checking workspace files' : occupied ? 'Workspace is busy' : notice === 'recovery' ? 'Workspace recovery needs attention' : 'Workspace update needs attention';
-  const placesView = upgradeAttention ? { ...presentation, line: upgradeLine, detail: 'Your agent files are kept.', status: upgrading || occupied || upgradeObservation.pending ? 'running' as const : 'needs-you' as const, done: false, action: 'Manage' } : presentation;
+  // The returning workspace's line repeats its detail ("Workspace ready"), so the list shows the detail once.
+  const placesView = upgradeAttention ? { ...presentation, line: upgradeLine, detail: 'Your agent files are kept.', status: upgrading || occupied || upgradeObservation.pending ? 'running' as const : 'needs-you' as const, done: false, action: 'Manage' } : workspace ? { ...presentation, line: presentation.detail } : presentation;
+  const updateBlocked = !!notice && (notice !== 'unknown' || !!status?.workspaceReplaced);
+  // On This computer, an update's reusable connection is offered in the AI card, unusable until the workspace starts.
+  const savedConnection = workspace && upgrade?.state === 'eligible' && upgrade.credential === 'eligible';
+  // With no other clusters, Add a cluster is the page's next step unless This computer still needs setting up.
+  const noClusters = !snapshotUnavailable && snapshot?.persistenceState === 'complete' && snapshot.places.length === 0;
+  const localNext = !modelRecovery && !error && !!status && !localOff && !placesView.done && (selected || noClusters);
   const showPayoff = !workspace && !payoffDismissed && eligiblePayoff;
+  // Outside the guided first run, a first workspace that is getting ready is two cards: the workspace and the AI, as the board shows.
+  const twoCards = !workspace && selected && !!status && ['preparing', 'installing', 'starting'].includes(status.localVm) && !upgradePanel;
   return <div className="places-workspace">
-    {view === 'cluster' && <Button type="button" kind="quiet" className="places-back" onClick={back}>Back to clusters</Button>}
+    {(view === 'cluster' || view === 'local' && (workspace || twoCards) && !showPayoff) && <Button type="button" kind="quiet" className="places-back" onClick={back}>Back to clusters</Button>}
     <div className="workspace-heading places-heading" hidden={!!showPayoff}>
-       <h1 ref={heading} tabIndex={-1} id={showPayoff ? undefined : titleId}>{view === 'places' ? 'Clusters' : view === 'cluster' ? clusterName ? <code>{clusterName}</code> : entry?.remembered ? 'Use a cluster' : 'Add a cluster' : firstJob ? firstJobHeading : workspace || selected ? 'This computer' : 'Where should your agents run?'}</h1>
-      {view === 'local' && !workspace && selected && !presentation.done && <p className="muted">{localStage}</p>}
-      {view === 'local' && firstJob && <div className="first-job-summary"><p><b>Job</b><span>{firstJob.prompt}</span></p><p className="muted">Connecting AI also starts this saved job and sends its text to the selected provider for the run and review.</p>{leaveJobRun && <Button ref={viewJobResult} type="button" kind="primary" onClick={() => setLeaveJobRun(false)}>View job result</Button>}<Button type="button" kind="quiet" disabled={discardingJob || sending || leaveJobRun} onClick={() => { void discardJob(); }}>{discardingJob ? 'Discarding…' : 'Discard job'}</Button>{jobError && <p role="alert">{jobError}</p>}</div>}
+      <h1 ref={heading} tabIndex={-1} id={showPayoff ? undefined : titleId}>{view === 'places' ? 'Clusters' : view === 'cluster' ? clusterName ? <code>{clusterName}</code> : entry?.remembered ? 'Use a cluster' : 'Add a cluster' : firstJob ? localStage : workspace || selected ? 'This computer' : 'Where should your agents run?'}</h1>
+      {/* A saved job's heading is already its stage; the job itself sits under it, with its own way out. */}
+      {view === 'local' && !firstJob && !workspace && !twoCards && selected && !presentation.done && <p className="muted">{localStage}</p>}
+      {view === 'local' && firstJob && <div className="first-job-summary"><p><b>Job</b><span>{firstJob.prompt}</span></p>{leaveJobRun && <Button ref={viewJobResult} type="button" kind="primary" onClick={() => setLeaveJobRun(false)}>View job result</Button>}<Button type="button" kind="quiet" disabled={discardingJob || sending || leaveJobRun} onClick={() => { void discardJob(); }}>{discardingJob ? 'Discarding…' : 'Discard job'}</Button>
+        <p className="muted first-job-notice">Connecting AI also starts this saved job and sends its text to the selected provider for the run and review.</p>{jobError && <p role="alert">{jobError}</p>}</div>}
       {view === 'places' && <p className="muted">Choose where agents run</p>}
-      {view === 'places' && <Button type="button" kind="secondary" onClick={() => chooseCluster()}>Add a cluster</Button>}
+      {view === 'places' && <Button type="button" kind={noClusters && !localNext ? 'primary' : 'secondary'} onClick={() => chooseCluster()}>Add a cluster</Button>}
     </div>
-    {view === 'places' && <Places modelRecovery={modelRecovery} recoveryRef={setPlaceRecovery} snapshot={snapshot} unavailable={snapshotUnavailable} status={error ? undefined : status} view={placesView} place={currentPlace} onLocal={openLocal} onCluster={chooseCluster} />}
+    {view === 'places' && <Places modelRecovery={modelRecovery} recoveryRef={setPlaceRecovery} snapshot={snapshot} unavailable={snapshotUnavailable} status={error ? undefined : status} view={placesView} place={currentPlace} accessLost={accessLost} onLocal={openLocal} onCluster={chooseCluster} />}
     {showPayoff && firstPass && <FirstPass snapshot={firstPass} titleId={titleId} onOpen={openExample} />}
     <div hidden={view !== 'local' || !!showPayoff}>
-      {cluster && <Button type="button" kind="secondary" onClick={chooseComputer}>Use this computer</Button>}
-      <div className={workspace ? 'setup workspace-setup-grid' : selected ? `setup workspace-setup-grid${status?.localVm === 'failed' || modelRecovery ? ' workspace-setup-failed' : ''}` : 'workspace-choice local-preflight'}>
+      {cluster && !localOff && <Button type="button" kind="secondary" onClick={chooseComputer}>Use this computer</Button>}
+      <div className={workspace ? `setup workspace-setup-grid returning-grid${updateBlocked || status?.localVm === 'failed' ? ' returning-grid-wide' : ''}` : selected ? `setup workspace-setup-grid${status?.localVm === 'failed' ? ' workspace-setup-failed' : ''}${twoCards ? ' returning-grid setup-cards' : ''}` : 'workspace-choice local-preflight'}>
         {!selected && !workspace && <>
           <section className="card">
-             <p className="workspace-choice-step muted">{firstJob ? 'Job saved; setup comes first' : 'Step 1 of 4'}</p>
+            <p className="workspace-choice-step muted">{firstJob ? 'Job saved; setup comes first' : 'Step 1 of 4 · Choose where agents run'}</p>
             <fieldset className="workspace-options">
               <legend className="workspace-sr-only">{firstJob ? 'Local workspace' : 'Where agents run'}</legend>
-              <div className={`workspace-option${location === 'local' ? ' workspace-selected' : ''}`}>
-                <input id="workspace-local" name="workspace-location" type="radio" value="local" checked={location === 'local'} onChange={() => { setPreflightBlocked(true); setLocation('local'); }} />
-                <label htmlFor="workspace-local">On this computer</label><span className="chip">Recommended</span>
+              <div className={`workspace-option${location === 'local' ? ' workspace-selected' : ''}${localOff ? ' workspace-option-off' : ''}`}>
+                <input id="workspace-local" name="workspace-location" type="radio" value="local" checked={location === 'local'} disabled={localOff} aria-describedby={localOff ? 'workspace-local-off' : undefined} onChange={() => { setPreflightBlocked(true); setLocation('local'); }} />
+                <label htmlFor="workspace-local">On this computer</label>{localOff ? <span className="chip">{unavailableCopy.line}</span> : <span className="chip">Recommended</span>}
                 <div className="workspace-option-detail">
-                  <p>{requirements ? setupNeeds(requirements) : requirements === undefined ? "Reading this build's requirements…" : 'Requirements are not available yet for this build.'}</p>
-                  {location === 'local' && view === 'local' && !error && status && requirements && status.localVm !== 'notIntegrated' && <Preflight requiredMemoryBytes={requirements.memoryBytes} onBlocked={setPreflightBlocked} onCluster={() => { if (firstJob) chooseCluster(); else { setLocation('cluster'); document.getElementById('workspace-cluster')?.focus(); } }} />}
-                  <Disclosure label="What's inside" open={inside} controls="workspace-inside" onOpenChange={setInside}>
+                  {localOff ? <p className="workspace-option-req" id="workspace-local-off">{unavailableCopy.reason}</p>
+                    : <p className="workspace-option-req">{requirements ? <KeepUnits text={setupNeeds(requirements)} /> : requirements === undefined ? "Reading this build's requirements…" : 'Requirements are not available yet for this build.'}</p>}
+                  {location === 'local' && view === 'local' && !error && status && requirements && status.localVm !== 'notIntegrated' && <Preflight requiredMemoryBytes={requirements.memoryBytes} onBlocked={setPreflightBlocked} onFailed={setPreflightFailed} onCluster={() => { if (firstJob) chooseCluster(); else { setLocation('cluster'); document.getElementById('workspace-cluster')?.focus(); } }} />}
+                  {!localOff && !(location === 'local' && preflightFailed) && <Disclosure label="What's inside" open={inside} controls="workspace-inside" onOpenChange={setInside}>
                     <div id="workspace-inside" hidden={!inside}>
-                      <p>The workspace includes Orka and the tools your agents use. Bridge checks the download before starting it.</p>
-                      {requirements && <p>{diskDetail(requirements)}</p>}
+                      <p className="workspace-option-lede">The workspace includes Orka and the tools your agents use. Bridge checks the download before starting it.</p>
+                      {requirements && <p className="workspace-option-req"><KeepUnits text={diskDetail(requirements)} /></p>}
                     </div>
-                  </Disclosure>
+                  </Disclosure>}
                 </div>
               </div>
-               {!firstJob && <div className={`workspace-option${location === 'cluster' ? ' workspace-selected' : ''}`}>
+              {!firstJob && <div className={`workspace-option${location === 'cluster' ? ' workspace-selected' : ''}`}>
                 <input id="workspace-cluster" name="workspace-location" type="radio" value="cluster" checked={location === 'cluster'} onChange={() => setLocation('cluster')} />
                 <label htmlFor="workspace-cluster">On a cluster you already have</label>
                 <div className="workspace-option-detail"><p>Use Orka on a Kubernetes cluster you already have.</p></div>
-               </div>}
+              </div>}
             </fieldset>
-           <div className="workspace-step-actions">{firstJob ? <Button type="button" kind="primary" aria-describedby={requirements ? 'preflight-reason' : undefined} disabled={busy || !status || !!error || changing || !ordinaryRecovery || status.localVm !== 'notIntegrated' && requirements !== null && preflightBlocked} onClick={() => { void chooseLocal(); }}>Continue setup</Button> : continueAction}</div>
-          {location === 'local' && status?.localVm === 'notIntegrated' && <p className="muted">{runtimeCopy.notIntegrated}</p>}
+          <div className="workspace-step-actions">{firstJob ? <Button type="button" kind="primary" aria-describedby={requirements ? 'preflight-reason' : undefined} disabled={busy || !status || !!error || changing || !ordinaryRecovery || status.localVm !== 'notIntegrated' && requirements !== null && preflightBlocked} onClick={() => { void chooseLocal(); }}>Continue setup</Button> : continueAction}
+            {/* What Continue does next, beside it, as the boards show. */}
+            {(location === 'cluster' || status?.localVm !== 'notIntegrated') && <span className="workspace-continue-hint" aria-hidden={location === 'local' && !preflightFailed ? true : undefined}>{location === 'cluster' ? 'Next, you pick the cluster. Setup on this computer is skipped.' : preflightFailed ? 'Continue is off until the check passes.' : 'These checks do not change this computer.'}</span>}</div>
           </section>
         </>}
         <div className="setup-column setup-main">
         {!workspace && !selected && upgradePanel}
-        {workspace && status && <Workspace ordinaryRecovery={ordinaryRecovery} updating={upgrading} updateBlocked={!!notice && (notice !== 'unknown' || !!status.workspaceReplaced)} upgrade={upgradePanel} status={status} busy={changing || recoveryOnly} stopping={sending && pendingAction !== 'start'} starting={sending && pendingAction === 'start'} error={error} onStart={() => { void chooseLocal(); }} active={active && view === 'local'} />}
-        {!workspace && selected && status && <SetupProgress job={!!firstJob} jobResult={jobResultReady} ordinaryRecovery={ordinaryRecovery} updating={upgrading} updateBlocked={!!notice && (notice !== 'unknown' || !!status.workspaceReplaced)} upgrade={upgradePanel} modelChoiceRef={setStepChoice} modelUnavailable={modelUnavailable} onChooseProvider={() => setProviderChange(value => value + 1)} modelRecoveryRef={setStepRecovery} status={status} firstCheck={firstJob ? undefined : firstCheck} firstTestResult={firstJob ? undefined : firstTestResult} initialAutomatic={firstJob ? false : initialAutomatic} onCheckFirstTest={firstJob ? undefined : onCheckFirstTest} busy={sending || upgradeBusy || !!upgrade?.busy && !ordinaryStarting || upgradeObservation.pending || recoveryOnly} stopping={sending && pendingAction !== 'start'} error={error} modelState={modelMounted ? modelState : 'idle'} onCancel={() => { void chooseLocal('cancel'); }} onRestart={() => { void chooseLocal(); }} onCluster={() => chooseCluster()} onOpenExample={openExample} />}
+        {workspace && status && <Workspace ordinaryRecovery={ordinaryRecovery} updating={upgrading} updateBlocked={!!notice && (notice !== 'unknown' || !!status.workspaceReplaced)} upgrade={upgradePanel} status={status} busy={changing || recoveryOnly} stopping={sending && pendingAction !== 'start'} starting={sending && pendingAction === 'start'} error={error} onStart={() => { void chooseLocal(); }} onCancel={() => { void chooseLocal('cancel'); }} onCluster={() => chooseCluster()} active={active && view === 'local'} />}
+        {!workspace && selected && status && <SetupProgress job={!!firstJob} jobResult={jobResultReady} ordinaryRecovery={ordinaryRecovery} updating={upgrading} updateBlocked={!!notice && (notice !== 'unknown' || !!status.workspaceReplaced)} upgrade={upgradePanel} modelUnavailable={modelUnavailable} onChooseProvider={() => setProviderChange(value => value + 1)} status={status} firstCheck={firstJob ? undefined : firstCheck} firstTestResult={firstJob ? undefined : firstTestResult} initialAutomatic={firstJob ? false : initialAutomatic} onCheckFirstTest={firstJob ? undefined : onCheckFirstTest} busy={sending || upgradeBusy || !!upgrade?.busy && !ordinaryStarting || upgradeObservation.pending || recoveryOnly} stopping={sending && pendingAction !== 'start'} error={error} modelState={modelMounted ? modelState : 'idle'} onCancel={() => { void chooseLocal('cancel'); }} onRestart={() => { void chooseLocal(); }} onCluster={() => chooseCluster()} onOpenExample={openExample} cards={twoCards} />}
         </div>
         <div className="setup-column setup-side">
-        {workspace && status?.localVm !== 'ready' && <section className="card"><h2>AI</h2><p className="muted">Waiting for the workspace to start.</p></section>}
-        {status && modelMounted && <div className="setup-model-slot" hidden={workspace && status.localVm !== 'ready'}><Model key={upgrade?.credential === 'transferred' ? 'shared' : 'ordinary'} sharedConnection={upgrade?.credential === 'transferred'} title={workspace ? 'AI' : undefined} inline={!workspace && !status.workspaceReplaced && canQueueModel(status)} choiceTarget={workspace ? null : stepChoice} changeRequest={providerChange} onPlaceCard={view === 'places'} recoveryTarget={view === 'places' ? placeRecovery : workspace ? null : stepRecovery} enabled={status.model === 'available'} queueable={!status.workspaceReplaced && canQueueModel(status)} paused={!!error || changing} away={cluster} primary={status.localVm === 'ready'} onConnectRequest={() => { chooseComputer(); if (view === 'places') setPanel('local'); }} onState={observeModel} onSettled={() => setCheck(value => value + 1)} /></div>}
-        {!workspace && selected && !firstJob && status && status.localVm !== 'ready' && status.localVm !== 'failed' && <Meet onRead={openExample} onName={onExampleName} />}
+        {workspace && status?.localVm !== 'ready' && <section className="card workspace-ai-waiting"><h2>AI</h2>{savedConnection ? <>
+          <p>A saved connection can be reused without connecting automatically.</p>
+          <Button type="button" kind="secondary" disabled>Use saved connection</Button>
+          <p className="muted">Start the workspace before changing its saved connection</p>
+        </> : <p className="muted">{status && (['cancelled', 'closed'].includes(status.localVm) || workspaceExited(status)) ? 'Start the workspace before connecting the AI.' : 'Waiting for the workspace to start.'}</p>}</section>}
+        {status && modelMounted && <div className="setup-model-slot" hidden={workspace && status.localVm !== 'ready'}><Model key={upgrade?.credential === 'transferred' ? 'shared' : 'ordinary'} sharedConnection={upgrade?.credential === 'transferred'} title={workspace ? 'AI' : undefined} inline={!workspace && !twoCards && !status.workspaceReplaced && canQueueModel(status)} setupCard={!workspace} connectStep={firstJob ? 2 : 3} changeRequest={providerChange} onPlaceCard={view === 'places'} recoveryTarget={view === 'places' ? placeRecovery : null} enabled={status.model === 'available'} queueable={!status.workspaceReplaced && canQueueModel(status)} paused={!!error || changing} away={cluster} primary={status.localVm === 'ready'} onConnectRequest={() => { chooseComputer(); if (view === 'places') setPanel('local'); }} onState={observeModel} onSettled={() => setCheck(value => value + 1)} /></div>}
+        {!workspace && !twoCards && selected && !firstJob && status && status.localVm !== 'ready' && status.localVm !== 'failed' && <Meet onRead={openExample} onName={onExampleName} />}
         </div>
       </div>
     </div>
-    {entry && <ClusterCard active={active && view === 'cluster'} entry={entry} selection={currentPlace} onPlace={publishPlace} onContextName={setClusterName} onOpenAgent={onOpenAgent ?? onOpenExample} onDone={back} onRemoved={removed} />}
+    {entry && <ClusterCard active={active && view === 'cluster'} entry={entry} selection={currentPlace} accessLost={accessLost} onPlace={publishPlace} placeChoice={placeChoice} onContextName={setClusterName} onOpenAgent={onOpenAgent ?? onOpenExample} onDone={back} onRemoved={removed} />}
     {!upgradePanel && <UpgradeObservation observation={upgradeObservation} />}
     {displayError && <div role="alert"><p>{displayError}</p>
       <Button type="button" kind="secondary" className="action-spaced" disabled={(retryUpgradeStatus ? sending : busy) || upgradeBusy || upgradeObservation.pending}

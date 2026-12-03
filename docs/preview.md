@@ -100,8 +100,9 @@ describe these prompts.
 
 ## Set up and run the example
 
-1. Open **Clusters**. Choose **Get started** on the first visit, then
-   **Set up** on **This computer** and **Continue**.
+1. On a first launch Bridge opens on Welcome. Choose **Start with an example**, then
+   **Set up** on **This computer** and **Continue**. On a later launch, open
+   **Clusters** and choose **Set up** on **This computer**.
 2. Leave Bridge open while it downloads, verifies and installs the image,
    then starts the VM. You don't need to choose an image or download URL.
 3. Once ready, choose **Use GitHub sign-in** in the model section, having

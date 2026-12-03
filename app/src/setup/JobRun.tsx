@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import mark from '../assets/orka-mark.svg';
 import { Button } from '../components/Button';
-import { Details, StatusPill, type Status } from '../components/DesignSystem';
+import { Details, StatusIcon, StatusPill, type Status } from '../components/DesignSystem';
 import { jobRunStart, errors, runCall, type RunSnapshot } from '../designer/run-api';
 import type { FirstJob } from './first-job';
 import './job-run.css';
@@ -209,23 +208,23 @@ export default function JobRun({ job, onDiscard, onManageConnection = () => {}, 
   const visibleError = message ?? discardError;
   const uncertainTask = snapshot?.error === 'observe' || snapshot?.error === 'submit' || snapshot?.error === 'session';
   return <section className="job-run-screen">
-    <header className="job-run-topline">
-      <span className="welcome-brand"><img className="welcome-mark" src={mark} width="32" height="32" alt="" /><b>Bridge</b></span>
-      <div className="job-run-header-actions"><StatusPill state={status}>{waitingToStart ? 'Waiting' : running ? 'Running' : verdict ? 'Reviewed' : cancelled ? 'Stopped' : 'Unknown'}</StatusPill>
+    <div className="job-run-head">
+      <StatusIcon state={status} />
+      <div className="job-run-heading">
+        <p className="job-run-label">{running ? `Step ${stageIndex} of 3` : 'Your job'}</p>
+        <h1 ref={heading} tabIndex={-1} id={active ? 'page-title' : undefined} className={title === prompt ? 'job-run-prompt-title' : undefined}>{title}</h1>
+        <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">{!running && (snapshot || statusLost) ? `${title}${review ? ` ${visibleText(review.summary)}` : ''}${review && truncated ? ' The review read only the first 16 KiB of the answer.' : ''}` : ''}</p>
+        {!running && <p className="job-prompt">{prompt}</p>}
+      </div>
+      <div className="job-run-state"><StatusPill state={status}>{waitingToStart ? 'Waiting' : running ? 'Running' : verdict ? 'Reviewed' : cancelled ? 'Stopped' : 'Unknown'}</StatusPill>
         {running && !waitingToStart && <Button type="button" kind="secondary" disabled={!!action || cancelling || !snapshot?.canCancel} onClick={() => { void cancellation('agent_run_cancel'); }}>{cancelling ? 'Stopping…' : 'Stop the job'}</Button>}
       </div>
-    </header>
+    </div>
     <ol className="job-run-steps" aria-label="Job progress">
       {['Set up', 'Connect AI', 'Run your job'].map((name, index) => <li key={name} className={index < 2 || !running && !!snapshot ? 'complete' : 'current'} aria-current={index === 2 ? 'step' : undefined}><b>{name}</b><span>{index < 2 ? 'Ready' : running ? stage : verdict ? truncated ? 'Only the first part was reviewed' : verdictCopy[verdict][1] : cancelled ? 'Stopped' : 'Needs attention'}</span></li>)}
     </ol>
-    <div className="job-run-heading">
-      <p className="muted job-run-label">{running ? `Step ${stageIndex} of 3` : 'Your job'}</p>
-      <h1 ref={heading} tabIndex={-1} id={active ? 'page-title' : undefined}>{title}</h1>
-      <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">{!running && (snapshot || statusLost) ? `${title}${review ? ` ${visibleText(review.summary)}` : ''}${review && truncated ? ' The review read only the first 16 KiB of the answer.' : ''}` : ''}</p>
-      {!running && <p className="job-prompt">{prompt}</p>}
-      {review && <p className="job-review-summary">{visibleText(review.summary)}</p>}
-      {running && <div className="job-run-meter" aria-label={stage}><span>{stage}</span><div className="job-run-bar"><span style={{ width: `${stageIndex / 3 * 100}%` }} /></div></div>}
-    </div>
+    {review && <p className="job-review-summary">{visibleText(review.summary)}</p>}
+    {running && <div className="job-run-meter" aria-label={stage}><span>{stage}</span><div className="job-run-bar" data-step={stageIndex}><span /></div></div>}
     <div className="job-run-layout">
       <div className="job-run-main">
         {running && <section className="card job-run-card" aria-label="What is happening">
@@ -258,7 +257,8 @@ export default function JobRun({ job, onDiscard, onManageConnection = () => {}, 
           {!running && !unconfirmed && !awaitingRelease && <Button type="button" kind="quiet" disabled={!!action || discarding} onClick={onManageConnection}>Back to workspace</Button>}
           {!unconfirmed && !awaitingRelease && snapshot && !recheckStart && !uncertainTask && <Button type="button" kind="quiet" disabled={!!action || discarding} onClick={onDiscard}>{discarding ? 'Discarding…' : 'Discard job'}</Button>}
         </div>}
-        {visibleError && <p role="alert" className="job-run-error">{visibleError}</p>}
+        {/* Waiting for the workspace is not a failure, so only failures take the failed colour. */}
+        {visibleError && <p role="alert" className={waitingToStart && !discardError ? 'job-run-waiting' : 'job-run-error'}>{visibleError}</p>}
       </div>
       <aside className="job-run-side">
         <section className="job-run-note"><h2>What this run can use</h2><p>Bridge works in a private workspace. The prepared job may use <code>web_fetch</code>, and Stop requests that current work end while keeping any answer already received.</p></section>

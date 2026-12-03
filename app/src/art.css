@@ -1,0 +1,35 @@
+/* Decorative artwork. It sits under the page's content and never takes clicks. On the sidebar pages it stays out of
+   the page's top-left corner: native walks sample the paper there. Chart and pod are drawn in the ink colour of each
+   theme; the orca has its own dark drawing. */
+.page-content { container-type: size; isolation: isolate; }
+
+/* Chart lines, or the pod, are a background of the flat page itself: they fill it from the sidebar's hairline to the
+   window's edge, stay put while the page scrolls and can never add a scrollbar. The files are baked at the boards'
+   strength (chart 16% ink, 20% in dark; pod 10% and 14%); theme.test.ts measures every page text colour over their
+   darkest pixel. Paper fades in over the top-left corner, where native walks sample it. */
+.page-content:is([data-page="Home"], [data-page="Overview"], [data-page="Designer"], [data-page="Clusters"]) {
+  --art-paper: radial-gradient(circle at 0 0, var(--color-page) 40px, transparent 80px);
+  --art-chart: url('./assets/art/chart-faint.png');
+  --art-pod: url('./assets/art/pod-faint.png');
+  background: var(--art-paper), var(--art-chart) 50% 50% / cover no-repeat, var(--color-page);
+}
+/* An empty or filtered-out Overview and the Clusters list show the pod in the bottom right instead. */
+.page-content:is([data-page="Overview"]:has(.overview-empty, .overview-list > .empty-state), [data-page="Clusters"]:has(.places-list):not(.guided *)) {
+  background: var(--art-paper), var(--art-pod) 100% 100% / min(600px, 64%) auto no-repeat, var(--color-page);
+}
+
+/* The breaching orca above the Welcome headline. */
+.art-orca { width: 320px; max-width: 100%; aspect-ratio: 8 / 5; pointer-events: none; background: url('./assets/art/orca.png') 50% 100% / contain no-repeat; }
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .art-orca { background-image: url('./assets/art/orca-dark.png'); }
+  :root:not([data-theme="light"]) .page-content { --art-chart: url('./assets/art/chart-faint-dark.png'); --art-pod: url('./assets/art/pod-faint-dark.png'); }
+}
+:root[data-theme="dark"] .art-orca { background-image: url('./assets/art/orca-dark.png'); }
+:root[data-theme="dark"] .page-content { --art-chart: url('./assets/art/chart-faint-dark.png'); --art-pod: url('./assets/art/pod-faint-dark.png'); }
+
+/* Narrow windows keep the chart and the orca, smaller. */
+@media (max-width: 820px) {
+  .page-content:is([data-page="Overview"]:has(.overview-empty, .overview-list > .empty-state), [data-page="Clusters"]:has(.places-list):not(.guided *)) { background: var(--color-page); }
+  .art-orca, .home .art-orca { width: 160px; }
+}

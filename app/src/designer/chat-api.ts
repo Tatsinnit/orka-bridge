@@ -3,17 +3,18 @@ import { unsupportedToolMessage } from './built-in-tools';
 import { isDocumentId } from './agent-api';
 export const chatStates = ['ready', 'preparing', 'working', 'waitingForInput', 'waitingForSession', 'observationLost', 'requestingStop', 'stopRequested', 'stopUnconfirmed', 'contextUnavailable'] as const;
 export const chatErrors = {
-  invalidMessage: 'Write a shorter message before trying again.',
-  busy: 'The workspace is busy. Wait for the current test or conversation, then try again.',
+  invalidMessage: 'Write a shorter task before trying again.',
+  busy: 'The workspace is busy. Wait for the current test or task, then try again.',
   unsupportedTool: unsupportedToolMessage,
   source: 'Check your saved agent file before trying again.',
   model: 'Connect the AI in Clusters and check the model in your agent file.',
-  connection: 'The connection was lost. Reconnect to check what happened; do not resend the message.',
-  identity: 'The conversation could not be verified. Start a new conversation when available.',
-  response: 'The conversation could not be read. Reconnect to check what happened.',
-  contextUnavailable: 'Earlier messages could not be confirmed. Start a new conversation when available.',
-  workspaceChanged: 'The workspace changed. Your next message starts a new conversation.',
-  interrupted: 'The turn was interrupted. Execution may still be running.',
+  connection: 'The connection was lost. Reconnect to check what happened; do not run the task again.',
+  // Native reports this before a Task exists and after one may be running; the state line says what to do.
+  identity: 'The task could not be verified.',
+  response: 'The task could not be read. Reconnect to check what happened.',
+  contextUnavailable: 'The task could not be confirmed. You can run a new task.',
+  workspaceChanged: 'The workspace changed. Run the task again if you still need it.',
+  interrupted: 'Stopped before the task was created. Nothing ran.',
   permission: 'Your access to this cluster doesn’t allow this task. Ask the cluster’s administrator for access.',
   sessionsUnsupported: 'This cluster’s Orka is too old for Try a task. It needs Orka v0.4.0 or later.',
   clusterUnavailable: 'Bridge couldn’t reach the selected cluster. Reconnect it in Clusters, then try again.',
@@ -28,6 +29,14 @@ export const chatPermissions = {
   getSessions: 'get sessions', deleteSessions: 'delete sessions', getProviders: 'get providers',
 } as const;
 export type ChatPermission = keyof typeof chatPermissions;
+export function deniedMessage(permission: ChatPermission) {
+  return `Your access to this cluster doesn’t allow “${chatPermissions[permission]}” in its namespace. Ask the cluster’s administrator to add it.`;
+}
+// The native error for a snapshot, naming the refused permission when the cluster said which.
+export function snapshotErrorMessage(snapshot: ChatSnapshot, errors: Record<keyof typeof chatErrors, string> = chatErrors) {
+  if (!snapshot.error) return undefined;
+  return snapshot.error === 'permission' && snapshot.denied ? deniedMessage(snapshot.denied) : errors[snapshot.error];
+}
 // `finishedBeforeStop`: Stop arrived after this turn's Task had already finished, so nothing was stopped.
 export type ChatTurn = { message: string; answer: string | null; phase: string; tools: { name: string; callId: string; phase: string }[]; contextRetained: boolean; terminationUnconfirmed: boolean; stopUnconfirmed: boolean; startedAt: number; finishedAt: number | null; finishedBeforeStop?: boolean };
 export type ChatSnapshot = {
@@ -60,14 +69,15 @@ export function isChatSnapshot(value: unknown): value is ChatSnapshot {
       && Array.isArray(turn.tools) && turn.tools.every(tool => object(tool) && typeof tool.name === 'string' && typeof tool.callId === 'string' && typeof tool.phase === 'string')));
 }
 export type ChatResult = { ok: true; snapshot: ChatSnapshot } | { ok: false; message: string; uncertain?: true };
+export type ChatCall = (command: ChatCommand, documentId: string, message?: string, place?: ChatPlace) => Promise<ChatResult>;
 // Every command names the selected place, so each place answers with its own conversation.
 export async function chatCall(command: ChatCommand, documentId: string, message?: string, place?: ChatPlace): Promise<ChatResult> {
-  if (!isTauri()) return { ok: false, message: 'Chat is available only in the native app.' };
+  if (!isTauri()) return { ok: false, message: 'Try a task is available only in the native app.' };
   try {
     const value = await invoke<unknown>(command, { documentId, ...(command === 'agent_chat_send' ? { message } : {}), ...place });
     if (isChatSnapshot(value) && value.documentId === documentId) return { ok: true, snapshot: value };
   } catch (error) {
     if (typeof error === 'string' && Object.hasOwn(chatErrors, error)) return { ok: false, message: chatErrors[error as keyof typeof chatErrors] };
   }
-  return { ok: false, uncertain: true, message: 'Chat information could not be confirmed. Reconnect to check again without resending.' };
+  return { ok: false, uncertain: true, message: 'Task information could not be confirmed. Reconnect to check again without running it again.' };
 }

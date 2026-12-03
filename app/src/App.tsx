@@ -1,24 +1,37 @@
 import { type ComponentProps, useCallback, useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import mark from './assets/orka-mark.svg';
-import { selectCluster, type SelectedPlace } from './clusters/api';
+import { type ClusterPlaceSnapshot, clusterPlaces, selectCluster, type SelectedPlace } from './clusters/api';
 import { sendAgentFocus } from './clusters/send-api';
 import { useSendSettlement } from './clusters/use-send-settlement';
 import { Button } from './components/Button';
 import { agentInfo, SAMPLE_DOCUMENT_ID, type SaveState, type SourceId, sameSource } from './designer/agent-api';
-import { selectedDocument } from './designer/documents-api';
+import { listDocuments, selectedDocument } from './designer/documents-api';
 import Example, { type DocumentAction } from './designer/Example';
 import { type RunSnapshot, runCall } from './designer/run-api';
+import HistoryButtons from './chrome/HistoryButtons';
+import type { ClustersView, DesignerView, Location } from './chrome/history';
+import { useNavigationHistory } from './chrome/useNavigationHistory';
+import ThemeButton from './chrome/ThemeButton';
+import SidebarToggle from './chrome/SidebarToggle';
+import { useFocusCycle } from './chrome/focus-cycle';
+import { narrowWindow, readSidebarCollapsed, useNarrowWindow, writeSidebarCollapsed } from './chrome/sidebar';
+import OrkaSwitcher from './chrome/OrkaSwitcher';
+import WindowControls, { customTitleBar } from './chrome/WindowControls';
+import './art.css';
 import Overview from './overview/Overview';
 import { firstTestPending, retireFirstTest, useFirstTest } from './setup/first-test';
 import type { ModelState } from './setup/Model';
 import { preflightRecovery } from './setup/preflight-state';
-import { setupView, workspaceView } from './setup/progress';
+import { localUnavailable, unavailableCopy } from './setup/availability';
+import { setupView, workspaceExited, workspaceView } from './setup/progress';
 import { workspaceRecovery } from './setup/recovery-info';
 import Setup, { type LocalClusterControl, type UpgradeNotice } from './setup/Setup';
 import type { ExamplePair, SetupStatus } from './setup/state';
 
-const pages = ['Overview', 'Designer', 'Clusters'] as const;
-type Page = (typeof pages)[number];
+type Page = 'Overview' | 'Designer' | 'Clusters';
+// Build holds the agents and their editor; Run holds the places they run.
+const navGroups: { label?: string; pages: Page[] }[] = [{ label: 'Build', pages: ['Overview', 'Designer'] }, { label: 'Run', pages: ['Clusters'] }];
 
 function PageIcon({ page }: { page: Page }) {
   return (
@@ -36,19 +49,63 @@ function PageIcon({ page }: { page: Page }) {
 
 function ComingButton({ label, reason }: { label: string; reason: string }) {
   // The wrapper makes the disabled control's reason reachable with the keyboard.
-  return <span className="coming-control" tabIndex={0} role="group" aria-label={`${label}: ${reason}`} title={reason}>
-    <Button type="button" kind="secondary" disabled title={reason}>{label}</Button>
+  // One tooltip: the styled tip. A native title as well would draw a second one over the hint line.
+  return <span className="coming-control" tabIndex={0} role="group" aria-label={`${label}: ${reason}`}>
+    <Button type="button" kind="secondary" disabled>{label}</Button>
     <span className="control-tip" aria-hidden="true">{reason}</span>
   </span>;
 }
 
 export default function App() {
   const [page, setPageState] = useState<Page>('Clusters');
+  useFocusCycle(useCallback(() => document.querySelector<HTMLElement>('.app-shell'), []));
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
+  // Narrow windows always show the rail; there the toggle opens the full sidebar over the page until a page is chosen.
+  const narrow = useNarrowWindow();
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const toggleSidebar = useCallback(() => {
+    if (narrowWindow()) { setSidebarOpen(value => !value); return; }
+    setSidebarCollapsed(value => { writeSidebarCollapsed(!value); return !value; });
+  }, []);
+  const overlay = narrow && sidebarOpen;
+  useEffect(() => { if (!narrow) setSidebarOpen(false); }, [narrow]);
+  useEffect(() => {
+    if (!overlay) return;
+    const key = (event: KeyboardEvent) => { if (event.key === 'Escape' && !event.defaultPrevented) setSidebarOpen(false); };
+    const outside = (event: PointerEvent) => {
+      const target = event.target as Element | null;
+      if (!target?.closest('.page-nav, .status-bar, .sidebar-toggle-control')) setSidebarOpen(false);
+    };
+    window.addEventListener('keydown', key);
+    document.addEventListener('pointerdown', outside);
+    return () => { window.removeEventListener('keydown', key); document.removeEventListener('pointerdown', outside); };
+  }, [overlay]);
   const overviewOpenRequest = useRef(0);
   const [overviewNotice, setOverviewNotice] = useState<string>();
   const setPage = useCallback((next: Page) => { overviewOpenRequest.current++; setOverviewNotice(undefined); setPageState(next); }, []);
+  // Moves the app makes itself replace the current Back/Forward entry instead of adding one.
+  const appMove = useRef<() => void>(undefined);
   const [place, setPlace] = useState<SelectedPlace>({ kind: 'thisComputer' });
   const remote = place.kind === 'cluster';
+  // Cluster access lives in native memory and can stop authenticating when its token can no longer be renewed.
+  // Watched passively (no cluster read) while a cluster is in use, so every surface says it needs reconnecting.
+  const [lostKey, setLostKey] = useState<string>();
+  const selectedTarget = place.kind === 'cluster' ? place.target?.id : undefined;
+  useEffect(() => {
+    setLostKey(undefined);
+    if (!selectedTarget) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const observe = async () => {
+      const snapshot = await clusterPlaces();
+      if (!live) return;
+      if (snapshot) setLostKey(snapshot.accessLost && snapshot.selectedKey ? snapshot.selectedKey : undefined);
+      timer = setTimeout(() => { void observe(); }, 2000);
+    };
+    void observe();
+    return () => { live = false; clearTimeout(timer); };
+  }, [selectedTarget]);
+  const accessLost = !!lostKey && !!selectedTarget;
   const content = useRef<HTMLElement>(null);
   useEffect(() => { if (content.current) content.current.scrollTop = 0; }, [page]);
   const [exampleOpen, setExampleOpen] = useState(false);
@@ -74,6 +131,11 @@ export default function App() {
   const [openDocumentRequest, setOpenDocumentRequest] = useState(0);
   const openRequest = useRef(0);
   const [overviewCounts, setOverviewCounts] = useState('Reading saved files…');
+  const [savedAgents, setSavedAgents] = useState<number>();
+  const [creatingAgent, setCreatingAgent] = useState(false);
+  // Leaving New agent (Create or Cancel) replaces its Back/Forward entry with the agent shown next.
+  const creatingShown = useRef(false);
+  const observeCreating = useCallback((value: boolean) => { if (creatingShown.current && !value) appMove.current?.(); creatingShown.current = value; setCreatingAgent(value); }, []);
   const [documentAction, setDocumentAction] = useState<DocumentAction>();
   const actionSequence = useRef(0);
   const handleDocumentAction = useCallback((id: number) => setDocumentAction(current => current?.id === id ? undefined : current), []);
@@ -103,7 +165,10 @@ export default function App() {
     setWorkspaceBusy(pending); setWorkspaceStopping(pending && stopping); setWorkspaceUpdating(pending && updating); setUpgradeNotice(notice);
     if (pending) setCatalogEpoch(epoch => epoch + 1);
   }, []);
-  const choosePlace = useCallback((value: SelectedPlace) => { overviewOpenRequest.current++; setPlace(value); setCatalogEpoch(epoch => epoch + 1); }, []);
+  // Every place choice, and every cluster selection as it starts, advances this: a selection that replies after a newer
+  // one is dropped (OrkaSwitcher, opening a cluster's agent from Overview, a cluster's Use or Reload kubeconfig).
+  const placeChoice = useRef(0);
+  const choosePlace = useCallback((value: SelectedPlace) => { overviewOpenRequest.current++; placeChoice.current++; setPlace(value); setCatalogEpoch(epoch => epoch + 1); }, []);
   const [agentName, setAgentName] = useState<string>();
   const [saveState, setSaveState] = useState<SaveState>('saved');
   const [saveNotice, setSaveNotice] = useState<{ id: string; edited: boolean }>({ id: '', edited: false });
@@ -189,17 +254,42 @@ export default function App() {
     }
   }, []);
   const cases = run?.report?.cases;
+  // This build can't run agents on this computer: pages name the cluster route instead of waiting for it.
+  const localOff = localUnavailable(setup);
   const checksStale = stale || (run?.sourceCurrent === false && !!run.report);
   const localChecks = checksStale ? 'Tests not run since your edit' : runUnavailable ? 'Test status unavailable' : run?.cancellation === 'unconfirmed' ? 'Cancellation not confirmed' : run?.state === 'unknown' ? 'Test result unknown'
     : run?.cancellation === 'cancelling' ? 'Cancelling tests' : run?.state === 'running' ? 'Running tests…' : run?.report?.verdict === 'cancelled' ? 'Tests cancelled' : run?.report?.verdict === 'unknown' ? 'Test result unknown' : cases
-    ? `${cases.filter(check => check.verdict === 'passed').length} of ${cases.length} passed` : undefined;
+    ? `${cases.filter(check => check.verdict === 'passed').length} of ${cases.length} passed`
+    // Without a result the line still says where tests stand: nothing saved yet, or tests to run.
+    : remote || localOff ? undefined : savedAgents === 0 && !agentName ? 'No saved agents yet' : savedAgents || agentName ? 'Tests need running' : undefined;
   const checks = remote && localChecks ? `This computer: ${localChecks}` : localChecks;
+  const [designerView, setDesignerView] = useState<DesignerView>('Agent');
+  const [clustersView, setClustersView] = useState<ClustersView>({ kind: 'places' });
+  const placesRead = useRef<ClusterPlaceSnapshot>(undefined);
+  const navigation = useNavigationHistory({
+    enabled: true,
+    location: page === 'Designer' ? creatingAgent ? { page, view: 'Agent', creating: true } : { page, documentId: exampleOpen ? documentId : undefined, view: exampleOpen ? designerView : 'Agent' } : page === 'Clusters' ? { page, view: clustersView } : { page },
+    exists: async target => {
+      if (target.page === 'Designer' && target.documentId && target.documentId !== SAMPLE_DOCUMENT_ID) {
+        const agents = await listDocuments();
+        return !agents || agents.some(agent => agent.id === target.documentId);
+      }
+      if (target.page === 'Clusters' && target.view.kind === 'cluster' && target.view.key) {
+        const key = target.view.key;
+        placesRead.current = await clusterPlaces();
+        return !placesRead.current || placesRead.current.places.some(item => item.key === key);
+      }
+      return true;
+    },
+    restore: target => restorePlace(target),
+  });
+  useEffect(() => { appMove.current = navigation.automatic; }, [navigation.automatic]);
   const firstTest = useFirstTest({
     retired: !!setup?.workspaceReplaced,
     ready: !setup?.firstJob && !setup?.firstJobUnreadable && !upgradeNotice && !setup?.workspaceReplaced && setup?.selected === 'localVm' && setup.localVm === 'ready' && model === 'connected' && !workspaceBusy && !remote,
     canOpen: page === 'Clusters' && localSetupView && setup?.localVm === 'ready' && !workspaceBusy && !remote,
     sampleDirty,
-    onOpen: () => { if (!replacementObserved.current) openDesigner(SAMPLE_DOCUMENT_ID); },
+    onOpen: () => { if (!replacementObserved.current) { navigation.automatic(); openDesigner(SAMPLE_DOCUMENT_ID); } },
     onPrepared: () => setSampleRevision(value => value + 1),
     onSource: setSampleSource,
     onSnapshot: observeSampleRun,
@@ -227,6 +317,8 @@ export default function App() {
   const hostWorkspace = upgradeAttention ? { tone: view.tone, detail: `${upgradeLine}. ${upgradeDetail}` } : setup?.selected === 'localVm' && setup.localVm !== 'notIntegrated'
     ? workspaceView(setup, { stopping: workspaceStopping, starting: workspaceBusy && !workspaceStopping }) : undefined;
   const hostTone = hostWorkspace?.tone ?? view.tone;
+  // A workspace that stopped by itself: pages say so and where to start it, instead of waiting for it.
+  const stoppedWaiting = 'The workspace on this computer stopped. Start it again from This computer in Clusters.';
   const workspaceReady = setup?.localVm === 'ready' && !recovery && !required && !(setup.workspaceReplaced && upgradeNotice === 'unknown');
   useEffect(() => {
     setOverviewAiConnected(false);
@@ -247,7 +339,7 @@ export default function App() {
   const overviewWorkspaceNote = !setup ? setupLine : upgradeAttention ? upgradeLine : workspaceStopping ? 'Stopping the workspace'
     : workspaceBusy && (!workspaceTransition || setup?.localVm === 'failed') ? 'Getting your workspace ready…'
       : workspaceTransition ? setupLine : undefined;
-  const placeName = remote ? place.target?.context_name ?? 'Choose a cluster'
+  const placeName = remote ? place.target?.context_name ?? place.pending?.name ?? 'Choose a cluster'
     : { local: 'This computer', none: 'This computer', checking: 'Checking…', unavailable: 'Status unavailable' }[view.place];
   const setupDetail = upgradeAttention ? `${upgradeLine}. ${upgradeDetail}` : setup?.localVm === 'failed' ? (setup.preflightFailure ? preflightRecovery(setup.preflightFailure) : workspaceRecovery(setup.workspaceFailure)).summary : detail;
   const hostDetail = setup?.localVm === 'failed' ? setupDetail : hostWorkspace?.detail ?? detail;
@@ -264,9 +356,10 @@ export default function App() {
   const agentStateWord = agentStatus.match(/\b(passing|failing|running|cancelled|cancelling|unknown|unavailable|unconfirmed|not confirmed|ready)\b/);
   const tabStatus: Record<Page, string> = {
     Overview: welcome ? '' : overviewCounts,
-    Designer: agentName ? `${agentName}, ${agentStatus}` : !exampleOpen ? exampleReadOnly ? 'Ready after setup' : 'No agent open'
+    Designer: creatingAgent ? 'No agent open' : agentName ? `${agentName}, ${agentStatus}` : !exampleOpen ? exampleReadOnly ? 'Ready after setup' : 'No agent open'
       : exampleState === 'failed' ? 'Example unavailable' : exampleState === 'loaded' ? 'Agent file' : 'Opening example…',
-    Clusters: remote ? place.target ? 'Access confirmed' : 'Choose a cluster' : welcome ? 'Start here' : view.tabLine,
+    Clusters: remote ? place.target ? `${place.target.context_name}, ${accessLost ? 'needs reconnecting' : 'connected'}`
+      : place.pending ? `${place.pending.name}, ${place.pending.unreachable ? 'can’t reach' : place.pending.key ? 'needs reconnecting' : 'not connected'}` : 'Choose a cluster' : welcome ? 'Start here' : returningWorkspace ? view.line : view.tabLine,
   };
   const tabTone = exampleReadOnly ? 'not-started' : stale || (run?.sourceCurrent === false && !!run.report) ? 'stale' : run?.state === 'running' ? 'running' : run?.cancellation === 'unconfirmed' ? 'needs-you' : run?.report?.verdict === 'failed' ? 'failed' : run?.report?.verdict === 'passed' ? 'passed' : 'not-started';
   const catalogConnected = run?.modelConnected ?? model === 'connected';
@@ -291,16 +384,17 @@ export default function App() {
   };
   const openOverviewDocument = async (id: string, action: 'open' | 'chat' | 'run', clusterKey?: string) => {
     if (clusterKey) {
-      const request = ++overviewOpenRequest.current;
+      const request = ++overviewOpenRequest.current; const choice = ++placeChoice.current;
+      const superseded = () => request !== overviewOpenRequest.current || choice !== placeChoice.current;
       let notice: string | undefined;
       try {
         const selected = await selectCluster(clusterKey);
-        if (request !== overviewOpenRequest.current) return;
+        if (superseded()) return;
         const provider = selected.providers.find(p => p.ready && place.kind === 'cluster' && place.target?.id === selected.target.id && p.id === place.providerId)
           ?? selected.providers.find(p => p.ready);
         choosePlace({ kind: 'cluster', ...selected, providerId: provider?.id });
       } catch {
-        if (request !== overviewOpenRequest.current) return;
+        if (superseded()) return;
         choosePlace({ kind: 'cluster' });
         notice = 'Connect this cluster again in Clusters to send or run its tests. Your file is still available here.';
       }
@@ -309,13 +403,37 @@ export default function App() {
       setDocumentAction({ id: ++actionSequence.current, documentId: id, action: action === 'run' ? 'send' : 'open' });
       return;
     }
-    // Local tests stay local; Chat needs the workspace, while Open keeps the selected Send destination.
-    if (remote && action === 'chat') choosePlace({ kind: 'thisComputer' });
+    // Local tests stay local; Try a task and Open keep the selected place.
     openDesigner(id);
     setDocumentAction({ id: ++actionSequence.current, documentId: id, action });
   };
+  // Back and Forward go where the sidebar, the agent picker and the Clusters list go, through the same calls.
+  const restorePlace = (target: Location) => {
+    setDocumentAction(undefined); setSidebarOpen(false);
+    if (target.page === 'Designer') {
+      if (target.creating) { openDesigner(undefined, true); return; }
+      const id = target.documentId;
+      if (!id) { if (exampleOpen) setPage('Designer'); else openDesigner(); return; }
+      // Switching agents saves pending edits first, as the picker does; the view follows once the agent is open.
+      if (exampleOpen && id === documentId) setPage('Designer'); else openDesigner(id);
+      setDocumentAction({ id: ++actionSequence.current, documentId: id, action: target.view === 'Try' ? 'chat' : target.view === 'File' ? 'file' : 'open' });
+      return;
+    }
+    setPage(target.page);
+    if (target.page !== 'Clusters') return;
+    const view = target.view;
+    if (view.kind === 'places') localCluster.current?.showPlaces();
+    else if (view.kind === 'local') localCluster.current?.showLocal();
+    else {
+      const item = view.key ? placesRead.current?.places.find(candidate => candidate.key === view.key) : undefined;
+      if (view.key && !item) localCluster.current?.showPlaces();
+      else localCluster.current?.showCluster(item, !!item && place.kind === 'cluster' && !!place.target && placesRead.current?.selectedKey === item.key);
+    }
+  };
+  const localLine = welcome ? 'Nothing is set up yet' : setup?.localVm === 'failed' && !returningWorkspace || setup?.model === 'locked' && setup?.localVm === 'ready' ? setupDetail : view.footerLine;
   const footer = [
-    remote ? place.target ? `Cluster: ${place.target.context_name}` : 'Choose a cluster' : welcome ? 'Nothing is set up yet' : setup?.localVm === 'failed' || setup?.model === 'locked' && setup?.localVm === 'ready' ? setupDetail : view.footerLine,
+    remote ? place.target ? accessLost ? 'Needs reconnecting' : `Orka in ${place.target.service_namespace}/${place.target.service_name}`
+      : place.pending?.unreachable ? 'Can’t reach' : place.pending?.key ? 'Needs reconnecting' : 'Not connected' : localLine,
     exampleState === 'loaded' && (saveState !== 'saved' || saveNotice.id === documentId && saveNotice.edited) ? { saved: 'Saved', dirty: 'Unsaved changes', saving: 'Saving…', error: 'Not saved' }[saveState] : undefined,
   ].filter(Boolean);
   const checkFirstTest = () => {
@@ -324,16 +442,28 @@ export default function App() {
     if (sampleSource === null) openDesigner(SAMPLE_DOCUMENT_ID);
   };
   return (
-    <div className={`app-shell${welcome ? ' welcome-mode' : ''}`}>
-      <header className="tab-bar" hidden={welcome}>
-        <span className="brand"><img src={mark} width="32" height="32" alt="Orka" /><b>Bridge</b></span>
-        <nav className="page-nav" aria-label="Main">
-          {pages.map(name => (
+    <div className="app-shell" data-sidebar={overlay ? 'overlay' : sidebarCollapsed ? 'collapsed' : undefined}>
+      <header className="title-bar" data-tauri-drag-region={customTitleBar() ? 'deep' : undefined}>
+        <div className="title-bar-start">
+          <SidebarToggle collapsed={narrow ? !overlay : sidebarCollapsed} onToggle={toggleSidebar} />
+          <HistoryButtons canBack={navigation.canBack} canForward={navigation.canForward} onBack={navigation.back} onForward={navigation.forward} />
+          <span className="brand"><img src={mark} width="22" height="22" alt="Orka" /><b>Bridge</b></span>
+        </div>
+        <div className="title-bar-centre" />
+        <div className="title-bar-end">
+          <ThemeButton />
+          <WindowControls />
+        </div>
+      </header>
+      <nav id="page-nav" className="page-nav" aria-label="Main">
+        {navGroups.map(group => <div key={group.pages[0]} className="nav-group" role={group.label ? 'group' : undefined} aria-labelledby={group.label ? `nav-group-${group.label}` : undefined}>
+          {group.label && <p className="nav-group-label" id={`nav-group-${group.label}`}>{group.label}</p>}
+          {group.pages.map(name => (
             <button key={name} className="page-tab" type="button"
               aria-label={name} aria-describedby={`tab-status-${name}`}
               aria-current={page === name ? 'page' : undefined}
               onClick={() => {
-                setDocumentAction(undefined);
+                setDocumentAction(undefined); setSidebarOpen(false);
                 if (name === 'Clusters' && page === 'Clusters') localCluster.current?.showPlaces();
                 if (name === 'Designer' && !exampleOpen) openDesigner();
                 else setPage(name);
@@ -342,12 +472,9 @@ export default function App() {
               <span className="tab-copy"><b>{name}</b><small id={`tab-status-${name}`} title={tabStatus[name]}>{name === 'Designer' && agentName ? <><span className="tab-agent-name">{agentName}, </span><span className="tab-agent-status">{agentStateWord ? <>{agentStatus.slice(0, agentStateWord.index)}<span className={`tab-status-word status-${tabTone}`}>{agentStateWord[0]}</span>{agentStatus.slice((agentStateWord.index ?? 0) + agentStateWord[0].length)}</> : agentStatus}</span></> : tabStatus[name]}</small></span>
             </button>
           ))}
-        </nav>
-        <div className="chrome-tools">
-          <span className="host-chip" title={remote ? placeName : hostDetail}><span className={`live-dot ${remote ? place.target ? 'ready' : 'wait' : hostTone}`} aria-hidden="true" /><span className="host-label">{placeName}</span>{remote && place.target && <span className="chip">In use</span>}<span className="sr-only">: {remote ? place.target ? 'Access confirmed' : 'Not connected' : hostDetail}</span></span>
-        </div>
-      </header>
-      <main ref={content} className="page-content" aria-labelledby="page-title">
+        </div>)}
+      </nav>
+      <main ref={content} className="page-content" data-page={page} aria-labelledby="page-title">
         {page === 'Designer' && !exampleOpen && <div className="page-heading">
           <h1 id="page-title">{page}</h1>
           {page === 'Designer' && <div className="heading-actions">
@@ -356,12 +483,12 @@ export default function App() {
           </div>}
         </div>}
         <div hidden={page !== 'Clusters'}>
-          <Setup ref={localCluster} place={place} onPlace={choosePlace} onLocalView={setLocalSetupView} onWorkspaceMode={setReturningWorkspace} onWorkspaceAction={observeWorkspaceAction} active={page === 'Clusters'} firstPass={firstPass} modelUnavailable={sample?.error === 'model'} firstCheck={firstCheck} firstTestResult={firstTestResult} initialAutomatic={initialAutomatic} onCheckFirstTest={checkFirstTest} onStarting={() => setSetupReadOnly(true)} onStatus={observeSetup} onModelState={observeModel} onWelcome={setWelcome}
+          <Setup ref={localCluster} onView={setClustersView} place={place} accessLost={accessLost} onPlace={choosePlace} placeChoice={placeChoice} onLocalView={setLocalSetupView} onWorkspaceMode={setReturningWorkspace} onWorkspaceAction={observeWorkspaceAction} active={page === 'Clusters'} firstPass={firstPass} modelUnavailable={sample?.error === 'model'} firstCheck={firstCheck} firstTestResult={firstTestResult} initialAutomatic={initialAutomatic} onCheckFirstTest={checkFirstTest} onStarting={() => setSetupReadOnly(true)} onStatus={observeSetup} onModelState={observeModel} onWelcome={setWelcome}
             onOpenExample={() => openDesigner(SAMPLE_DOCUMENT_ID)} onOpenAgent={() => openDesigner()} />
         </div>
         {page === 'Designer' && overviewNotice && <p className="muted" role="status">{overviewNotice}</p>}
-        {exampleOpen && <div hidden={page !== 'Designer'}><Example key={exampleAttempt} sampleRevision={sampleRevision} actionRequest={documentAction} onActionHandled={handleDocumentAction} agentsRevision={agentsRevision} onRegistered={() => setAgentsRevision(value => value + 1)} documentId={documentId} persistInitialSelection={persistInitialSelection} openDocumentRequest={openDocumentRequest} newAgentRequest={newAgentRequest} onNewAgentHandled={() => setNewAgentRequest(0)} onDocument={setDocumentId} remote={remote} catalogPaused={!remote && automaticTestPending} catalogKey={catalogReady ? catalogEpoch : undefined} place={place} onChooseCluster={() => setPage('Clusters')} workspaceReady={workspaceReady && !workspaceBusy} setupPending={exampleReadOnly} active={page === 'Designer'} onPair={observePair} onRun={observeRun} onSaveState={observeSave} onStale={observeStale} onSeeInOverview={seeInOverview} startSend={startSend} /></div>}
-        <Overview onNewAgent={() => openDesigner(undefined, true)} localAiConnected={overviewAiConnected} active={page === 'Overview'} runBusy={firstTest === 'running' || !!run?.busy} activeDocumentId={firstTest === 'running' ? SAMPLE_DOCUMENT_ID : run?.busy?.documentId} workspaceKey={`${setup?.localVm ?? 'unknown'}/${workspaceBusy}`} workspaceNote={overviewWorkspaceNote} filesRevision={agentsRevision} placesRevision={placesRevision} onCounts={setOverviewCounts}
+        {exampleOpen && <div hidden={page !== 'Designer'}><Example key={exampleAttempt} sampleRevision={sampleRevision} actionRequest={documentAction} onActionHandled={handleDocumentAction} agentsRevision={agentsRevision} onRegistered={() => setAgentsRevision(value => value + 1)} documentId={documentId} persistInitialSelection={persistInitialSelection} openDocumentRequest={openDocumentRequest} newAgentRequest={newAgentRequest} onNewAgentHandled={() => setNewAgentRequest(0)} onDocument={setDocumentId} remote={remote} accessLost={accessLost} catalogPaused={!remote && automaticTestPending} catalogKey={catalogReady ? catalogEpoch : undefined} localCatalogBlocker={setup?.selected !== 'localVm' || localOff ? undefined : !workspaceReady || workspaceBusy ? 'workspace' : !catalogConnected || setup.model === 'locked' ? 'ai' : undefined} place={place} onChooseCluster={() => setPage('Clusters')} workspaceReady={workspaceReady && !workspaceBusy} localUnavailable={localOff ? unavailableCopy.detail : undefined} workspaceWaiting={workspaceExited(setup) && !workspaceBusy ? stoppedWaiting : undefined} setupPending={exampleReadOnly} active={page === 'Designer'} onPair={observePair} onRun={observeRun} onSaveState={observeSave} onStale={observeStale} onSeeInOverview={seeInOverview} startSend={startSend} onView={setDesignerView} onCreating={observeCreating} /></div>}
+        <Overview onNewAgent={() => openDesigner(undefined, true)} localAiConnected={overviewAiConnected} active={page === 'Overview'} runBusy={firstTest === 'running' || !!run?.busy} activeDocumentId={firstTest === 'running' ? SAMPLE_DOCUMENT_ID : run?.busy?.documentId} workspaceKey={`${setup?.localVm ?? 'unknown'}/${workspaceBusy}`} workspaceNote={overviewWorkspaceNote} localUnavailable={localOff} filesRevision={agentsRevision} placesRevision={placesRevision} onCounts={setOverviewCounts} onSavedCount={setSavedAgents}
           onOpenDocument={(id, key) => { void openOverviewDocument(id, 'open', key); }}
           onChatDocument={id => openOverviewDocument(id, 'chat')}
           onRunDocument={(id, key) => { void openOverviewDocument(id, 'run', key); }}
@@ -370,8 +497,14 @@ export default function App() {
           onChooseWorkspace={() => setPage('Clusters')} />
         {page === 'Designer' && !exampleOpen && <p role="status">Opening your agent…</p>}
       </main>
-      <footer className="status-bar" hidden={welcome}>
-        {footer.map((part, index) => <span key={index}>{index > 0 && <span aria-hidden="true"> · </span>}<span aria-live={index > 0 ? 'polite' : undefined}>{part}</span></span>)}
+      <footer className="status-bar">
+        <OrkaSwitcher title={remote ? placeName : hostDetail} place={place} accessLost={accessLost} computerLine={savedAgents ? `${localLine} · ${savedAgents} ${savedAgents === 1 ? 'saved agent' : 'saved agents'}` : localLine} computerTone={hostTone} onPlace={choosePlace} placeChoice={placeChoice}
+          onClusters={item => { setPage('Clusters'); localCluster.current?.showCluster(item); }} onManage={() => { setPage('Clusters'); localCluster.current?.showPlaces(); }}
+          onQuit={customTitleBar() ? () => invoke('quit_bridge') : undefined}>
+          <span className={`live-dot ${remote ? place.target ? accessLost ? 'needs-you' : 'ready' : 'wait' : hostTone}`} aria-hidden="true" /><span className="host-label">{placeName}</span>{remote && place.target && <span className="chip">In use</span>}<span className="sr-only">: {remote ? place.target ? accessLost ? 'Needs reconnecting' : 'Access confirmed' : 'Not connected' : hostDetail}</span>
+        </OrkaSwitcher>
+        <span className="status-lines">{footer.map((part, index) => <span key={index}>{index > 0 && <span aria-hidden="true"> · </span>}<span aria-live={index > 0 ? 'polite' : undefined}>{part}</span></span>)}
+</span>
         {checks && <span className="checks-status">{checks}</span>}
         <span className="sr-only" role="status" aria-atomic="true">{[
           page !== 'Clusters' || !localSetupView ? `Workspace: ${setupDetail === setupLine ? setupLine : `${setupLine} · ${setupDetail}`}` : undefined,

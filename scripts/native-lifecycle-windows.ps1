@@ -2,7 +2,7 @@
 param([Parameter(Mandatory)][string]$Executable, [Parameter(Mandatory)][string]$Output)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Hosted CI walk only; never run against an existing user profile' }
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms, System.Drawing, Accessibility
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase, System.Windows.Forms, System.Drawing, Accessibility
 # Accessibility's legacy System.Runtime metadata needs the same reference-unification allowance as the .NET SDK.
 Add-Type -ReferencedAssemblies 'System.Collections.dll', ([Accessibility.IAccessible].Assembly.Location) -CompilerOptions '/nowarn:1701' @'
 using System;
@@ -117,10 +117,45 @@ function Get-UiNames($Root) {
     @($Root.FindAll($children, [System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name } | Where-Object { $_ })
 }
 $menuItem = [System.Windows.Automation.ControlType]::MenuItem
+# The undecorated window keeps Tauri's resize-border child window on top of its whole frame. That window's
+# region is only the border, so real clicks reach the page, but UIA's clickable-point search goes by window
+# rectangles and finds every page point covered. Then click the visible centre of the control, and only
+# after a real hit test at that point lands on the control itself.
+function Get-ClickPoint($Element) {
+    $point = [System.Windows.Point]::new(0, 0)
+    if ($Element.TryGetClickablePoint([ref]$point)) { return [Drawing.Point]::new([int]$point.X, [int]$point.Y) }
+    $area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $visible = [System.Windows.Rect]::Intersect($Element.Current.BoundingRectangle, [System.Windows.Rect]::new($area.X, $area.Y, $area.Width, $area.Height))
+    if ($Element.Current.IsOffscreen -or $visible.IsEmpty -or $visible.Width -lt 1 -or $visible.Height -lt 1) { throw "Native control is not on screen: $($Element.Current.Name)" }
+    $centre = [System.Windows.Point]::new($visible.X + $visible.Width / 2, $visible.Y + $visible.Height / 2)
+    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+    $first = [System.Windows.Automation.AutomationElement]::FromPoint($centre)
+    for ($hit = $first; $hit; $hit = $walker.GetParent($hit)) {
+        if ([System.Windows.Automation.Automation]::Compare($hit, $Element)) { return [Drawing.Point]::new([int]$centre.X, [int]$centre.Y) }
+    }
+    # CI showed UIA hit-testing every page point to Tauri's resize child (it goes by window rectangles, not the
+    # child's border-only region), while real clicks reach the page. Only then, and only for a point clear of the
+    # resize border inside the window, is the pointer click allowed; anything else still counts as covered.
+    $frame = $script:window.Current.BoundingRectangle
+    $inside = $centre.X -ge $frame.Left + 8 -and $centre.X -le $frame.Right - 8 -and $centre.Y -ge $frame.Top + 8 -and $centre.Y -le $frame.Bottom - 8
+    if ($first -and $first.Current.Name -eq 'TAURI_DRAG_RESIZE_WINDOW' -and $inside) {
+        Write-Host "Hit test reached the resize child; clicking the visible centre of $($Element.Current.Name)"
+        return [Drawing.Point]::new([int]$centre.X, [int]$centre.Y)
+    }
+    $hitName = if ($first) { "$($first.Current.Name) ($($first.Current.ControlType.ProgrammaticName))" } else { 'nothing' }
+    throw "Native control is covered at its visible centre: $($Element.Current.Name); hit $hitName"
+}
 function Press($Element) {
     $pattern = $null
     if ($Element -isnot [Drawing.Point] -and $Element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) { $pattern.Invoke(); return }
-    $point = if ($Element -is [Drawing.Point]) { $Element } else { $Element.GetClickablePoint() }
+    # Chromium exposes a <summary> disclosure through ExpandCollapse and a radio through SelectionItem, not Invoke.
+    # Use those semantic actions rather than a pointer click, whose hit test the window's resize child can intercept.
+    if ($Element -isnot [Drawing.Point] -and $Element.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) {
+        if ($pattern.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed) { $pattern.Expand() } else { $pattern.Collapse() }
+        return
+    }
+    if ($Element -isnot [Drawing.Point] -and $Element.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) { $pattern.Select(); return }
+    $point = if ($Element -is [Drawing.Point]) { $Element } else { Get-ClickPoint $Element }
     [NativeWalk]::SetCursorPos([int]$point.X, [int]$point.Y) | Out-Null
     [NativeWalk]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
     [NativeWalk]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
@@ -133,9 +168,16 @@ function Capture([string]$Name, [bool]$Menu = $false) {
         $graphics.CopyFromScreen([int]$r.X, [int]$r.Y, 0, 0, $bitmap.Size)
         $bitmap.Save((Join-Path $script:themeOutput "$Name.png"), [Drawing.Imaging.ImageFormat]::Png)
         if (!$Menu) {
-            # The maximized frame can extend below the display; sample the visible
-            # window interior, not the themed taskbar or off-screen padding.
-            $colour = $bitmap.GetPixel($bitmap.Width - 30, [int]($bitmap.Height / 2))
+            # Sample the page, not the sidebar or title bar. It starts 8px right of the sidebar's buttons and under the
+            # 44px title bar, which ends 22px below the centre of its sidebar toggle; its content starts 16-30px in and
+            # art.css keeps its top-left corner solid paper, so this pixel is bare page colour.
+            # It is near the top, clear of the taskbar where the maximized frame extends below the display.
+            $nav = Find-Control $script:window 'Clusters' $button
+            $toggle = Find-Control $script:window 'Collapse sidebar' $button
+            if (!$toggle) { $toggle = Find-Control $script:window 'Expand sidebar' $button }
+            if (!$nav -or !$toggle) { throw 'Cannot locate the native sidebar beside the page' }
+            $pageTop = $toggle.Current.BoundingRectangle.Top + $toggle.Current.BoundingRectangle.Height / 2 + 22
+            $colour = $bitmap.GetPixel([int]($nav.Current.BoundingRectangle.Right + 16 - $r.X), [int]($pageTop + 20 - $r.Y))
             $expected = if ($script:theme -eq 'dark') { @(9, 9, 10) } else { @(255, 255, 255) }
             $actual = @($colour.R, $colour.G, $colour.B)
             for ($channel = 0; $channel -lt 3; $channel++) {
@@ -239,14 +281,6 @@ function Find-ReadyClusters {
         [NativeWalk]::SetForegroundWindow($script:hwnd) | Out-Null
     }
     Find-Control $script:window 'Clusters' $button
-}
-function Find-StartupControl {
-    $clusters = Find-ReadyClusters
-    if (!$script:window) { return }
-    $example = Find-Control $script:window 'See an example first' $button
-    if ($example -and $example.Current.IsEnabled) { return $example }
-    $setUp = Find-Action $script:window 'Set up'
-    if ($clusters -and $setUp) { return $clusters }
 }
 function Find-TrayPoint($Root, [string]$Label) {
     $all = @($Root.FindAll($children, [System.Windows.Automation.Condition]::TrueCondition))
@@ -377,21 +411,20 @@ try {
         Broadcast-Theme
         Start-Bridge
         $script:originalPid = $script:app.Id
-        Write-StartupEvent 'startup-control-wait-begin'
+        Write-StartupEvent 'clusters-wait-begin'
         try {
-            $startup = Wait-For 'Job start or settled Places missing' { Find-StartupControl } 600
-            Write-StartupEvent 'startup-control-found'
+            $clusters = Wait-For 'Clusters button missing' { Find-ReadyClusters } 600
+            Write-StartupEvent 'clusters-found'
         } catch {
-            Write-StartupEvent 'startup-control-wait-failed'
+            Write-StartupEvent 'clusters-wait-failed'
             throw
         }
-        if ($startup.Current.Name -eq 'See an example first') {
-            Press $startup
-            $clusters = Wait-For 'Clusters button missing after example' { Find-ReadyClusters }
-        } else { $clusters = $startup }
         Press $clusters
         Save-BrowserDiagnostics 'loaded'
         # The dark walk reuses the light walk's profile, so the welcome may already be dismissed.
+        Wait-For 'Welcome or Places did not appear' { (Find-Control $script:window 'Start with an example' $button) -or (Find-Action $script:window 'Set up') } | Out-Null
+        $start = Find-Control $script:window 'Start with an example' $button
+        if ($start) { Press $start }
         # Places owns the local entry: this computer's Set up action beside an empty cluster list.
         $setUp = Wait-For 'Set up action missing on Places' { $control = Find-Action $script:window 'Set up'; if ($control -and $control.Current.IsEnabled -and ((Get-UiNames $script:window) -match 'No other clusters added yet')) { $control } }
         Capture 'places-empty'
@@ -550,10 +583,15 @@ assertions: []
         if ((@(Get-ChildItem -Force $repo | Sort-Object Name | ForEach-Object Name) -join ',') -cne '.git,web-reader') { throw 'Creation added unexpected repo-root files or markers' }
         Capture 'new-agent-repo-created'
         # The next theme reuses this profile. Native list() puts the original sample first.
-        $selector = Find-Control $script:window 'Agent' ([System.Windows.Automation.ControlType]::ComboBox)
-        Press $selector
-        [System.Windows.Forms.SendKeys]::SendWait('{HOME}{ENTER}')
-        Wait-For 'Original sample selection was not restored' { Find-Control $script:window 'Saved on this computer with local Git history. Nothing is uploaded.' $null } | Out-Null
+        # The keys reach the picker only once it is open, so a press that opened it late is made again.
+        $restored = $null
+        foreach ($attempt in 1..3) {
+            $selector = Find-Control $script:window 'Agent' ([System.Windows.Automation.ControlType]::ComboBox)
+            Press $selector
+            Start-Sleep -Milliseconds 300
+            [System.Windows.Forms.SendKeys]::SendWait('{HOME}{ENTER}')
+            try { $restored = Wait-For 'Original sample selection was not restored' { Find-Control $script:window 'Saved on this computer with local Git history. Nothing is uploaded.' $null }; break } catch { if ($attempt -eq 3) { throw } }
+        }
         $commands = Tray-Menu
         Capture 'menu-stop' $true
         Press $commands[1]; Wait-Exit
