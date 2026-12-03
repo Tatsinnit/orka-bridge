@@ -56,6 +56,8 @@ assert.ok(chatStatus, 'bounded Chat snapshot producer is missing');
 for (const name of ['chat-pending', 'chat-running', 'chat-answer', 'chat-session-null', 'chat-session-answer']) {
   const snapshot = Function('name', 'documentId', chatStatus)(name, 'fixture-document');
   const turn = snapshot.versions[0].turns[0];
+  // The renderer's validator needs every native snapshot key, including a cluster's refusal and kept notice.
+  assert.equal(snapshot.denied, null, name); assert.equal(snapshot.keptOnCluster, false, name); assert.equal(snapshot.readOnly, false, name);
   const confirming = name.startsWith('chat-session-');
   assert.equal(snapshot.state, confirming ? 'waitingForSession' : name === 'chat-answer' ? 'ready' : 'working', name);
   assert.equal(turn.phase, confirming || name === 'chat-answer' ? 'Succeeded' : name === 'chat-pending' ? 'Pending' : 'Running', name);
@@ -63,6 +65,8 @@ for (const name of ['chat-pending', 'chat-running', 'chat-answer', 'chat-session
   assert.equal(turn.contextRetained, name === 'chat-answer', name);
   assert.equal(snapshot.busy, name !== 'chat-answer', name);
   assert.equal(snapshot.canSend, name === 'chat-answer', name);
+  assert.ok(Number.isSafeInteger(turn.startedAt) && turn.startedAt > 0, `${name} needs a start time`);
+  assert.equal(turn.finishedAt === null, ['chat-pending', 'chat-running'].includes(name), `${name} finishes only once settled`);
 }
 for (const name of ['chat-answer', 'chat-long']) {
   const snapshot = Function('name', 'documentId', chatStatus)(name, 'fixture-document');

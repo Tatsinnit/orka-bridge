@@ -9,6 +9,10 @@ pub mod agents;
 pub mod catalog;
 #[path = "../../../app/src-tauri/src/chat.rs"]
 pub mod chat;
+#[path = "../../../app/src-tauri/src/chat_cluster.rs"]
+pub mod chat_cluster;
+#[path = "../../../app/src-tauri/tests/native_chat_cluster.rs"]
+mod cluster_tests;
 #[cfg(debug_assertions)]
 #[path = "../../../app/src-tauri/src/dev_image.rs"]
 pub mod dev_image;
@@ -26,6 +30,8 @@ pub mod local_vm;
 pub mod overview;
 #[path = "../../../app/src-tauri/src/pair_source.rs"]
 pub mod pair_source;
+#[path = "../../../app/src-tauri/tests/native_chat_places.rs"]
+mod place_tests;
 #[path = "../../../app/src-tauri/src/runtime/mod.rs"]
 pub mod runtime;
 #[path = "../../../app/src-tauri/src/setup.rs"]

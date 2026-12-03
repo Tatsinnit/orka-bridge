@@ -171,6 +171,42 @@ adopting or duplicating the Agent; Bridge does not erase pending work. There is
 no automatic re-enrolment. A legacy remembered place remains stale and separate
 from a newly confirmed place until explicitly forgotten.
 
+### Conversations on a cluster
+
+Chat runs on the selected cluster once it is connected in
+this run and an AI connection is chosen for it. Each conversation creates, in the
+watched namespace, one `bridge-chat-agent-*` Agent on
+that AI connection, one `bridge-chat-task-*` Task of
+`type: ai` per message, and one `bridge-chat-*` Session. As
+with Send, Bridge recognises its own resources by these generated names and the
+UID each create acknowledged; it adds no labels. Through Orka it calls:
+
+| Request | Permission |
+|---|---|
+| `POST agents`, `GET agents/{name}` | `create`, `get` agents |
+| `POST tasks`, `GET tasks/{name}`, `/result`, `/events` | `create`, `get` tasks |
+| `GET sessions/{name}` | `get sessions` |
+| `DELETE tasks/{name}` (Stop, and replacing a conversation) | `delete tasks` |
+| `DELETE sessions/{name}`, `DELETE agents/{name}` (replacing a conversation) | `delete` sessions, agents |
+
+The creator role grants all of these. Send's run cancellation uses
+`update tasks/cancel`, which the creator role does not grant; conversations do
+not use it. A refused request names the permission it needed. A refused delete
+leaves the earlier conversation's resources on the cluster, and Bridge says so
+once. Quitting Bridge deletes nothing: the last conversation's Agent, Tasks and
+Session stay in the namespace.
+
+Each place keeps its own conversation for Chat:
+this computer has one, and each cluster has one by its remembered place.
+Switching the selected place shows that place's conversation, or an empty one,
+and never continues or confirms another place's turns; nothing is deleted on a
+switch. A turn on a place that is no longer selected keeps running, and Stop
+reaches it when you return. A cluster conversation started on another AI
+connection is shown read-only until New conversation. Bridge keeps up to eight
+conversations while it is open; beyond that it drops the least recently used
+idle one, and a dropped cluster conversation's resources are deleted, or kept
+and said, exactly as New conversation would.
+
 ### Observer
 
 An observer can read Agents, Tasks and Sessions in each explicitly enrolled

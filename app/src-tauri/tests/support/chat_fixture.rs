@@ -30,6 +30,12 @@ pub struct Guest {
     pub wrong_events: bool,
     pub bad_cursor: bool,
     pub event_total: u64,
+    /// Events served per page; one by default, so a stream is deliberately paginated.
+    pub events_per_page: u64,
+    /// Overrides the reported latest cursor, for a stream claiming more than it serves.
+    pub latest_seq: Option<u64>,
+    /// The tool name every event carries.
+    pub tool_name: Option<String>,
     pub fail_events: bool,
     pub fail_result: bool,
     pub no_result: bool,
@@ -59,6 +65,9 @@ impl Guest {
             wrong_events: false,
             bad_cursor: false,
             event_total: 2,
+            events_per_page: 1,
+            latest_seq: None,
+            tool_name: None,
             fail_events: false,
             fail_result: false,
             no_result: false,
@@ -159,19 +168,18 @@ impl Guest {
             let agent = self.objects[&format!("tasks/{name}")]["spec"]["agentRef"]["name"].clone();
             let after = r.after.unwrap();
             // Deliberately paginated: the latest cursor is ahead of the first page.
-            let events = if after < self.event_total {
-                vec![
+            let tool = self.tool_name.clone().unwrap_or_else(|| "web_fetch".into());
+            let events = (after..self.event_total.min(after + self.events_per_page))
+                .map(|at| {
                     json!({"namespace":"orka-system","streamType":"task","streamID":name,
-                "seq":if self.bad_cursor {after} else {after+1},"type":if after==0 {"ToolCallStarted"} else {"ToolCallCompleted"},
-                "taskName":name,"agentName":agent,"toolName":"web_fetch","toolCallID":"call-1"}),
-                ]
-            } else {
-                vec![]
-            };
+                "seq":if self.bad_cursor {at} else {at+1},"type":if at==0 {"ToolCallStarted"} else {"ToolCallCompleted"},
+                "taskName":name,"agentName":agent,"toolName":tool,"toolCallID":"call-1"})
+                })
+                .collect::<Vec<_>>();
             return (
                 200,
                 json!({"namespace":"orka-system","streamType":"task","streamID":if self.wrong_events {"foreign"} else {name},
-                "afterSeq":after,"latestSeq":self.event_total,"events":events}),
+                "afterSeq":after,"latestSeq":self.latest_seq.unwrap_or(self.event_total),"events":events}),
             );
         }
         if r.path.ends_with("/result") {

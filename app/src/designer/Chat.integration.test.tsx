@@ -7,7 +7,7 @@ import Example from './Example';
 const id = '9b2b93c4-375c-4815-9717-39852a96e411';
 const source = '---\nname: reader\nmodel: listed\nkmx:\n  schemaVersion: 1\n  runtime: orka\n  soul: {inline: old, digest: sha256:old}\n  tools: []\n---\nRead a page.\n';
 const pair = { documentId: id, name: 'reader', agent: source, tests: 'Tests stay separate' };
-const idle = { documentId: id, state: 'ready', busy: false, canSend: true, versions: [], error: null };
+const idle = { documentId: id, state: 'ready', busy: false, canSend: true, versions: [], error: null, denied: null, keptOnCluster: false, readOnly: false };
 let sent: { documentId: string; message: string; saved: string }[];
 function native(save?: (content: string) => unknown) {
   sent = []; let saved = source; vi.stubGlobal('isTauri', true);

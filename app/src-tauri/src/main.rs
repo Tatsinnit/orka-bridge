@@ -540,48 +540,100 @@ async fn job_run_start(
     .map_err(|_| "The job could not be started.")?
 }
 
+type Clusters<'a> = tauri::State<'a, bridge_engine::clusters::commands::ClusterSession>;
+/// The selected place for one command: the local workspace, or the cluster named by the
+/// renderer's opaque ids for a target and AI connection already confirmed in this run.
+fn chat_channel(
+    vm: &Arc<LocalVm>,
+    clusters: &bridge_engine::clusters::commands::ClusterSession,
+    target_id: Option<String>,
+    provider_id: Option<String>,
+) -> Result<bridge_engine::chat::Channel, ChatError> {
+    match (target_id, provider_id) {
+        (None, None) => Ok(bridge_engine::chat::Channel::Local(vm.clone())),
+        (Some(target), Some(provider)) => {
+            bridge_engine::clusters::chat::channel(clusters, &target, &provider)
+                .map(bridge_engine::chat::Channel::Cluster)
+        }
+        _ => Err(ChatError::Model),
+    }
+}
+/// The selected place's conversation, or an empty one saying why that place can't be read.
+fn chat_status(
+    owner: &ChatOwner,
+    id: DocumentId,
+    channel: Result<bridge_engine::chat::Channel, ChatError>,
+) -> ChatSnapshot {
+    match channel {
+        Ok(channel) => owner.status_on(id, &channel),
+        Err(error) => ChatOwner::unavailable(id, error),
+    }
+}
 #[tauri::command]
 fn agent_chat_status(
     document_id: DocumentId,
+    target_id: Option<String>,
+    provider_id: Option<String>,
     state: tauri::State<'_, Arc<ChatOwner>>,
+    vm: tauri::State<'_, Arc<LocalVm>>,
+    clusters: Clusters<'_>,
 ) -> ChatSnapshot {
-    state.status(document_id)
+    let channel = chat_channel(vm.inner(), clusters.inner(), target_id, provider_id);
+    chat_status(&state, document_id, channel)
 }
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn agent_chat_send(
     document_id: DocumentId,
     message: String,
+    target_id: Option<String>,
+    provider_id: Option<String>,
     agents: tauri::State<'_, Arc<Agents>>,
     state: tauri::State<'_, Arc<ChatOwner>>,
     vm: tauri::State<'_, Arc<LocalVm>>,
+    clusters: Clusters<'_>,
 ) -> Result<ChatSnapshot, ChatError> {
+    let channel = chat_channel(vm.inner(), clusters.inner(), target_id, provider_id)?;
     let folder = document_folder(agents.inner().clone(), document_id)
         .await
         .map_err(|_| ChatError::Source)?;
-    state.send(vm.inner().clone(), folder, message)
+    state.send_on(channel, folder, message)
 }
 #[tauri::command]
 fn agent_chat_reconnect(
     document_id: DocumentId,
+    target_id: Option<String>,
+    provider_id: Option<String>,
     state: tauri::State<'_, Arc<ChatOwner>>,
     vm: tauri::State<'_, Arc<LocalVm>>,
+    clusters: Clusters<'_>,
 ) -> Result<ChatSnapshot, ChatError> {
-    state.reconnect(vm.inner().clone(), document_id)
+    let channel = chat_channel(vm.inner(), clusters.inner(), target_id, provider_id)?;
+    state.reconnect_on(channel, document_id)
 }
 #[tauri::command]
 fn agent_chat_stop(
     document_id: DocumentId,
+    target_id: Option<String>,
+    provider_id: Option<String>,
     state: tauri::State<'_, Arc<ChatOwner>>,
     vm: tauri::State<'_, Arc<LocalVm>>,
+    clusters: Clusters<'_>,
 ) -> Result<ChatSnapshot, ChatError> {
-    state.stop(vm.inner().clone(), document_id)
+    let channel = chat_channel(vm.inner(), clusters.inner(), target_id, provider_id)?;
+    state.stop_on(channel, document_id)
 }
 #[tauri::command]
 fn agent_chat_new(
     document_id: DocumentId,
+    target_id: Option<String>,
+    provider_id: Option<String>,
     state: tauri::State<'_, Arc<ChatOwner>>,
+    vm: tauri::State<'_, Arc<LocalVm>>,
+    clusters: Clusters<'_>,
 ) -> Result<ChatSnapshot, ChatError> {
-    state.new_conversation(document_id)
+    let channel = chat_channel(vm.inner(), clusters.inner(), target_id, provider_id)?;
+    state.new_conversation_on(&channel, document_id)
 }
 
 #[tauri::command]
@@ -630,8 +682,12 @@ async fn cluster_select(
 async fn cluster_forget(
     key: String,
     state: tauri::State<'_, bridge_engine::clusters::commands::ClusterSession>,
+    chat: tauri::State<'_, Arc<ChatOwner>>,
 ) -> Result<(), &'static str> {
-    state.forget(&key).await
+    state.forget(&key).await?;
+    // Its conversations go too, so none keeps the forgotten access.
+    chat.forget_place(&key);
+    Ok(())
 }
 /// Native-selected only: the renderer never supplies a path, image URL,
 /// source identity or restore/removal target beyond an opaque transaction id.
