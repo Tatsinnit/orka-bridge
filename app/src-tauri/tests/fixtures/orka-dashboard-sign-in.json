@@ -1,0 +1,95 @@
+{
+  "orkaSource": "3cb1f0df36705af9ff81cb8b4e8a0f8d36ee6eea",
+  "note": "Excerpts of Orka at the pinned source commit that Bridge's dashboard sign-in relies on. Re-record when the pin moves: git -C <orka> show <commit>:<path>.",
+  "files": [
+    {
+      "path": "ui/src/lib/login-return.ts",
+      "blob": "00c155e748a397fbbdecbe2236bd4e1a916f3a0f",
+      "relies": "The sign-in fragment is captured and removed from the address and history before the router reads the URL.",
+      "lines": "37-52",
+      "excerpt": [
+        "const hashTokenPrefix = '#token='",
+        "let pendingHashToken: string | null = null",
+        "",
+        "/**",
+        " * Takes a `#token=...` sign-in fragment (from `orka dashboard` or a deep link)",
+        " * out of the address bar and holds it in memory. Runs once at app start,",
+        " * before the router reads the URL, so the root redirect and the login page",
+        " * never race over the fragment and the token never lands in history.",
+        " */",
+        "export function captureHashToken() {",
+        "  const { hash, pathname, search } = window.location",
+        "  if (!hash.startsWith(hashTokenPrefix)) return",
+        "  window.history.replaceState(window.history.state, '', pathname + search)",
+        "  const token = hash.slice(hashTokenPrefix.length)",
+        "  if (token) pendingHashToken = token",
+        "}"
+      ]
+    },
+    {
+      "path": "ui/src/app.tsx",
+      "blob": "143980cd0d37405d02e0086a6788d9a5226b3ea7",
+      "relies": "captureHashToken runs at app start, before the router is created.",
+      "lines": "46-52",
+      "excerpt": [
+        "// Before the router reads the URL: see captureHashToken.",
+        "captureHashToken()",
+        "",
+        "// Unknown addresses render inside the root layout's Outlet. The demo is served",
+        "// from a static host that cannot fall back to index.html for deep links, so it",
+        "// keeps the route in the URL fragment instead.",
+        "const router = createRouter({"
+      ]
+    },
+    {
+      "path": "ui/src/routes/login.tsx",
+      "blob": "ba854516c46c2089273ddda6bc04850735d43dec",
+      "relies": "The login page validates the captured token with GET /api/v1/auth/validate before storing it.",
+      "lines": "22-33",
+      "excerpt": [
+        "",
+        "  // Sign in with the #token=... fragment from `orka dashboard` or a deep link.",
+        "  // captureHashToken took it out of the address bar at app start.",
+        "  useEffect(() => {",
+        "    const t = takeHashToken()",
+        "    if (!t) return",
+        "    setIsValidating(true)",
+        "    fetch('/api/v1/auth/validate', {",
+        "      headers: { 'Authorization': `Bearer ${t}` },",
+        "    }).then(res => {",
+        "      if (res.ok) {",
+        "        setToken(t)"
+      ]
+    },
+    {
+      "path": "cmd/cli/dashboard.go",
+      "blob": "fcc3f8b10c7ddd1d0f756d60af1cbc996aba7099",
+      "relies": "Orka probes /login: a 404 means the dashboard is off; `orka dashboard` opens /login#token=.",
+      "lines": "29-41",
+      "excerpt": [
+        "func dashboardAbsent(server string) bool {",
+        "\tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)",
+        "\tdefer cancel()",
+        "\treq, err := http.NewRequestWithContext(ctx, http.MethodGet, server+\"/login\", nil)",
+        "\tif err != nil {",
+        "\t\treturn false",
+        "\t}",
+        "\tresp, err := dashboardProbeClient.Do(req)",
+        "\tif err != nil {",
+        "\t\treturn false",
+        "\t}",
+        "\tdefer resp.Body.Close() //nolint:errcheck",
+        "\treturn resp.StatusCode == http.StatusNotFound"
+      ]
+    },
+    {
+      "path": "cmd/cli/dashboard.go#url",
+      "blob": "fcc3f8b10c7ddd1d0f756d60af1cbc996aba7099",
+      "relies": "The CLI's own sign-in URL shape.",
+      "lines": "90-90",
+      "excerpt": [
+        "\t\t\tdashboardURL := fmt.Sprintf(\"%s/login#token=%s\", server, token)"
+      ]
+    }
+  ]
+}

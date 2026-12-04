@@ -95,6 +95,9 @@ pub fn stop(app: &tauri::AppHandle) {
     if !shutdown.request(&vm, &app.state::<EngineState>()) {
         return;
     }
+    // Dashboard windows and their proxies end with Bridge, before cleanup is joined.
+    app.state::<Arc<crate::dashboard_window::Dashboards>>()
+        .close_all(app);
     let send = app.state::<Arc<SendOwner>>().inner().clone();
     let clusters = app
         .state::<bridge_engine::clusters::commands::ClusterSession>()

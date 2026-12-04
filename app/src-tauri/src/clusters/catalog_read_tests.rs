@@ -59,6 +59,7 @@ fn access(read: Arc<Read>) -> RemoteAccess {
             name: "selected".into(),
             ready: true,
         }],
+        account: None,
     }
 }
 #[tokio::test]

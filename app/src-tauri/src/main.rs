@@ -13,6 +13,7 @@ use bridge_engine::shutdown::TerminalShutdown;
 use std::sync::Arc;
 use tauri::Manager;
 
+mod dashboard_window;
 include!("../app_commands.rs");
 
 macro_rules! app_handler {
@@ -788,6 +789,16 @@ fn navigator_new(
         .map(|chat| state.snapshot(&channel, chat))
 }
 
+/// Opens Orka's dashboard for the place in use in its own window, signed in, or says why not.
+#[tauri::command]
+async fn dashboard_open(
+    key: String,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, bridge_engine::clusters::commands::ClusterSession>,
+    dashboards: tauri::State<'_, Arc<dashboard_window::Dashboards>>,
+) -> Result<dashboard_window::DashboardReply, ()> {
+    Ok(dashboard_window::open(&app, &state, &dashboards, &key).await)
+}
 #[tauri::command]
 fn cluster_places(
     state: tauri::State<'_, bridge_engine::clusters::commands::ClusterSession>,
@@ -1135,6 +1146,7 @@ fn main() {
         })
         .manage(shutdown.clone())
         .manage(RepoPicker::default())
+        .manage(Arc::new(dashboard_window::Dashboards::default()))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             lifecycle::show(app)

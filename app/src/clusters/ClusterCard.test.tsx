@@ -48,7 +48,7 @@ test('cluster actions keep Done and Open in the footer and maintenance in detail
   const row = openAgent.parentElement!;
   expect(screen.queryByRole('button', { name: 'Check access again' })).toBeNull();
   expect(row.querySelectorAll('.button-primary')).toHaveLength(1);
-  expect(row.querySelectorAll('.button-secondary')).toHaveLength(1);
+  expect([...row.querySelectorAll('.button-secondary')].map(b => b.textContent)).toEqual(['Open your agent', 'Open dashboard']);
   await user.click(screen.getByRole('button', { name: 'Show details' }));
   for (const name of ['Check access again', 'Reload kubeconfig', 'Change context']) {
     expect(screen.getByRole('button', { name }).closest('#cluster-details')).toBeTruthy();

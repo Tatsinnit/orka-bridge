@@ -969,6 +969,8 @@ async function commandReply(command: string, args?: Record<string, unknown>): Pr
     case 'send_history': return [];
     case 'send_status': return { documentId: documentId(args), view: null, busy: null };
     case 'quit_bridge': document.body.textContent = 'Bridge quit.'; return null;
+    // The preview opens no window; it answers as a cluster that serves the dashboard does.
+    case 'dashboard_open': await wait(0.5); return { outcome: 'opened' };
     default:
       if (command.startsWith('plugin:window|')) return command === 'plugin:window|is_maximized' ? false : null;
       throw `preview: ${command} is not scripted`;

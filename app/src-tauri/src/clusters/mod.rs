@@ -7,6 +7,7 @@ mod credentials;
 mod tests;
 pub use credentials::{Credential, ResolvedCreator};
 pub mod commands;
+pub mod dashboard;
 mod destination;
 mod forward;
 pub(crate) use destination::valid_identity;

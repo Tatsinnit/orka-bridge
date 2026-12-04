@@ -472,6 +472,72 @@ impl Drop for Drivers {
         self.abort();
     }
 }
+/// One HTTP/1 stream to the validated Orka Pod, never a host listener. The returned drivers own
+/// the forward: dropping them aborts it, so cancellation never detaches a stream.
+async fn handshake<B>(
+    creator: &Client,
+    binding: &TargetBinding,
+    deadline: Instant,
+) -> Result<(ForwardPeer, http1::SendRequest<B>, Drivers), ErrorKind>
+where
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    timeout_at(deadline, async {
+        let selected = peer::select(creator, binding).await?;
+        peer::validate(creator, binding, &selected).await?;
+        let peer = &selected.peer;
+        // Kubernetes forwards by name without a UID precondition. These
+        // bracketing checks bound races; metadata is not stream attestation.
+        let forward = Api::<Pod>::namespaced(creator.clone(), &peer.pod_namespace)
+            .portforward(&peer.pod_name, &[peer.port])
+            .await
+            .map_err(kube_error)?;
+        let mut drivers = Drivers {
+            forward: Some(forward),
+            http: None,
+        };
+        // Own the forward before the post-upgrade API awaits: rejection,
+        // deadline and cancellation must all abort its driver, without HTTP.
+        peer::validate(creator, binding, &selected).await?;
+        let forward = drivers.forward.as_mut().unwrap();
+        let stream = forward.take_stream(peer.port).ok_or(ErrorKind::Transport)?;
+        let error = forward.take_error(peer.port).ok_or(ErrorKind::Transport)?;
+        let (sender, connection) = http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|_| ErrorKind::Transport)?;
+        drivers.http = Some(tokio::spawn(async move {
+            // Error-channel resolution invalidates the port; never export its message.
+            tokio::select! { _ = connection => {}, _ = error => {} }
+        }));
+        Ok((selected.peer, sender, drivers))
+    })
+    .await
+    .map_err(|_| ErrorKind::Deadline)?
+}
+
+/// The dashboard window's upstream: one fresh, validated Pod stream per browser connection. It
+/// carries the page's own requests as they are; nothing here adds a credential.
+pub(super) struct PodDashboard {
+    pub creator: Client,
+    pub binding: TargetBinding,
+}
+impl super::dashboard::Upstream for PodDashboard {
+    fn open(&self) -> super::dashboard::OpenFuture<'_> {
+        Box::pin(async move {
+            let deadline = Instant::now() + REQUEST_TIMEOUT;
+            let (_, sender, drivers) = handshake(&self.creator, &self.binding, deadline)
+                .await
+                .map_err(|_| ())?;
+            Ok(super::dashboard::Link {
+                sender,
+                guard: Box::new(drivers),
+            })
+        })
+    }
+}
+
 struct Connection {
     peer: ForwardPeer,
     sender: AsyncMutex<Option<http1::SendRequest<Full<Bytes>>>>,
@@ -485,43 +551,14 @@ impl Connection {
         binding: &TargetBinding,
         deadline: Instant,
     ) -> Result<Self, ErrorKind> {
-        timeout_at(deadline, async {
-            let selected = peer::select(creator, binding).await?;
-            peer::validate(creator, binding, &selected).await?;
-            let peer = &selected.peer;
-            // Kubernetes forwards by name without a UID precondition. These
-            // bracketing checks bound races; metadata is not stream attestation.
-            let forward = Api::<Pod>::namespaced(creator.clone(), &peer.pod_namespace)
-                .portforward(&peer.pod_name, &[peer.port])
-                .await
-                .map_err(kube_error)?;
-            let mut drivers = Drivers {
-                forward: Some(forward),
-                http: None,
-            };
-            // Own the forward before the post-upgrade API awaits: rejection,
-            // deadline and cancellation must all abort its driver, without HTTP.
-            peer::validate(creator, binding, &selected).await?;
-            let forward = drivers.forward.as_mut().unwrap();
-            let stream = forward.take_stream(peer.port).ok_or(ErrorKind::Transport)?;
-            let error = forward.take_error(peer.port).ok_or(ErrorKind::Transport)?;
-            let (sender, connection) = http1::handshake(TokioIo::new(stream))
-                .await
-                .map_err(|_| ErrorKind::Transport)?;
-            drivers.http = Some(tokio::spawn(async move {
-                // Error-channel resolution invalidates the port; never export its message.
-                tokio::select! { _ = connection => {}, _ = error => {} }
-            }));
-            Ok(Self {
-                peer: selected.peer,
-                sender: AsyncMutex::new(Some(sender)),
-                drivers: Mutex::new(drivers),
-                closing: AsyncMutex::new(None),
-                closed: AtomicBool::new(false),
-            })
+        let (peer, sender, drivers) = handshake(creator, binding, deadline).await?;
+        Ok(Self {
+            peer,
+            sender: AsyncMutex::new(Some(sender)),
+            drivers: Mutex::new(drivers),
+            closing: AsyncMutex::new(None),
+            closed: AtomicBool::new(false),
         })
-        .await
-        .map_err(|_| ErrorKind::Deadline)?
     }
     async fn close(&self) {
         let mut closing = self.closing.lock().await;

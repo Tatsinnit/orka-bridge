@@ -32,6 +32,7 @@ fn confirmed() -> Arc<RemoteAccess> {
             name: "never-persist-provider".into(),
             ready: true,
         }],
+        account: None,
     })
 }
 #[tokio::test]

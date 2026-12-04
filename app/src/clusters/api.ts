@@ -78,3 +78,15 @@ export const discover = (contextId: string) => call('cluster_discover', { contex
 export const connectCluster = (targetId: string, saName: string | null) => call('cluster_use', { targetId, saName }, (v): v is AccessView => object(v) && keys(v, ['status', 'providers', 'failure'])
   && statuses.includes(v.status as AccessStatus) && list(v.providers, provider) && (v.status === 'connected' ? v.providers.length > 0 : v.providers.length === 0)
   && (v.status === 'connected' || v.status === 'needServiceAccount' ? v.failure === null : failure(v.failure)), 'orkaConnection');
+// Opens Orka's dashboard for the place in use in a Bridge window, signed in. The reply says only
+// what happened; the token and the window's address stay native.
+export const dashboardOutcomes = ['opened', 'dashboardOff', 'needsServiceAccount', 'notConnected', 'failed'] as const;
+export type DashboardOutcome = typeof dashboardOutcomes[number];
+export async function openDashboard(key: string): Promise<DashboardOutcome> {
+  if (!isTauri()) return 'failed';
+  try {
+    const value: unknown = await invoke('dashboard_open', { key });
+    if (object(value) && keys(value, ['outcome']) && dashboardOutcomes.includes(value.outcome as DashboardOutcome)) return value.outcome as DashboardOutcome;
+  } catch { /* A refused or failed open is reported as failed; native detail is never shown. */ }
+  return 'failed';
+}

@@ -63,6 +63,8 @@ pub struct RemoteAccess {
     pub(super) binding: TargetBinding,
     orka: Arc<dyn OrkaRead>,
     providers: Vec<ProviderView>,
+    /// Mints for the one ServiceAccount the person confirmed; absent for a kubeconfig credential.
+    pub(super) account: Option<Arc<AccountMint>>,
 }
 impl ClusterClient {
     pub fn new(kubeconfig: Kubeconfig, orka: Arc<dyn OrkaRead>) -> Self {
@@ -330,6 +332,7 @@ impl ClusterClient {
             binding,
             orka: self.orka.clone(),
             providers: Vec::new(),
+            account: None,
         };
         self.check_binding(&access.binding, &access.creator, deadline)
             .await?;
@@ -340,7 +343,12 @@ impl ClusterClient {
         };
         if identity == Identity::NeedAccount {
             let name = sa_name.ok_or(AccessOutcome::NeedServiceAccount)?;
-            let issue = issue_token(&access.creator, &access.binding.watched_namespace, &name);
+            let issue = issue_token(
+                &access.creator,
+                &access.binding.watched_namespace,
+                &name,
+                TOKEN_SECONDS,
+            );
             let minted = within(deadline, Check::ServiceAccount, issue).await?;
             let token = minted.token.clone();
             let whoami =
@@ -354,17 +362,18 @@ impl ClusterClient {
             // Orka still names the same subject. Without one to compare, it simply expires.
             access.bearer = Arc::new(
                 match subject.filter(|_| identity == Identity::TokenReview) {
-                    Some(subject) => Bearer::minted(
-                        minted,
-                        Arc::new(AccountMint {
+                    Some(subject) => {
+                        let account = Arc::new(AccountMint {
                             client: self.clone(),
                             creator: access.creator.clone(),
                             binding: access.binding.clone(),
                             account: name,
                             subject,
                             creator_bearer: access.creator_bearer.clone(),
-                        }),
-                    ),
+                        });
+                        access.account = Some(account.clone());
+                        Bearer::minted(minted, account)
+                    }
                     None => Bearer::fixed(minted.token, Some(minted.expires)),
                 },
             );
@@ -416,6 +425,7 @@ impl RemoteAccess {
                 name: "fixture".into(),
                 ready: true,
             }],
+            account: None,
         }
     }
 }
@@ -815,11 +825,12 @@ async fn issue_token(
     creator: &Client,
     namespace: &str,
     account: &str,
+    seconds: i64,
 ) -> Result<Minted, AccessOutcome> {
     let request = TokenRequest {
         spec: TokenRequestSpec {
             audiences: vec![],
-            expiration_seconds: Some(TOKEN_SECONDS),
+            expiration_seconds: Some(seconds),
             ..Default::default()
         },
         ..Default::default()
@@ -847,7 +858,7 @@ fn instant(time: &k8s_openapi::apimachinery::pkg::apis::meta::v1::Time) -> Insta
 }
 /// Renews a minted ServiceAccount token exactly as Use first confirmed it: the same sign-in,
 /// installation, namespace and account, and the same subject in Orka. Never another account.
-struct AccountMint {
+pub(super) struct AccountMint {
     client: ClusterClient,
     creator: Client,
     binding: TargetBinding,
@@ -857,12 +868,17 @@ struct AccountMint {
 }
 impl AccountMint {
     async fn renew(&self) -> Result<Minted, AccessOutcome> {
+        self.issue(TOKEN_SECONDS).await
+    }
+    /// A new token for this exact account, confirmed as Use confirmed the first: a separate token
+    /// each call, so the dashboard window never shares the access's own bearer.
+    pub(super) async fn issue(&self, seconds: i64) -> Result<Minted, AccessOutcome> {
         let deadline = Instant::now() + OPERATION_LIMIT;
         let namespace = &self.binding.watched_namespace;
         self.client
             .check_binding(&self.binding, &self.creator, deadline)
             .await?;
-        let issue = issue_token(&self.creator, namespace, &self.account);
+        let issue = issue_token(&self.creator, namespace, &self.account, seconds);
         let minted = within(deadline, Check::ServiceAccount, issue).await?;
         let creator = [self.creator_bearer.as_str()];
         let whoami = read_with(

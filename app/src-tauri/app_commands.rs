@@ -59,6 +59,7 @@ macro_rules! with_app_commands {
             workspace_upgrade_cancel,
             workspace_fresh_start,
             cluster_places,
+            dashboard_open,
             cluster_reconnect,
             cluster_select,
             cluster_forget,

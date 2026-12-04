@@ -327,6 +327,7 @@ mod tests {
             app.manage(clusters.clone());
             app.manage(SendOwner::new(Arc::new(AgentFolder::new(None)), clusters));
             app.manage(shutdown.clone());
+            app.manage(Arc::new(crate::dashboard_window::Dashboards::default()));
             // Observe the real event before the production handler; never call stop here.
             app.on_menu_event(move |_, event| {
                 if event.id().as_ref() == "quit" {

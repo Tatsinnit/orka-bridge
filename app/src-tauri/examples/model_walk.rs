@@ -577,6 +577,8 @@ fn main() {
                     // Required since places report lost access; this synthetic place never loses it.
                     "accessLost":false}),
                 "cluster_reconnect" => target.clone(),
+                // The walk opens no dashboard window; a synthetic place answers as one that serves it.
+                "dashboard_open" => json!({"outcome":"opened"}),
                 "cluster_use" => {
                     if account_scene {
                         assert!(matches!(invoke.message.payload(), tauri::ipc::InvokeBody::Json(args)

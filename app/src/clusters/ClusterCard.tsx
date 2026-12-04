@@ -8,6 +8,7 @@ import { clusterDetails, clusterFailureWords, clusterRecovery } from './recovery
 import { Button } from '../components/Button';
 import { StatusIcon } from '../components/DesignSystem';
 import { readPlaces, type Place } from '../overview/api';
+import { DashboardButton, DashboardNotice, useDashboard } from './DashboardAction';
 import './clusters.css';
 
 type Failure = { failure: ClusterFailure; operation: 'Read kubeconfig' | 'Reload kubeconfig' | 'Discover Orka' | 'Use cluster' | 'Reconnect cluster' };
@@ -120,6 +121,7 @@ export default function ClusterCard({ active = true, entry, selection, accessLos
   const connected = access?.status === 'connected';
   // This card shows the place in use, whose access can no longer authenticate: Reconnect confirms it again.
   const lost = connected && accessLost && !!target && selection?.kind === 'cluster' && selection.target?.id === target.id;
+  const dashboard = useDashboard(lost || !connected ? undefined : retained?.key);
   const noContexts = !error && !choices.length && !connected && !targets && (!entry?.remembered || changingContext);
   // A remembered or connected cluster's page names its Orka installation under the title, as the list does.
   const service = target ? `${target.service_namespace}/${target.service_name}` : retained?.service.replace(/\s*\/\s*/g, '/');
@@ -298,6 +300,7 @@ export default function ClusterCard({ active = true, entry, selection, accessLos
         {lost && <Button type="button" kind="primary" size="large" disabled={busy || removing} onClick={() => { void confirm(); }}>Reconnect</Button>}
         {onDone && <Button type="button" kind={lost ? 'secondary' : 'primary'} size="large" disabled={removing} onClick={onDone}>Done</Button>}
         <Button type="button" kind="secondary" size="large" disabled={!providerId || removing} title={!providerId ? 'Choose an AI connection first' : undefined} onClick={onOpenAgent}>Open your agent</Button>
+        {!lost && <DashboardButton dashboard={dashboard} disabled={!retained || removing} />}
       </> : <Button type="button" kind="primary" size="large" disabled={busy || (needsAccount && !account.trim())} onClick={() => { void confirm(); }}>Use this cluster</Button>)}
       {!error && !target && !connected && targets && targets.length > 1 && <Button type="button" kind="primary" size="large" disabled title="Choose an installation first">Use this cluster</Button>}
       {!busy && !error && targets?.length === 0 && (!entry?.remembered || changingContext) && <Button type="button" kind="secondary" size="large" onClick={() => contextField.current?.click()}>Change context</Button>}
@@ -306,6 +309,7 @@ export default function ClusterCard({ active = true, entry, selection, accessLos
       {!busy && !error && !connected && !!targets?.length && (!entry?.remembered || changingContext) && <Button type="button" kind="quiet" onClick={() => contextField.current?.click()}>Change context</Button>}
       {retained && (!connected || error) && <Button ref={removeButton} type="button" kind="quiet" className="cluster-remove" onClick={() => { setConfirmRemoval(true); if (target && !error) setDetails(true); }}>Remove</Button>}
     </div>}
+    {connected && !lost && !error && <DashboardNotice outcome={dashboard.outcome} />}
     {target && !error && <Disclosure summaryRef={detailsButton} label={details ? 'Hide details' : 'Show details'} open={details} controls="cluster-details" onOpenChange={setDetails}>
       {details && <div id="cluster-details"><dl className="cluster-details"><div><dt>Context</dt><dd><code className="code-chip">{target.context_name}</code></dd></div><div><dt>Service</dt><dd><code className="code-chip">{target.service_namespace} / {target.service_name}</code></dd></div><div><dt>Watched namespace</dt><dd><code className="code-chip">{target.watched_namespace}</code></dd></div><div><dt>Orka image</dt><dd>{target.image}</dd></div>
         {access?.providers.map(p => <div key={p.id}><dt>Provider</dt><dd>{p.name} <span className="muted">{p.ready ? 'Ready' : 'Not ready'}</span></dd></div>)}</dl>

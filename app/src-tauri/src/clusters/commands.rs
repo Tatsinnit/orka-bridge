@@ -223,6 +223,19 @@ impl ClusterSession {
     pub(crate) fn selected(&self) -> Option<(TargetId, Arc<RemoteAccess>)> {
         self.4.lock().unwrap().clone()
     }
+    /// The access a dashboard window for place `key` may use: the place in use, still able to
+    /// authenticate. Switching, removing, replacing or losing it ends the window.
+    pub fn dashboard_access(&self, key: &str) -> Option<Arc<RemoteAccess>> {
+        self.4
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, access)| access.clone())
+            .filter(|access| {
+                !access.lost()
+                    && crate::overview_places::Place::new(access.binding().clone()).key == key
+            })
+    }
     pub(crate) fn history_access(&self) -> SendAccess {
         (
             self.4
@@ -632,6 +645,34 @@ mod browsing_tests {
         assert!(owner.places().selected_key.is_none());
         assert!(owner.send_access(&target.0.to_string()).0.is_none());
         assert!(owner.6.connected_access(&key).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_dashboard_keeps_its_access_only_while_the_place_is_in_use_and_authenticates() {
+        let Browsing {
+            _dir: _keep,
+            owner,
+            target,
+            key,
+            ..
+        } = browsing().await;
+        let access = owner.dashboard_access(&key).expect("the place in use");
+        assert!(owner.dashboard_access("another-place").is_none());
+        // Lost access: a credential Bridge cannot renew has expired.
+        let mut lost = RemoteAccess::fixture(access.binding().clone(), Arc::new(PodOrkaRead));
+        lost.bearer = Arc::new(super::super::bearer::Bearer::fixed(
+            "expired".into(),
+            Some(tokio::time::Instant::now()),
+        ));
+        *owner.4.lock().unwrap() = Some((target, Arc::new(lost)));
+        assert!(owner.dashboard_access(&key).is_none());
+        // Switching to another place, or removing this one, ends it too.
+        *owner.4.lock().unwrap() = Some((target, access.clone()));
+        assert!(owner
+            .dashboard_access(&key)
+            .is_some_and(|a| Arc::ptr_eq(&a, &access)));
+        owner.forget(&key).await.unwrap();
+        assert!(owner.dashboard_access(&key).is_none());
     }
 }
 
