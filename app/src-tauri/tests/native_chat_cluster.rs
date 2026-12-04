@@ -265,6 +265,38 @@ async fn refused_cleanup_keeps_resources_and_latches_one_notice() {
     assert!(s.error.is_none() && s.can_send);
 }
 
+// A Task whose delete is refused or unconfirmed may still be executing: its Session and Agent are
+// kept for it, never deleted out from under it.
+#[tokio::test]
+async fn a_task_left_by_cleanup_keeps_its_session_and_agent() {
+    for (deny, fail) in [(true, false), (false, true)] {
+        let (orka, channel) = place().await;
+        let (_home, folder) = folder();
+        let id = folder.document_id();
+        let owner = ChatOwner::new(tokio::runtime::Handle::current());
+        owner
+            .send_on(channel.clone(), folder, "First".into())
+            .unwrap();
+        assert_eq!(settled(&owner, &channel, id).await.state, ChatState::Ready);
+        {
+            let mut o = orka.lock().unwrap();
+            if deny {
+                o.deny.insert("DELETE tasks".into());
+            }
+            if fail {
+                o.fail.insert("DELETE tasks".into());
+            }
+        }
+        owner.new_conversation_on(&channel, id).unwrap();
+        let s = until(&owner, &channel, id, |s| s.kept_on_cluster).await;
+        assert!(s.error.is_none() && s.can_send, "{s:?}");
+        let o = orka.lock().unwrap();
+        let deletes = o.requests("DELETE");
+        assert_eq!(deletes.len(), 1, "deny={deny}: {:?}", o.log);
+        assert!(deletes[0].starts_with("DELETE /api/v1/tasks/bridge-chat-task-"));
+    }
+}
+
 // Any cleanup that isn't confirmed is reported as kept, not only a refusal: a failed delete or
 // read, or no connection at all.
 #[tokio::test]
@@ -460,6 +492,30 @@ async fn an_orka_without_sessions_is_named_and_its_task_deleted() {
     assert_eq!(o.requests("DELETE").len(), 1);
 }
 
+// The same one-off Task found by the read after its create reply was lost is recognized and
+// deleted by its UID, not left unadoptable.
+#[tokio::test]
+async fn a_sessionless_task_whose_create_reply_was_lost_is_named_and_deleted() {
+    let (orka, channel) = place().await;
+    {
+        let mut o = orka.lock().unwrap();
+        o.no_sessions = true;
+        o.lose_reply.insert("POST tasks".into());
+    }
+    let (_home, folder) = folder();
+    let id = folder.document_id();
+    let owner = ChatOwner::new(tokio::runtime::Handle::current());
+    owner
+        .send_on(channel.clone(), folder, "First".into())
+        .unwrap();
+    let s = settled(&owner, &channel, id).await;
+    assert_eq!(s.error, Some(ChatError::SessionsUnsupported), "{s:?}");
+    let o = orka.lock().unwrap();
+    let deletes = o.requests("DELETE");
+    assert_eq!(deletes.len(), 1, "{:?}", o.log);
+    assert!(deletes[0].starts_with("DELETE /api/v1/tasks/bridge-chat-task-"));
+}
+
 // The next message's connection may briefly lose the shared kubeconfig slot to a cleanup.
 #[tokio::test]
 async fn a_briefly_refused_open_is_retried_before_the_message_fails() {
@@ -474,6 +530,50 @@ async fn a_briefly_refused_open_is_retried_before_the_message_fails() {
     let s = settled(&owner, &channel, id).await;
     assert_eq!(s.state, ChatState::Ready, "{s:?}");
     assert!(s.error.is_none());
+}
+
+// The agent source a message runs with is the one saved when it was sent: a save while the
+// cluster connection is still opening changes only the next message.
+#[tokio::test]
+async fn a_save_while_the_connection_opens_does_not_change_the_sent_message() {
+    let (orka, channel) = place().await;
+    orka.lock().unwrap().refuse_opens = 3;
+    let (_home, folder) = folder();
+    let id = folder.document_id();
+    let original = folder.open().unwrap().agent;
+    let owner = ChatOwner::new(tokio::runtime::Handle::current());
+    owner
+        .send_on(channel.clone(), folder.clone(), "First".into())
+        .unwrap();
+    for _ in 0..2000 {
+        if orka.lock().unwrap().refuse_opens < 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(orka.lock().unwrap().refuse_opens < 3, "never began opening");
+    folder
+        .save(format!("{original}\nSaved after the message was sent.\n"))
+        .unwrap();
+    let s = settled(&owner, &channel, id).await;
+    assert_eq!(s.state, ChatState::Ready, "{s:?}");
+    owner
+        .send_on(channel.clone(), folder, "Second".into())
+        .unwrap();
+    assert_eq!(settled(&owner, &channel, id).await.state, ChatState::Ready);
+    let o = orka.lock().unwrap();
+    let agents: Vec<_> = o
+        .bodies
+        .iter()
+        .filter(|b| {
+            b["name"]
+                .as_str()
+                .unwrap()
+                .starts_with("bridge-chat-agent-")
+        })
+        .map(|b| b.to_string().contains("Saved after the message was sent."))
+        .collect();
+    assert_eq!(agents, [false, true], "{:?}", o.log);
 }
 
 // A Stop pressed once the Task was seen finished, while its answer is still read, says it had

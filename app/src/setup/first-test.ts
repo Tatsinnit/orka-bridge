@@ -14,12 +14,13 @@ export function rearmFirstTest() {
   try { localStorage.setItem(preference, 'pending'); } catch { /* No durable claim means no automatic side effect. */ }
 }
 // The fresh workspace whose first test was re-armed, so each replacement re-arms once, including one native finished at launch.
+// With a saved job being set up, the replacement is only recorded: the job, not the bundled sample, is that setup's first run.
 export const freshRearmPreference = 'bridge.firstTest.freshTransaction.v1';
-export function rearmFirstTestForFresh(transaction: string) {
+export function rearmFirstTestForFresh(transaction: string, savedJob = false) {
   try {
     if (localStorage.getItem(freshRearmPreference) === transaction) return false;
     localStorage.setItem(freshRearmPreference, transaction);
-    localStorage.setItem(preference, 'pending');
+    if (!savedJob) localStorage.setItem(preference, 'pending');
     return true;
   } catch { return false; }
 }

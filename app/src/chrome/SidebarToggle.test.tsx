@@ -28,11 +28,11 @@ test('the title bar button folds the sidebar to a rail and back, and the choice 
   const { unmount } = render(<App />);
   const toggle = screen.getByRole('button', { name: 'Collapse sidebar' });
   expect(toggle.closest('.title-bar-start')).not.toBeNull();
-  expect(toggle.getAttribute('aria-pressed')).toBe('false');
+  expect(toggle.getAttribute('aria-expanded')).toBe('true'); expect(toggle.hasAttribute('aria-pressed')).toBe(false);
   expect(shell().hasAttribute('data-sidebar')).toBe(false);
   await user.click(toggle);
   expect(shell().getAttribute('data-sidebar')).toBe('collapsed');
-  expect(screen.getByRole('button', { name: 'Expand sidebar' }).getAttribute('aria-pressed')).toBe('true');
+  expect(screen.getByRole('button', { name: 'Expand sidebar' }).getAttribute('aria-expanded')).toBe('false');
   expect(localStorage.getItem(sidebarPreference)).toBe('collapsed');
   unmount();
   render(<App />);
@@ -87,10 +87,10 @@ test('narrow windows open the full sidebar over the rail, and choosing a page or
   render(<App />);
   // The rail is forced, so the toggle offers to expand it; the folded preference is never written.
   const toggle = screen.getByRole('button', { name: 'Expand sidebar' });
-  expect(toggle.getAttribute('aria-pressed')).toBe('true');
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
   await user.click(toggle);
   expect(shell().getAttribute('data-sidebar')).toBe('overlay');
-  expect(screen.getByRole('button', { name: 'Collapse sidebar' }).getAttribute('aria-pressed')).toBe('false');
+  expect(screen.getByRole('button', { name: 'Collapse sidebar' }).getAttribute('aria-expanded')).toBe('true');
   await user.click(screen.getByRole('button', { name: 'Overview' }));
   expect(shell().hasAttribute('data-sidebar')).toBe(false);
   fireEvent.keyDown(window, { key: 'b', ctrlKey: true });

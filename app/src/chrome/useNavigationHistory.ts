@@ -8,8 +8,8 @@ export function useNavigationHistory({ enabled, location, restore, exists }: {
   /** False during the guided first run; history starts when the full app first appears. */
   enabled: boolean;
   location: Location;
-  /** Goes to an entry the way the person would by hand. */
-  restore: (location: Location) => void;
+  /** Goes to an entry the way the person would by hand; a promise that resolves false says the page refused to go. */
+  restore: (location: Location) => void | Promise<boolean>;
   /** Whether an entry's agent or cluster still exists. Unknown counts as existing; restoring then fails as by hand. */
   exists: (location: Location) => Promise<boolean>;
 }) {
@@ -17,6 +17,8 @@ export function useNavigationHistory({ enabled, location, restore, exists }: {
   const [, setVersion] = useState(0);
   const changed = () => setVersion(value => value + 1);
   const input = useRef(false);
+  // Counts the person's own moves and every Back or Forward, so a refusal that replies late can tell it is still the latest.
+  const moves = useRef(0);
   const shown = useRef(location);
   const handlers = useRef({ restore, exists });
   useEffect(() => { shown.current = location; handlers.current = { restore, exists }; });
@@ -35,6 +37,7 @@ export function useNavigationHistory({ enabled, location, restore, exists }: {
   useEffect(() => {
     const was = history.current;
     if (!enabled) { history.current = undefined; if (was) changed(); return; }
+    if (was && input.current) moves.current++;
     history.current = !was ? startHistory(shown.current) : input.current ? push(was, shown.current) : replace(was, shown.current);
     input.current = false;
     if (history.current !== was) changed();
@@ -54,9 +57,16 @@ export function useNavigationHistory({ enabled, location, restore, exists }: {
       // The person went somewhere else meanwhile; that move wins.
       if (history.current !== start) return;
       if (found) {
+        // Committed before restoring, so the moves restoring makes take this entry's place, not the one being left.
         history.current = next; input.current = false; changed();
-        handlers.current.restore(target);
+        const move = ++moves.current;
+        const outcome = handlers.current.restore(target);
         if (fromKeyboard) keepFocus();
+        if (outcome && !await outcome && moves.current === move && history.current) {
+          // The page refused (a draft that isn't saved): history stays on what is shown.
+          history.current = locationKey(shown.current) === locationKey(currentLocation(start)) ? start : replace(history.current, shown.current);
+          changed();
+        }
         return;
       }
       // Skip a deleted agent or a removed cluster everywhere in the history, not only this once.

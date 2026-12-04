@@ -1293,6 +1293,44 @@ fn engine_failure(error: RuntimeError) -> WorkspaceFailure {
     );
     WorkspaceFailure::from_error(&error, WorkspaceOperation::Start)
 }
+#[cfg(unix)]
+#[test]
+fn a_missing_or_non_executable_mac_helper_is_an_incomplete_engine() {
+    use crate::runtime::apple_input::helper_path;
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let native = temp.path().join("native");
+    let helper = native.join("BridgeVM");
+    let incomplete = |expected: Option<bool>| {
+        assert_eq!(complete(helper_path(temp.path())), expected);
+        let failure = engine_failure(helper_path(temp.path()).unwrap_err());
+        assert_eq!(failure.operation, WorkspaceOperation::Begin);
+        assert_eq!(failure.cause, WorkspaceCause::EngineMissing);
+    };
+    incomplete(Some(false)); // No native folder.
+    fs::write(&native, b"").unwrap();
+    incomplete(Some(false)); // `native` is not a folder.
+    fs::remove_file(&native).unwrap();
+    fs::create_dir_all(helper.join("dir")).unwrap();
+    incomplete(Some(false)); // The helper is a folder.
+    fs::remove_dir_all(&helper).unwrap();
+    fs::write(&helper, b"#!/bin/sh\n").unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o600)).unwrap();
+    incomplete(Some(false)); // Not executable.
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(helper_path(temp.path()).unwrap(), helper);
+    assert_eq!(complete(helper_path(temp.path())), Some(true));
+    // Denied access is not an incomplete engine: its cause is kept and the fact stays unknown.
+    fs::set_permissions(&native, fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = helper_path(temp.path());
+    fs::set_permissions(&native, fs::Permissions::from_mode(0o700)).unwrap();
+    let denied = denied.unwrap_err();
+    assert!(
+        matches!(&denied, RuntimeError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied),
+        "{denied:?}"
+    );
+    assert_eq!(complete::<()>(Err(denied)), None);
+}
 #[test]
 fn a_missing_vm_engine_folder_is_reported_as_an_incomplete_engine() {
     let temp = tempfile::tempdir().unwrap();
@@ -1357,12 +1395,12 @@ fn reopen_never_creates_or_repairs_missing_or_incomplete_installations() {
     let root = temp.path().join("local-vm-v1");
     let (_fixture, profile, _) = release_image_tests::profile();
     let mut source = release_image_tests::source(profile);
-    assert!(reopen(&root, &mut source).unwrap().is_none());
+    assert!(reopen(&root, &mut source, || {}).unwrap().is_none());
     assert!(!root.exists());
     let journal = Journal::create(&root, BackendKind::Qemu, b"pc-q35-11.0".to_vec()).unwrap();
     drop(journal);
     let before = fs::read(root.join("record.json")).unwrap();
-    assert!(reopen(&root, &mut source).is_err());
+    assert!(reopen(&root, &mut source, || {}).is_err());
     assert_eq!(fs::read(root.join("record.json")).unwrap(), before);
     assert_eq!(fs::metadata(root.join("state.disk")).unwrap().len(), 0);
     assert!(!root.join("image-binding.json").exists());
@@ -1900,6 +1938,51 @@ mod release_image_tests {
                 ));
             }
             assert!(!temp.path().join("cache").exists());
+        }
+    }
+
+    #[test]
+    fn an_unreadable_saved_record_fails_before_verification_begins() {
+        let (temp, profile, _) = profile();
+        let root = temp.path().join("install");
+        let runtime = runtime();
+        let (_stop, closed) = watch::channel(false);
+        drop(Journal::create(&root, BackendKind::Qemu, vec![1]).unwrap());
+        // Intact record: opening it begins verification, whatever the image check finds.
+        // Malformed, then missing: no stage has begun, so neither claims Checking cluster files.
+        for (record, verified) in [(None, true), (Some(&b"{"[..]), false), (None, false)] {
+            match record {
+                Some(bytes) => fs::write(root.join("record.json"), bytes).unwrap(),
+                None if !verified => fs::remove_file(root.join("record.json")).unwrap(),
+                None => {}
+            }
+            let events = std::sync::Mutex::new(Vec::new());
+            let mut custody = JournalCustody(None);
+            let error = prepare_installation(
+                &source(profile.clone()),
+                &root,
+                &temp.path().join("cache"),
+                &mut custody,
+                closed.clone(),
+                |event| events.lock().unwrap().push(format!("{event:?}")),
+                || panic!("a retained installation is never recreated"),
+                runtime.handle(),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(
+                events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.contains("Verifying")),
+                verified
+            );
+            if !verified {
+                let failure = WorkspaceFailure::from_error(&error, WorkspaceOperation::Begin);
+                assert_eq!(failure.operation, WorkspaceOperation::Begin, "{error:?}");
+            }
+            assert!(custody.0.is_none());
         }
     }
 

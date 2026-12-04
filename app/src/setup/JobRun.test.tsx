@@ -317,6 +317,50 @@ test('a contradictory done review is shown as unknown', async () => {
   expect(screen.queryByRole('heading', { name: 'Done.' })).toBeNull();
 });
 
+test('a contradictory done review does not count as the job result and takes back a remembered one', async () => {
+  vi.stubGlobal('isTauri', true);
+  const available = vi.fn(); const invalidated = vi.fn();
+  mockIPC(command => command === 'agent_run_status' ? { ...base, job: { ...outcome, stage: 'review', review: { verdict: 'done', summary: 'The job is done.', gaps: ['A date is missing.'] } } } : Promise.reject(Error(`Unexpected ${command}`)));
+
+  render(<JobRun job={job} onDiscard={() => {}} resultSeen onResultAvailable={available} onResultInvalidated={invalidated} />);
+
+  await screen.findByRole('heading', { level: 1, name: 'Result unknown.' });
+  await waitFor(() => expect(invalidated).toHaveBeenCalled());
+  expect(available).not.toHaveBeenCalled();
+});
+
+test('a rerun whose start is lost takes back the earlier result', async () => {
+  vi.stubGlobal('isTauri', true);
+  const available = vi.fn(); const invalidated = vi.fn();
+  mockIPC(command => {
+    if (command === 'agent_run_status') return { ...base, job: { ...outcome, stage: 'review', review: { verdict: 'done', summary: 'The job is done.', gaps: [] } } };
+    if (command === 'job_run_start') return Promise.reject(Error('lost reply'));
+    return Promise.reject(Error(`Unexpected ${command}`));
+  });
+
+  const user = userEvent.setup();
+  render(<JobRun job={job} onDiscard={() => {}} onResultAvailable={available} onResultInvalidated={invalidated} />);
+  await screen.findByRole('heading', { level: 1, name: 'Done.' });
+  expect(available).toHaveBeenCalled();
+  expect(invalidated).not.toHaveBeenCalled();
+  await user.click(screen.getByRole('button', { name: 'Run again' }));
+  expect((await screen.findByRole('alert')).textContent).toContain('could not confirm the job start');
+  expect(screen.getByRole('heading', { level: 1, name: 'Result unknown.' })).toBeTruthy();
+  await waitFor(() => expect(invalidated).toHaveBeenCalled());
+});
+
+test("a relaunch's unreadable first status keeps the remembered result", async () => {
+  vi.stubGlobal('isTauri', true);
+  const invalidated = vi.fn();
+  mockIPC(command => command === 'agent_run_status' ? Promise.reject(Error('unreadable')) : Promise.reject(Error(`Unexpected ${command}`)));
+
+  render(<JobRun job={job} onDiscard={() => {}} resultSeen onResultInvalidated={invalidated} />);
+
+  await screen.findByRole('heading', { level: 1, name: 'Result unknown.' });
+  expect(screen.getByRole('button', { name: 'Check job status' })).toBeTruthy();
+  expect(invalidated).not.toHaveBeenCalled();
+});
+
 test('a model failure returns to AI controls instead of retrying a rejected run', async () => {
   vi.stubGlobal('isTauri', true);
   const manage = vi.fn();

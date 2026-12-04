@@ -444,13 +444,13 @@ pub(crate) fn host_version() -> Option<String> {
 }
 /// Whether the engine bundled beside the app is complete, for Copy details for help. On
 /// Windows this is the same check a start makes (`verified_engine`), so it agrees with the
-/// EngineMissing cause; on a Mac, the VM helper. None where this build bundles no engine or
+/// EngineMissing cause; on a Mac, the same VM helper check (`helper_path`). None where this build bundles no engine or
 /// the check failed for another reason, such as denied access.
 pub(crate) fn bundled_files_complete(resources: Option<&Path>) -> Option<bool> {
     #[cfg(all(windows, target_arch = "x86_64"))]
     return engine_complete(resources?.join("native/qemu"), &runtime_manifest_pin());
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    return Some(crate::runtime::apple_input::helper_path(resources?).is_ok());
+    return complete(crate::runtime::apple_input::helper_path(resources?));
     #[cfg(not(any(
         all(windows, target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64")
@@ -462,21 +462,34 @@ pub(crate) fn bundled_files_complete(resources: Option<&Path>) -> Option<bool> {
 }
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 fn engine_complete(root: PathBuf, pin: &FilePin) -> Option<bool> {
-    match verified_engine(root, pin) {
+    complete(verified_engine(root, pin))
+}
+/// The bundled-files fact from the same check a start makes, so it agrees with EngineMissing.
+#[cfg(any(
+    test,
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+fn complete<T>(check: Result<T, RuntimeError>) -> Option<bool> {
+    match check {
         Ok(_) => Some(true),
         Err(RuntimeError::EngineIncomplete(_)) => Some(false),
         Err(_) => None,
     }
 }
+/// Reading the saved record is still before any stage; `verifying` is called only once it
+/// has opened, as checking its image begins.
 fn reopen(
     root: &Path,
     source: &mut image::ImageSource,
+    verifying: impl FnOnce(),
 ) -> Result<Option<(Journal, Arc<InstalledImageSet>)>, RuntimeError> {
     match fs::symlink_metadata(root) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
         Ok(_) => {
             let journal = Journal::open(root)?;
+            verifying();
             let image = image::open_selected(source, &journal)?;
             Ok(Some((journal, image)))
         }

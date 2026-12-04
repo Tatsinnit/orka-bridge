@@ -199,6 +199,36 @@ impl ChatSource {
             Self::Navigator(_) => NAVIGATOR_FAMILY,
         }
     }
+    /// The bytes this message runs with, read once before any connection opens.
+    async fn capture(self, started_at: u64) -> Result<Captured, ChatError> {
+        let family = self.family();
+        let source = match self {
+            Self::Document(folder) => Source::Agent(
+                tokio::task::spawn_blocking(move || folder.capture_agent())
+                    .await
+                    .map_err(|_| ChatError::Source)?
+                    .map_err(|_| ChatError::Source)?,
+            ),
+            // The summary is frozen here; the instructions around it depend on where it runs.
+            Self::Navigator(saved) => Source::Navigator(saved),
+        };
+        Ok(Captured {
+            family,
+            source,
+            started_at,
+        })
+    }
+}
+/// A sent message's agent source and start time, frozen when it was admitted.
+struct Captured {
+    family: ChatFamily,
+    source: Source,
+    started_at: u64,
+}
+/// A captured source: a saved agent's bytes, or the Navigator's summary of the saved agents.
+enum Source {
+    Agent(Vec<u8>),
+    Navigator(String),
 }
 /// Where a conversation's requests go: the local workspace's VM channel, or the selected
 /// cluster's confirmed Orka connection. One state machine drives both.
@@ -718,11 +748,23 @@ impl ChatOwner {
             safe: send.is_some(),
             preflight: send.is_some(),
         };
+        let started_at = unix_millis();
         self.1.spawn(async move {
-            let mut result = worker.connect().await;
-            if result.is_ok() {
-                result = worker.run(send).await;
-            }
+            // The submitted source is frozen before the possibly slow connection opens.
+            let captured = match send {
+                Some((origin, message)) => origin
+                    .capture(started_at)
+                    .await
+                    .map(|captured| Some((captured, message))),
+                None => Ok(None),
+            };
+            let mut result = match captured {
+                Ok(send) => match worker.connect().await {
+                    Ok(()) => worker.run(send).await,
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
+            };
             if result == Err(ChatError::Interrupted) && !worker.preflight {
                 result = worker.stop_task().await;
             }
@@ -1011,30 +1053,38 @@ impl Worker {
             _ => Err(ChatError::Response),
         }
     }
-    async fn run(&mut self, send: Option<(ChatSource, String)>) -> Result<(), ChatError> {
+    async fn run(&mut self, send: Option<(Captured, String)>) -> Result<(), ChatError> {
         // Identify the boot before sending *any* retained name, including during reconnect.
-        let navigator = matches!(send, Some((ChatSource::Navigator(_), _)));
+        let navigator = matches!(
+            send,
+            Some((
+                Captured {
+                    source: Source::Navigator(_),
+                    ..
+                },
+                _
+            ))
+        );
         let binding = self.binding(send.is_none(), navigator).await?;
         if let Binding::Local { connection, .. } = &binding {
             self.owner
                 .set_thinks(&self.id, self.epoch, (connection.selection.clone(), false));
         }
-        if let Some((origin, message)) = send {
-            let family = origin.family();
+        if let Some((captured, message)) = send {
+            let Captured {
+                family,
+                source,
+                started_at,
+            } = captured;
             let mut told = None;
             let mut prompt = message.clone();
-            let source = match origin {
-                ChatSource::Document(folder) => {
-                    tokio::task::spawn_blocking(move || folder.capture_agent())
-                        .await
-                        .map_err(|_| ChatError::Source)?
-                        .map_err(|_| ChatError::Source)?
-                }
+            let source = match source {
+                Source::Agent(bytes) => bytes,
                 // A Navigator conversation keeps the instructions it started with, so a newly
                 // saved agent does not cost it its Session. A new model starts a new one.
                 // The saved agents can change during it, such as an agent created from one of its
                 // cards: the message then carries the current list, so the next answer can use it.
-                ChatSource::Navigator(saved) => {
+                Source::Navigator(saved) => {
                     match self.context.as_ref().filter(|c| c.binding == binding) {
                         Some(c) => {
                             told = c.told.clone();
@@ -1149,7 +1199,7 @@ impl Worker {
                 }
                 s.versions.last_mut().unwrap().turns.push(ChatTurn {
                     message,
-                    started_at: unix_millis(),
+                    started_at,
                     ..ChatTurn::default()
                 });
             });
@@ -1193,11 +1243,7 @@ impl Worker {
                 .await
             {
                 Ok(reply) if reply.status == 201 => {
-                    // An Orka without Sessions drops the reference and runs a one-off Task.
-                    if !agent
-                        && self.cluster().is_some()
-                        && reply.body["spec"].get("sessionRef").is_none()
-                    {
+                    if self.sessionless(agent, &reply.body) {
                         return self.without_sessions(reply.body).await;
                     }
                     return self.ack(agent, reply.body);
@@ -1239,7 +1285,15 @@ impl Worker {
         if reply.status != 200 {
             return Err(ChatError::Response);
         }
+        // The same one-off Task, found after its create reply was lost.
+        if self.sessionless(agent, &reply.body) {
+            return self.without_sessions(reply.body).await;
+        }
         self.ack(agent, reply.body)
+    }
+    /// An Orka without Sessions drops the reference and runs a one-off Task.
+    fn sessionless(&self, agent: bool, value: &Value) -> bool {
+        !agent && self.cluster().is_some() && value["spec"].get("sessionRef").is_none()
     }
     fn ack(&mut self, agent: bool, value: Value) -> Result<(), ChatError> {
         let namespace = self.namespace().to_owned();
@@ -1624,6 +1678,8 @@ async fn clean_up_on(cluster: &ClusterChannel, context: &Context) -> bool {
     };
     let mut paths = Vec::new();
     let mut kept = false;
+    // A Task that may still exist could be executing: its Session and Agent are then kept.
+    let mut task_left = false;
     let tasks = context.earlier.iter().chain(context.task.receipt.as_ref());
     for receipt in tasks.chain(context.agent.receipt.as_ref()) {
         if receipt.kind() == "Agent" && context.task.sent {
@@ -1638,7 +1694,10 @@ async fn clean_up_on(cluster: &ClusterChannel, context: &Context) -> bool {
             }
             Ok(reply) if matches!(reply.status, 200 | 404) => {}
             Err(Refusal::Denied(_)) => return finish(&*wire, true).await,
-            _ => kept = true,
+            _ => {
+                kept = true;
+                task_left |= receipt.kind() == "Task";
+            }
         }
     }
     // A create whose reply was lost may exist unacknowledged: never deleted, so kept unless absent.
@@ -1650,13 +1709,25 @@ async fn clean_up_on(cluster: &ClusterChannel, context: &Context) -> bool {
         match call(request(ChatMethod::Get, &path, None, None)).await {
             Ok(reply) if reply.status == 404 => {}
             Err(Refusal::Denied(_)) => return finish(&*wire, true).await,
-            _ => kept = true,
+            _ => {
+                kept = true;
+                task_left |= collection == "tasks";
+            }
         }
     }
+    // Tasks come first in `paths`, so every Task delete is settled before its dependencies.
     for path in paths {
+        let task = path.starts_with("tasks/");
+        if !task && task_left {
+            kept = true;
+            continue;
+        }
         match call(request(ChatMethod::Delete, &path, None, None)).await {
             Ok(reply) if (200..300).contains(&reply.status) || reply.status == 404 => {}
-            _ => kept = true,
+            _ => {
+                kept = true;
+                task_left |= task;
+            }
         }
     }
     finish(&*wire, kept).await
@@ -1792,12 +1863,11 @@ mod tests {
         }
         owner.retire_for_workspace_replacement();
         owner.new_conversation(id).unwrap();
-        // Drive the real detached task through its failed old-client completion.
-        for _ in 0..100 {
-            if vm.try_authoring().is_some() {
-                break;
-            }
-            tokio::task::yield_now().await;
+        // Drive the real detached task through its failed old-client completion. It reads the
+        // agent source on a blocking thread first, so this waits on time, not on a yield count.
+        let waited = Instant::now();
+        while vm.try_authoring().is_none() && waited.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(
             vm.try_authoring().is_some(),

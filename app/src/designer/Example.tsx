@@ -40,8 +40,10 @@ async function saveAgent(content: string, documentId: string, expectedSource: So
   }
 }
 
-export default function Example({ sampleRevision = 0, actionRequest, onActionHandled, agentsRevision = 0, onRegistered, documentId = SAMPLE_DOCUMENT_ID, persistInitialSelection = false, openDocumentRequest = 0, newAgentRequest = 0, onNewAgentHandled, onDocument, active = true, setupPending = false, workspaceReady = true, localUnavailable, remote = false, accessLost = false, catalogPaused = false, catalogKey, localCatalogBlocker, workspaceWaiting, place = { kind: 'thisComputer' }, onChooseCluster, actions, onPair, onRun, onSaveState, onStale, onSeeInOverview, startSend, onChatBlocked, onCreating, onView }: {
+export default function Example({ sampleRevision = 0, actionRequest, onActionHandled, onActionRefused, agentsRevision = 0, onRegistered, documentId = SAMPLE_DOCUMENT_ID, persistInitialSelection = false, openDocumentRequest = 0, newAgentRequest = 0, onNewAgentHandled, onDocument, active = true, setupPending = false, workspaceReady = true, localUnavailable, remote = false, accessLost = false, catalogPaused = false, catalogKey, localCatalogBlocker, workspaceWaiting, place = { kind: 'thisComputer' }, onChooseCluster, actions, onPair, onRun, onSaveState, onStale, onSeeInOverview, startSend, onChatBlocked, onCreating, onView }: {
   actionRequest?: DocumentAction; onActionHandled?: (id: number) => void;
+  /** Called before onActionHandled when the action was dropped without being applied. */
+  onActionRefused?: (id: number) => void;
   sampleRevision?: number; agentsRevision?: number; onRegistered?: () => void; documentId?: string; persistInitialSelection?: boolean; openDocumentRequest?: number; newAgentRequest?: number; onNewAgentHandled?: () => void; onDocument?: (id: string) => void; active?: boolean; setupPending?: boolean; workspaceReady?: boolean; remote?: boolean; accessLost?: boolean;
   /** Why this computer can't run agents on this build, said where Designer would wait for the workspace. */
   localUnavailable?: string; catalogPaused?: boolean; catalogKey?: number;
@@ -225,7 +227,7 @@ export default function Example({ sampleRevision = 0, actionRequest, onActionHan
     && documentId === boundDocument && actionRequest.documentId === boundDocument && pair?.documentId === boundDocument && saveState === 'saved' && !pendingSoul;
   useEffect(() => {
     if (!actionRequest || actionRequest.id === handledAction.current) return;
-    if (!active || actionRequest.action === 'run' && setupPending || actionRequest.documentId !== documentId || creating || wantsCreate || selectionError || saveState === 'error' || error && !pair) { finishAction(); return; }
+    if (!active || actionRequest.action === 'run' && setupPending || actionRequest.documentId !== documentId || creating || wantsCreate || selectionError || saveState === 'error' || error && !pair) { onActionRefused?.(actionRequest.id); finishAction(); return; }
     if (!actionReady) return;
     setView(actionRequest.action === 'chat' ? 'Try' : actionRequest.action === 'file' ? 'File' : 'Agent');
     if (actionRequest.action === 'send') openSend();

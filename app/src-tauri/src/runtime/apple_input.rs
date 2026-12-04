@@ -15,11 +15,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The VM helper bundled beside Bridge. A missing or non-executable helper is an incomplete
+/// engine, as on Windows; other inspection errors, such as denied access, keep their cause.
 pub(crate) fn helper_path(root: &Path) -> Result<PathBuf, RuntimeError> {
     let path = root.join("native/BridgeVM");
-    let info = fs::symlink_metadata(&path)?;
+    let info = fs::symlink_metadata(&path).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+            RuntimeError::EngineIncomplete(Some(error))
+        }
+        _ => RuntimeError::Io(error),
+    })?;
     if !info.is_file() || info.permissions().mode() & 0o111 == 0 {
-        return Err(RuntimeError::Unavailable);
+        return Err(RuntimeError::EngineIncomplete(None));
     }
     Ok(path)
 }

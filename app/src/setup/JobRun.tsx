@@ -48,6 +48,8 @@ export default function JobRun({ job, onDiscard, onManageConnection = () => {}, 
   const actionError = useRef(false);
   const mutation = useRef<Action | undefined>(undefined);
   const epoch = useRef(0);
+  // This launch has read the job itself or started it again, so what it shows replaces a remembered result.
+  const freshResult = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => {
@@ -94,6 +96,7 @@ export default function JobRun({ job, onDiscard, onManageConnection = () => {}, 
     }
     if (start) {
       if (!automatic) rememberAttempt(job.id);
+      freshResult.current = true;
       const result = await jobRunStart(job.id, job.prompt);
       if (!mounted.current || request !== epoch.current) return;
       if (result.ok) { onResultInvalidated(); setKeptAnswer(undefined); setSnapshot(result.snapshot); setStatusLost(false); setRecheckStart(false); setManualStartAvailable(false); }
@@ -181,9 +184,6 @@ export default function JobRun({ job, onDiscard, onManageConnection = () => {}, 
 
   const outcome = snapshot?.job;
   useEffect(() => { if (outcome?.answer) setKeptAnswer(outcome.answer); }, [outcome?.answer]);
-  useEffect(() => {
-    if (snapshot?.state !== 'running' && (outcome?.review || snapshot?.cancellation === 'cancelled' || snapshot?.cancellation === 'beforeStart')) onResultAvailable();
-  }, [snapshot?.state, outcome?.review, snapshot?.cancellation, onResultAvailable]);
   const prompt = visibleText(job.prompt);
   const confirmedCancellation = snapshot?.cancellation === 'cancelled' || snapshot?.cancellation === 'beforeStart';
   const settledReview = !!outcome?.review && outcome.finishedAt !== null;
@@ -202,6 +202,15 @@ export default function JobRun({ job, onDiscard, onManageConnection = () => {}, 
   const rawReview = outcome?.review;
   const review = rawReview && !(rawReview.verdict === 'done' && rawReview.gaps.length > 0) ? rawReview : undefined;
   const unknown = statusLost || !!snapshot && !running && !cancelled && !review;
+  // The job's result is what this screen shows: a reviewed result or a stopped job counts, and Result unknown takes it
+  // back. A remembered result (`resultSeen`) is taken back only by this launch's own read of the job or a new start.
+  const shownResult = !running && !statusLost && (!!review || cancelled);
+  const observed = !!outcome;
+  useEffect(() => {
+    if (observed) freshResult.current = true;
+    if (shownResult) onResultAvailable();
+    else if (unknown && freshResult.current) onResultInvalidated();
+  }, [observed, shownResult, unknown, onResultAvailable, onResultInvalidated]);
   useEffect(() => { if (active && (statusLost || action === 'start') && document.activeElement === document.body) heading.current?.focus(); }, [active, action, statusLost]);
   const verdict = review?.verdict;
   const truncated = !!outcome?.answer && new TextEncoder().encode(outcome.answer).length > 16 * 1024;

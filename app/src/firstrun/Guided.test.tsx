@@ -114,6 +114,25 @@ test('Set up later on a paused setup ends the guided run, keeps the page and its
   expect(shell().classList.contains('guided')).toBe(false);
 });
 
+test('without the local workspace, the guided cluster route keeps Set up later, and it ends guidance', async () => {
+  nativeSetup({ selected: null, localVm: 'notIntegrated', model: 'locked' });
+  const user = userEvent.setup();
+  const { unmount } = render(<App />);
+  await user.click(await screen.findByRole('button', { name: 'I already run Orka on a cluster' }));
+  await screen.findByRole('heading', { name: 'Clusters' });
+  expect(shell().classList.contains('guided')).toBe(true);
+  expect(screen.getByRole('button', { name: 'Set up later' })).toBeTruthy();
+  await user.click(screen.getByRole('button', { name: 'Add a cluster' }));
+  await screen.findByRole('heading', { name: 'Add a cluster' });
+  await user.click(screen.getByRole('button', { name: 'Set up later' }));
+  expect(shell().classList.contains('guided')).toBe(false);
+  expect(localStorage.getItem('bridge.firstRun.v1')).toBe('done');
+  expect(screen.queryByRole('button', { name: 'Set up later' })).toBeNull();
+  unmount();
+  render(<App />);
+  expect(shell().classList.contains('guided')).toBe(false);
+});
+
 test('opening another page ends the guided run', async () => {
   localStorage.setItem('bridge.welcomeSeen.v1', '1');
   localStorage.setItem('bridge.firstRun.v1', 'active');

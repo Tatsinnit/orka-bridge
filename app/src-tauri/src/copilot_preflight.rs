@@ -170,11 +170,22 @@ struct Entry {
     model_picker_enabled: Option<serde_json::Value>,
     #[serde(default)]
     policy: Option<serde_json::Value>,
+    #[serde(default)]
+    supported_endpoints: Option<serde_json::Value>,
 }
+/// The workspace reaches the relay over its OpenAI-style route, which serves a model through
+/// Chat Completions or Responses only.
+const ROUTE_ENDPOINTS: [&str; 4] = [
+    "/chat/completions",
+    "/v1/chat/completions",
+    "/responses",
+    "/v1/responses",
+];
 /// Strict on the shape Bridge relies on, tolerant of GitHub's other fields.
 /// A model is usable for agents only when the reply itself says so:
 /// `capabilities.type` is `"chat"`, `capabilities.supports.tool_calls` is `true`,
-/// `model_picker_enabled` is not `false`, and `policy.state`, when sent, is `"enabled"`.
+/// `model_picker_enabled` is not `false`, `policy.state`, when sent, is `"enabled"`,
+/// and `supported_endpoints`, when sent, names Chat Completions or Responses.
 /// A reply that does not say a model can call tools does not get it listed.
 pub fn parse(body: &[u8]) -> Result<Catalog, PreflightFailure> {
     if body.len() > MAX_BODY {
@@ -208,6 +219,12 @@ pub fn parse(body: &[u8]) -> Result<Catalog, PreflightFailure> {
             .as_ref()
             .and_then(|p| p.get("state"))
             .is_none_or(|state| state.as_str() == Some("enabled"));
+        let routable = entry.supported_endpoints.as_ref().is_none_or(|endpoints| {
+            endpoints.as_array().is_some_and(|list| {
+                list.iter()
+                    .any(|e| e.as_str().is_some_and(|e| ROUTE_ENDPOINTS.contains(&e)))
+            })
+        });
         let name = entry
             .name
             .as_ref()
@@ -220,7 +237,7 @@ pub fn parse(body: &[u8]) -> Result<Catalog, PreflightFailure> {
         models.push(Offered {
             id: entry.id,
             name,
-            usable: chat && tools && picker && enabled,
+            usable: chat && tools && picker && enabled && routable,
         });
     }
     Ok(Catalog(models))

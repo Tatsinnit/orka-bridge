@@ -48,7 +48,8 @@ export default function OrkaSwitcher({ children, title, place, accessLost = fals
     ...(matches('This computer') ? [{ id: `${id}-computer`, kind: 'computer' as const }] : []),
     ...clusters.filter(item => matches(item.context, item.service)).map((item, index) => ({
       id: `${id}-cluster-${index}`, kind: 'cluster' as const, place: item,
-      connected: (item.key === snapshot?.selectedKey || confirmed.has(item.key)) && !(item.key === snapshot?.selectedKey && (accessLost || snapshot.accessLost)),
+      // Native clears its selection before refusing a stale cluster, so a stale one confirmed earlier is not offered.
+      connected: item.key === snapshot?.selectedKey ? !(accessLost || snapshot.accessLost) : confirmed.has(item.key) && !item.stale,
     })),
     { id: `${id}-add`, kind: 'add' as const }, { id: `${id}-manage`, kind: 'manage' as const },
     ...(onQuit ? [{ id: `${id}-quit`, kind: 'quit' as const }] : []),

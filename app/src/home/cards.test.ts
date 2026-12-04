@@ -36,6 +36,30 @@ test('unknown kinds, unknown or missing fields and bad values stay plain text', 
   expect(parseReply(broken).card).toBeUndefined();
 });
 
+test('card text with control, invisible or bidirectional formatting characters stays plain text', () => {
+  const agent = { kind: 'agent', name: 'web-reader', description: 'Reads pages.', instructions: 'Read the page.', tools: [] };
+  for (const character of ['\u202e', '\u2066', '\u2069', '\u200b', '\u200f', '\u061c', '\ufeff', '\u0000', '\u001b', '\u0085']) {
+    for (const value of [{ ...task, task: `Read ${character}moc.elpmaxe` }, { ...agent, instructions: `Read${character} the page.` }, { ...agent, description: `Reads${character} pages.` }]) {
+      const answer = `Here.\n\n${block(value)}`;
+      expect(parseReply(answer)).toEqual({ prose: answer, card: undefined, sources: [] });
+    }
+  }
+  // Tabs and line breaks are ordinary text in a task or an agent's instructions.
+  expect(parseReply(block({ ...task, task: 'Read:\n\t- the page' })).card).toEqual({ ...task, task: 'Read:\n\t- the page' });
+});
+
+test('a reply full of unterminated card openers is parsed in one pass', () => {
+  // Each opener used to rescan the rest of the reply for a fence, so this took seconds; one pass takes milliseconds.
+  const answer = 'Here.\n' + '```navigator-card\n'.repeat(20000);
+  const started = performance.now();
+  expect(parseReply(answer)).toEqual({ prose: answer.trim(), card: undefined, sources: [] });
+  expect(performance.now() - started).toBeLessThan(500);
+  // A fence after them closes the first opener only, which swallows the rest, as before.
+  const closed = parseReply(`Here.\n\n${'```navigator-card\n'.repeat(3)}${JSON.stringify(task)}\n\`\`\``);
+  expect(closed.card).toBeUndefined();
+  expect(parseReply(`Here.\n\n${block(task)}\n\n${'```navigator-card\n'.repeat(3)}`).card).toBeUndefined();
+});
+
 test('a block followed by more than its Sources line stays plain text', () => {
   const [source] = [...digestSources];
   for (const after of ['Actually, don’t create this task.', `Sources: ${source}\nOne more thing.`, 'Sources: orka:secret.md']) {

@@ -233,19 +233,25 @@ test('unreadable workspace status cannot authorize a restart', async () => {
   expect((screen.getByRole('button', { name: 'Restart workspace' }) as HTMLButtonElement).disabled).toBe(true);
 });
 
-test('each failure starts its details from its own default, not the last failure\'s', async () => {
+test('every failure starts its details folded, and a choice on one failure does not carry to the next', async () => {
   status = { selected: 'localVm', localVm: 'failed', model: 'locked', localVmError: 'first', workspaceFailure: { cause: 'services', operation: 'start', codes: [] } };
   const user = await open();
   const card = await screen.findByRole('region', { name: 'Workspace' });
-  // A failed start opens its details; fold them.
-  await user.click(await within(card).findByRole('button', { name: 'Hide details' }));
-  expect(within(card).getByRole('button', { name: 'Show details' })).toBeTruthy();
-  // The next failed start opens them again.
+  // A failed start keeps its raw details folded until the person asks for them.
+  expect(within(card).queryByText('first')).toBeNull();
+  await user.click(await within(card).findByRole('button', { name: 'Show details' }));
+  expect(within(card).getByText('first')).toBeTruthy();
+  expect(within(card).getByRole('button', { name: 'Hide details' })).toBeTruthy();
+  // The next failed start starts folded even though the last one was opened.
   await observe({ selected: 'localVm', localVm: 'failed', model: 'locked', localVmError: 'second', workspaceFailure: { cause: 'permission', operation: 'start', codes: [] } });
-  expect(await within(screen.getByRole('region', { name: 'Workspace' })).findByRole('button', { name: 'Hide details' })).toBeTruthy();
-  // A failed stop starts folded even though the last one was open.
+  expect(await within(screen.getByRole('region', { name: 'Workspace' })).findByRole('button', { name: 'Show details' })).toBeTruthy();
+  expect(screen.queryByText('second')).toBeNull();
+  await user.click(within(screen.getByRole('region', { name: 'Workspace' })).getByRole('button', { name: 'Show details' }));
+  expect(screen.getByText('second')).toBeTruthy();
+  // A failed stop starts folded too.
   await observe({ selected: 'localVm', localVm: 'failed', model: 'locked', localVmError: 'third', workspaceFailure: { cause: 'stopUnconfirmed', operation: 'stop', codes: [] } });
   expect(await within(screen.getByRole('region', { name: 'Workspace' })).findByRole('button', { name: 'Show details' })).toBeTruthy();
+  expect(screen.queryByText('third')).toBeNull();
 });
 
 test('a stop failure reached straight from a ready workspace never draws its details open', async () => {

@@ -85,6 +85,11 @@ gate('stop-failed', { ...probe, pill: "Couldn't stop", text: "Agents Files The w
 for (const mutation of [{ buttons: ['Stop'] }, { buttons: ['Start'] }, { grid: false }, { firstTest: undefined }, { text: 'Files only' }, { detailsOpen: true }]) {
   assert.throws(() => gate('ready', { ...probe, ...mutation }, 'compact'));
 }
+for (const state of ['failed', 'stopped-unexpectedly']) {
+  const failedProbe = { ...probe, pill: "Couldn't start", buttons: ['Restart workspace', 'Show details'], primary: ['Restart workspace'] };
+  gate(state, failedProbe, 'compact');
+  assert.throws(() => gate(state, { ...failedProbe, detailsOpen: true }, 'compact'), /folded diagnostics/, `${state} diagnostics must start folded`);
+}
 assert.throws(() => gate('starting-after-quit-synthetic', { ...probe, pill: 'Starting' }, 'compact'));
 assert.throws(() => gate('starting-after-quit-synthetic', { ...probe, pill: 'Starting', text: 'Agents Files 18 seconds elapsed', bar: true }, 'compact'));
 assert.throws(() => gate('ready', { ...probe, bar: true }, 'compact'));

@@ -1,4 +1,4 @@
-use super::bearer::{Bearer, Mint, MintFuture, Minted, Refused};
+use super::bearer::{Bearer, Guard, Mint, MintFuture, Minted, Refused};
 use super::credentials::{self, selected_config, ExecOwner};
 use super::*;
 use k8s_openapi::{
@@ -574,7 +574,7 @@ impl RemoteAccess {
         let mut guarded = self.bearer.echo_guard();
         guarded.push(self.creator_bearer.clone());
         let others: Vec<&str> = guarded.iter().map(String::as_str).collect();
-        read_with(
+        let value = read_with(
             orka,
             &self.creator,
             &self.binding,
@@ -583,7 +583,12 @@ impl RemoteAccess {
             bearer,
             &others,
         )
-        .await
+        .await?;
+        // A renewal may have shown Orka another token while this read was pending.
+        if self.bearer.echo_guard().iter().any(|t| echoed(&value, t)) {
+            return Err(resource.check().unknown());
+        }
+        Ok(value)
     }
     async fn whoami(&self, orka: &dyn OrkaRead, bearer: &str) -> Result<Value, AccessOutcome> {
         self.read_as(orka, OrkaResource::WhoAmI, None, bearer).await
@@ -867,12 +872,17 @@ pub(super) struct AccountMint {
     creator_bearer: String,
 }
 impl AccountMint {
-    async fn renew(&self) -> Result<Minted, AccessOutcome> {
-        self.issue(TOKEN_SECONDS).await
+    async fn renew(&self, guard: Guard<'_>) -> Result<Minted, AccessOutcome> {
+        self.issue(TOKEN_SECONDS, Some(guard)).await
     }
     /// A new token for this exact account, confirmed as Use confirmed the first: a separate token
-    /// each call, so the dashboard window never shares the access's own bearer.
-    pub(super) async fn issue(&self, seconds: i64) -> Result<Minted, AccessOutcome> {
+    /// each call, so the dashboard window never shares the access's own bearer. A renewal passes
+    /// its guard, so the token is guarded before the identity check shows it to Orka.
+    pub(super) async fn issue(
+        &self,
+        seconds: i64,
+        guard: Option<Guard<'_>>,
+    ) -> Result<Minted, AccessOutcome> {
         let deadline = Instant::now() + OPERATION_LIMIT;
         let namespace = &self.binding.watched_namespace;
         self.client
@@ -880,6 +890,10 @@ impl AccountMint {
             .await?;
         let issue = issue_token(&self.creator, namespace, &self.account, seconds);
         let minted = within(deadline, Check::ServiceAccount, issue).await?;
+        // Orka sees it in the identity check below, before the renewal adopts it.
+        if guard.is_some_and(|guard| !guard.add(&minted.token, minted.expires)) {
+            return Err(AccessOutcome::Denied);
+        }
         let creator = [self.creator_bearer.as_str()];
         let whoami = read_with(
             &*self.client.orka,
@@ -907,9 +921,9 @@ impl AccountMint {
     }
 }
 impl Mint for AccountMint {
-    fn mint(&self) -> MintFuture<'_> {
+    fn mint<'a>(&'a self, guard: Guard<'a>) -> MintFuture<'a> {
         Box::pin(async move {
-            self.renew().await.map_err(|outcome| match outcome {
+            self.renew(guard).await.map_err(|outcome| match outcome {
                 // Timeouts and dropped connections may pass; the current token is kept.
                 AccessOutcome::Unavailable
                 | AccessOutcome::Failed(ClusterFailure {

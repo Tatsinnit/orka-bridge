@@ -123,8 +123,10 @@ export default function TryTask({ documentId, agentName, model, modelProblem, bl
   // Home and Designer can show the same agent at once, so element ids are per instance.
   const instance = useId(); const fieldId = `task-${documentId}-${instance}`; const hintId = `task-hint-${documentId}-${instance}`;
   const composer = useRef<HTMLTextAreaElement>(null); const composing = useRef(false);
-  // The model each task was started with, by its place in this agent's list of tasks. Memory only.
-  const models = useRef(new Map<number, string | undefined>());
+  // The model each task was started with, by the cluster (or this computer) it ran on and its place in that
+  // conversation's list of tasks: each place keeps a conversation of its own. Memory only.
+  const models = useRef(new Map<string, string | undefined>());
+  const modelKey = (index: number) => `${place?.targetId ?? ''}#${index}`;
   const { snapshot, draft, setDraft, error, readError, command, awaitingTurn, pending, failed, act } = useTurn(documentId, blocked,
     { place: place && { targetId: place.targetId, providerId: place.providerId } });
   useEffect(() => {
@@ -173,7 +175,7 @@ export default function TryTask({ documentId, agentName, model, modelProblem, bl
     const index = turns.length;
     // A new conversation first, so the task starts clean. A refusal (a held or busy task) stops here.
     if (await act('agent_chat_new') !== true) return;
-    models.current.set(index, model);
+    models.current.set(modelKey(index), model);
     await act('agent_chat_send', message);
   });
   const status = pending.current?.uncertain ? 'Checking whether your task was accepted. Do not run it again.'
@@ -185,8 +187,9 @@ export default function TryTask({ documentId, agentName, model, modelProblem, bl
     : snapshot?.state === 'observationLost' && snapshot.error === 'accessLost' ? chatErrors.accessLost
     : snapshot ? states[snapshot.state] : 'Opening Try a task…';
   const routine = !status || status === states.ready || status === states.contextUnavailable && (!snapshot?.error || clusterErrors.includes(snapshot.error));
-  const canStop = !!snapshot && snapshot.state !== 'ready' && snapshot.state !== 'contextUnavailable';
-  const canReconnect = !!snapshot && snapshot.state !== 'contextUnavailable' && !snapshot.busy && (!snapshot.canSend || !!pending.current?.uncertain);
+  // A stranded task's lost access can only refuse again, so neither recovery is offered for it.
+  const canStop = !!snapshot && !stranded && snapshot.state !== 'ready' && snapshot.state !== 'contextUnavailable';
+  const canReconnect = !!snapshot && !stranded && snapshot.state !== 'contextUnavailable' && !snapshot.busy && (!snapshot.canSend || !!pending.current?.uncertain);
   const snapshotError = snapshot?.state === 'ready' && snapshot.error === 'connection'
     ? place ? `${place.name} could not be reached. Check Clusters, then try running the task again.` : localConnection
     : snapshot ? snapshotErrorMessage(snapshot) : undefined;
@@ -225,11 +228,11 @@ export default function TryTask({ documentId, agentName, model, modelProblem, bl
       {!recoveryOnCard && (canStop || canReconnect) && <div className="try-recovery">{recovery}</div>}
       {place && snapshot?.keptOnCluster && <p className="muted">Earlier tasks stay on {place.name}: Bridge couldn’t delete them.</p>}
     </form>
-    {current ? <Result label="Task result" turn={current} live={live} lost={snapshot?.error === 'accessLost' ? chatErrors.accessLost : undefined} waiting={waiting} model={models.current.get(turns.length - 1)} modelProblem={modelProblem}
+    {current ? <Result label="Task result" turn={current} live={live} lost={snapshot?.error === 'accessLost' ? chatErrors.accessLost : undefined} waiting={waiting} model={models.current.get(modelKey(turns.length - 1))} modelProblem={modelProblem}
       actions={recoveryOnCard ? recovery : <Button type="button" kind="secondary" disabled={!!reason} title={reason} onClick={() => { void run(current.message); }}>Run again</Button>} />
       : <p className="empty-state try-empty">No tasks run yet. The result shows here: what it used, what it answered, and how the task ended.</p>}
     {!!earlier.length && <Disclosure className="try-earlier" label={`Earlier tasks: ${earlier.length}`}>
-      <div className="try-earlier-list">{earlier.map(({ turn, index }) => <Result key={index} label="Earlier task" turn={turn} model={models.current.get(index)} modelProblem={modelProblem} />)}</div>
+      <div className="try-earlier-list">{earlier.map(({ turn, index }) => <Result key={index} label="Earlier task" turn={turn} model={models.current.get(modelKey(index))} modelProblem={modelProblem} />)}</div>
     </Disclosure>}
     {/* What Try a task keeps and what Stop can promise, from the native conversation path. */}
     <Disclosure className="try-about" label="About tasks here">

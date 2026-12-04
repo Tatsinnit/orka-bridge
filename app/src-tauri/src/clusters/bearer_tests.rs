@@ -21,7 +21,7 @@ impl FakeApi {
     }
 }
 impl Mint for FakeApi {
-    fn mint(&self) -> MintFuture<'_> {
+    fn mint<'a>(&'a self, _: Guard<'a>) -> MintFuture<'a> {
         Box::pin(async move {
             let n = self.calls.fetch_add(1, Ordering::SeqCst) + 2;
             // A real TokenRequest takes a moment; concurrent callers must share it.
@@ -309,4 +309,39 @@ async fn a_renewal_that_would_forget_a_valid_guard_loses_the_access_instead() {
     let guard = bearer.echo_guard();
     assert_eq!(guard.len(), RETIRED_LIMIT + 1, "no guard was dropped");
     assert_eq!(guard[0], "t1", "the new token was never adopted");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_token_a_renewal_issued_stays_guarded_whether_or_not_it_is_adopted() {
+    /// Issues `t2`, guards it as a real mint does before sending it, then fails as scripted.
+    struct Issues(Option<Refused>);
+    impl Mint for Issues {
+        fn mint<'a>(&'a self, guard: Guard<'a>) -> MintFuture<'a> {
+            Box::pin(async move {
+                let expires = Instant::now() + Duration::from_secs(600);
+                assert!(guard.add("t2", expires));
+                match self.0 {
+                    Some(refused) => Err(refused),
+                    None => Ok(Minted {
+                        token: "t2".into(),
+                        expires,
+                    }),
+                }
+            })
+        }
+    }
+    let unadopted = Bearer::minted(
+        first(Duration::from_secs(600)),
+        Arc::new(Issues(Some(Refused::Unreachable))),
+    );
+    tokio::time::advance(Duration::from_secs(500)).await;
+    assert_eq!(unadopted.token().await.as_deref(), Ok("t1"));
+    assert_eq!(unadopted.echo_guard(), ["t1", "t2"], "t2 was shown to Orka");
+    let adopted = Bearer::minted(first(Duration::from_secs(600)), Arc::new(Issues(None)));
+    assert_eq!(adopted.rejected("t1").await.as_deref(), Ok("t2"));
+    assert_eq!(
+        adopted.echo_guard(),
+        ["t2", "t1"],
+        "guarded once, as the current token"
+    );
 }

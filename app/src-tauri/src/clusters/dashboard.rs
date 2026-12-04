@@ -112,7 +112,7 @@ impl RemoteAccess {
             return Err(DashboardRefusal::Failed);
         }
         let minted = account
-            .issue(DASHBOARD_SECONDS)
+            .issue(DASHBOARD_SECONDS, None)
             .await
             .map_err(|_| DashboardRefusal::Failed)?;
         if !DashboardToken::fragment_safe(&minted.token) || minted.expires <= Instant::now() {

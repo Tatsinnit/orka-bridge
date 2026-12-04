@@ -26,9 +26,27 @@ pub(crate) enum Refused {
     Rejected,
 }
 pub(crate) type MintFuture<'a> = Pin<Box<dyn Future<Output = Result<Minted, Refused>> + Send + 'a>>;
-/// Mints a token for the one account the person confirmed, revalidating it as Use did.
+/// Mints a token for the one account the person confirmed, revalidating it as Use did. A mint
+/// guards each token it issues with `guard` before sending it anywhere.
 pub(crate) trait Mint: Send + Sync {
-    fn mint(&self) -> MintFuture<'_>;
+    fn mint<'a>(&'a self, guard: Guard<'a>) -> MintFuture<'a>;
+}
+/// Guards a token a renewal issued before it is first sent, so a reply to a request already
+/// under way that echoes it is refused while the renewal is still deciding whether to adopt it.
+#[derive(Clone, Copy)]
+pub(crate) struct Guard<'a>(&'a Mutex<Current>);
+impl Guard<'_> {
+    /// Guards `token` until `expires`. False when no guard can be added: it must not be sent.
+    pub(crate) fn add(&self, token: &str, expires: Instant) -> bool {
+        let now = Instant::now();
+        let mut current = self.0.lock().unwrap();
+        current.retired.retain(|(_, until)| *until > now);
+        if current.lost || current.retired.len() >= RETIRED_LIMIT {
+            return false;
+        }
+        current.retired.push((token.to_owned(), expires));
+        true
+    }
 }
 /// The access can no longer authenticate to Orka; it needs reconnecting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,9 +71,9 @@ struct Current {
     /// When this token was minted because Orka rejected the previous one.
     after_rejection: Option<Instant>,
     lost: bool,
-    /// Every token this bearer replaced that has not reached its recorded expiry: a renewal comes
-    /// before it, so the server may still accept one, and a reply that echoes it is refused like
-    /// the current one. Only expired ones are pruned; none still valid is ever dropped.
+    /// Every token this bearer replaced, or a renewal issued but has not adopted, that has not
+    /// reached its recorded expiry: the server may still accept one, and a reply that echoes it is
+    /// refused like the current one. Only expired ones are pruned; none still valid is dropped.
     retired: Vec<(String, Instant)>,
 }
 pub(crate) struct Bearer {
@@ -200,14 +218,17 @@ impl Bearer {
                 return Ok(current.token.clone());
             }
         }
-        let minted = self.mint.as_ref().unwrap().mint().await;
+        let minted = self.mint.as_ref().unwrap().mint(Guard(&self.current)).await;
         let now = Instant::now();
         let mut current = self.current.lock().unwrap();
         // The mint may outlast the token: whether it still works is judged after it.
         let expired = current.expires.is_some_and(|at| now >= at);
         let renewed = match minted {
             Ok(minted) if !minted.token.is_empty() && minted.expires > now => 'adopt: {
-                current.retired.retain(|(_, kept)| *kept > now);
+                // The adopted token is guarded as the current one from here on.
+                current
+                    .retired
+                    .retain(|(kept, until)| *until > now && *kept != minted.token);
                 let still_valid = current.expires.filter(|until| *until > now);
                 if let Some(until) = still_valid.filter(|_| current.token != minted.token) {
                     if current.retired.len() >= RETIRED_LIMIT {

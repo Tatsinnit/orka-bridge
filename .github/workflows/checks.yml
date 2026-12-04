@@ -672,9 +672,10 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && runner.os == 'Windows' && matrix.suite == 'bundle'
         with:
-          name: bridge-${{ matrix.artifact }}
+          # Kept on failure for the walk evidence; the normal name is uploaded only once verified below.
+          name: bridge-${{ matrix.artifact }}-unverified
           path: app/windows-artifact/
-          retention-days: 3
+          retention-days: 1
           if-no-files-found: error
           # The engine's licence tree has dot-directories (edk2's .pytool); without this they are dropped.
           include-hidden-files: true
@@ -686,7 +687,7 @@ jobs:
         if: runner.os == 'Windows' && matrix.suite == 'bundle'
         continue-on-error: true
         with:
-          name: bridge-${{ matrix.artifact }}
+          name: bridge-${{ matrix.artifact }}-unverified
           path: ${{ runner.temp }}/uploaded-windows-artifact
       - name: Wait for the uploaded Windows build to be listed
         if: runner.os == 'Windows' && matrix.suite == 'bundle' && steps.zip-download.outcome == 'failure'
@@ -695,7 +696,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: runner.os == 'Windows' && matrix.suite == 'bundle' && steps.zip-download.outcome == 'failure'
         with:
-          name: bridge-${{ matrix.artifact }}
+          name: bridge-${{ matrix.artifact }}-unverified
           path: ${{ runner.temp }}/uploaded-windows-artifact
       - name: Uploaded Windows build matches what was staged
         if: runner.os == 'Windows' && matrix.suite == 'bundle'
@@ -713,6 +714,14 @@ jobs:
           }
           Write-Output "Uploaded build has all $($staged.Count) staged files, byte for byte."
           & ../scripts/verify-windows-engine.ps1 -Artifact $uploaded -Native src-tauri/src/local_vm_native.rs -Inputs ../runtime/windows/runtime-inputs.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: runner.os == 'Windows' && matrix.suite == 'bundle'
+        with:
+          name: bridge-${{ matrix.artifact }}
+          path: ${{ runner.temp }}/uploaded-windows-artifact
+          retention-days: 3
+          if-no-files-found: error
+          include-hidden-files: true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && runner.os == 'macOS' && matrix.suite == 'bundle'
         with:

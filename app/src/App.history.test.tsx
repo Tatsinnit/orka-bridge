@@ -12,10 +12,12 @@ const pair = { documentId, name: 'reader', agent: '---\nname: reader\nmodel: lit
 const inventory = [{ key: 'one', context: 'team-one', service: 'control/orka', namespace: 'agents', stale: false, observedAt: 123, checkedAt: 123, agents: [] }];
 let agents: { id: string; name: string; path: string; available: boolean }[] = [];
 let places = inventory;
+let saveFails = false;
 const calls: string[] = [];
 function ipc() {
   mockIPC(command => {
     calls.push(command);
+    if (command === 'agent_save' && saveFails) throw Error('disk full');
     if (command === 'workspace_upgrade_status') return noUpgrade;
     if (command === 'setup_status') return { selected: null, localVm: 'idle', model: 'locked' };
     if (command === 'overview_files') return { state: 'complete', runActive: false, historyState: 'complete', runAgents: [], files: [] };
@@ -34,7 +36,7 @@ function ipc() {
 }
 beforeEach(() => {
   vi.stubGlobal('isTauri', true); localStorage.setItem('bridge.welcomeSeen.v1', '1');
-  agents = [{ id: documentId, name: 'reader', path: '/owned/reader.agent.md', available: true }]; places = inventory; calls.length = 0;
+  agents = [{ id: documentId, name: 'reader', path: '/owned/reader.agent.md', available: true }]; places = inventory; saveFails = false; calls.length = 0;
 });
 afterEach(() => { cleanup(); clearMocks(); vi.unstubAllGlobals(); localStorage.clear(); });
 
@@ -102,6 +104,25 @@ test('an entry whose agent or cluster is gone is skipped', async () => {
   await screen.findByRole('heading', { name: 'Clusters', level: 1 });
   await user.click(backButton());
   await waitFor(() => expect(shown()).toBe('Overview'));
+});
+
+test('Back that Designer refuses while a draft is not saved leaves history where the person is', async () => {
+  ipc(); const user = userEvent.setup(); render(<App />);
+  await launched();
+  await user.click(screen.getByRole('button', { name: 'Overview' }));
+  await user.click(screen.getByRole('button', { name: 'Designer' }));
+  await screen.findByRole('heading', { name: 'reader', level: 1 });
+  await user.click(screen.getByRole('button', { name: 'File' }));
+  saveFails = true;
+  fireEvent.change(screen.getByRole('textbox', { name: 'Agent file' }), { target: { value: 'Unsaved reader' } });
+  await screen.findByText('Not saved', undefined, { timeout: 3000 });
+  await user.click(backButton());
+  // Designer refuses to leave the unsaved draft, so File stays, and so does history's place on it.
+  await waitFor(() => expect(calls.filter(command => command === 'agent_save').length).toBeGreaterThan(0));
+  await new Promise(resolve => setTimeout(resolve, 50));
+  expect(view()).toBe('File');
+  await waitFor(() => expect(forwardButton().disabled).toBe(true));
+  expect(backButton().disabled).toBe(false);
 });
 
 test('Alt+Left and Alt+Right move through history, but not from a text field', async () => {

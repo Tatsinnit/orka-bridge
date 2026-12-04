@@ -214,6 +214,33 @@ fn odd_ids_and_names_are_dropped_not_offered() {
 }
 
 #[test]
+fn a_model_the_openai_style_route_cannot_serve_is_not_listed() {
+    let chat = r#""capabilities":{"type":"chat","supports":{"tool_calls":true}}"#;
+    let body = format!(
+        r#"{{"data":[{{"id":"messages-only",{chat},"supported_endpoints":["/v1/messages"]}},
+        {{"id":"no-endpoints",{chat},"supported_endpoints":[]}},{{"id":"odd-endpoints",{chat},"supported_endpoints":"/responses"}},
+        {{"id":"chat",{chat},"supported_endpoints":["/v1/messages","/chat/completions"]}},{{"id":"responses",{chat},"supported_endpoints":["/responses"]}},
+        {{"id":"unsaid",{chat}}},{{"id":"null",{chat},"supported_endpoints":null}}]}}"#
+    );
+    let catalog = parse(body.as_bytes()).unwrap();
+    assert_eq!(
+        catalog
+            .models()
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["chat", "responses", "unsaid", "null"]
+    );
+    assert_eq!(
+        require("messages-only", &catalog),
+        Err(CheckError::NotOffered {
+            wanted: "messages-only".into(),
+            catalog: catalog.clone()
+        })
+    );
+}
+
+#[test]
 fn token_types_are_checked_without_network() {
     for token in [b"gho_abc".as_slice(), b"ghu_abc", b"github_pat_11AB_cd"] {
         assert!(token_type_ok(token));

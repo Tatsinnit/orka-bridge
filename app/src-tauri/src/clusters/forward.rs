@@ -121,6 +121,23 @@ pub struct OrkaStreamTransport {
     read_only: bool,
     cancel_only: bool,
 }
+/// A reply `authorized` can check for a credential once it has arrived.
+trait Reply {
+    fn echoes(&self, secrets: &[String]) -> bool;
+}
+
+impl Reply for Value {
+    fn echoes(&self, secrets: &[String]) -> bool {
+        secrets.iter().any(|t| super::client::echoed(self, t))
+    }
+}
+
+impl Reply for (u16, Vec<u8>) {
+    fn echoes(&self, secrets: &[String]) -> bool {
+        echoes(&self.1, secrets)
+    }
+}
+
 impl OrkaStreamTransport {
     pub fn peer(&self) -> &ForwardPeer {
         &self.connection.peer
@@ -128,25 +145,35 @@ impl OrkaStreamTransport {
     /// Sends with the current bearer. Orka authenticates a request before acting on it, so a
     /// rejected bearer means nothing was done: it is renewed once and the request sent once
     /// more, never again. An impossible renewal is reported as the rejection, and a renewed
-    /// bearer rejected again loses the access.
-    async fn authorized<T, F, Fut>(&self, send: F) -> Result<T, ErrorKind>
+    /// bearer rejected again loses the access. Waiting for a bearer counts against `deadline`,
+    /// and nothing is sent once it has passed.
+    async fn authorized<T, F, Fut>(&self, deadline: Instant, send: F) -> Result<T, ErrorKind>
     where
+        T: Reply,
         F: Fn(String) -> Fut,
         Fut: Future<Output = Result<T, ErrorKind>>,
     {
-        let bearer = self
-            .bearer
-            .token()
+        let send = |bearer: String| {
+            let late = Instant::now() >= deadline;
+            let sent = (!late).then(|| send(bearer));
+            async move {
+                match sent {
+                    Some(sent) => sent.await,
+                    None => Err(ErrorKind::Deadline),
+                }
+            }
+        };
+        let bearer = timeout_at(deadline, self.bearer.token())
             .await
+            .map_err(|_| ErrorKind::Deadline)?
             .map_err(|_| ErrorKind::Authentication)?;
-        match send(bearer.clone()).await {
+        match self.unechoed(&bearer, send(bearer.clone()).await) {
             Err(ErrorKind::Authentication) => {
-                let renewed = self
-                    .bearer
-                    .rejected(&bearer)
+                let renewed = timeout_at(deadline, self.bearer.rejected(&bearer))
                     .await
+                    .map_err(|_| ErrorKind::Deadline)?
                     .map_err(|_| ErrorKind::Authentication)?;
-                let retried = send(renewed.clone()).await;
+                let retried = self.unechoed(&renewed, send(renewed.clone()).await);
                 if matches!(retried, Err(ErrorKind::Authentication)) {
                     self.bearer.rejected_again(&renewed).await;
                 }
@@ -154,6 +181,19 @@ impl OrkaStreamTransport {
             }
             other => other,
         }
+    }
+    /// Checks a reply again once it has arrived: a renewal may have shown Orka another token
+    /// while it was pending, and a token is guarded before it is first sent.
+    fn unechoed<T: Reply>(
+        &self,
+        bearer: &str,
+        reply: Result<T, ErrorKind>,
+    ) -> Result<T, ErrorKind> {
+        let value = reply?;
+        if value.echoes(&self.guarded(bearer)) {
+            return Err(ErrorKind::Response);
+        }
+        Ok(value)
     }
     /// What a reply sent with `bearer` must not carry: that bearer, the creator's credential, and
     /// every token of this access the server may still accept, a renewed one's predecessor too.
@@ -259,7 +299,7 @@ impl RunTransport for OrkaStreamTransport {
             }
             let path = format!("tasks/{name}/cancel");
             let body = serde_json::json!({"uid":uid});
-            self.authorized(|bearer| {
+            self.authorized(deadline, |bearer| {
                 let (path, body) = (&path, &body);
                 async move {
                     let guarded = self.guarded(&bearer);
@@ -331,7 +371,7 @@ impl RunTransport for OrkaStreamTransport {
                 }
             }
             let after = after.map(|a| a.to_string());
-            self.authorized(|bearer| {
+            self.authorized(deadline, |bearer| {
                 let after = after.as_deref();
                 async move {
                     let guarded = self.guarded(&bearer);
@@ -390,8 +430,7 @@ impl OrkaStreamTransport {
             ChatMethod::Post => "POST",
             ChatMethod::Delete => "DELETE",
         };
-        self.authorized(|bearer| async move {
-            let deadline = Instant::now() + REQUEST_TIMEOUT;
+        self.authorized(deadline, |bearer| async move {
             let (status, bytes) = self
                 .connection
                 .exchange(method, uri, &bearer, body, deadline)
@@ -640,6 +679,11 @@ impl Connection {
             let mut sender = self.sender.lock().await;
             let sender = sender.as_mut().ok_or(ErrorKind::Transport)?;
             sender.ready().await.map_err(|_| ErrorKind::Transport)?;
+            // The timeout is checked only after this future is polled: a sender ready at once
+            // would otherwise dispatch a write after the caller's deadline.
+            if Instant::now() >= deadline {
+                return Err(ErrorKind::Deadline);
+            }
             let response = sender
                 .send_request(request)
                 .await
@@ -803,8 +847,52 @@ fn kube_error(error: kube::Error) -> ErrorKind {
 
 #[cfg(test)]
 mod tests {
+    use super::super::bearer::{Bearer, Guard, Mint, MintFuture, Minted};
     use super::*;
     use std::sync::Arc;
+    fn fixture_transport(bearer: Arc<Bearer>) -> OrkaStreamTransport {
+        OrkaStreamTransport {
+            connection: Connection {
+                peer: ForwardPeer {
+                    pod_name: "fixture".into(),
+                    pod_namespace: "fixture".into(),
+                    pod_uid: "fixture".into(),
+                    port: 80,
+                },
+                sender: AsyncMutex::new(None),
+                drivers: Mutex::new(Drivers {
+                    forward: None,
+                    http: None,
+                }),
+                closing: AsyncMutex::new(None),
+                closed: AtomicBool::new(false),
+            },
+            namespace: "agents".into(),
+            provider: String::new(),
+            bearer,
+            creator_bearer: "fixture-creator".into(),
+            current: ClusterClient::new(kube::config::Kubeconfig::default(), Arc::new(PodOrkaRead)),
+            creator: Client::try_from(kube::Config::new("https://127.0.0.1:1".parse().unwrap()))
+                .unwrap(),
+            binding: TargetBinding {
+                cluster_identity: "fixture-cluster".into(),
+                context_id: ContextId(Uuid::new_v4()),
+                context_name: "test".into(),
+                server_address: "https://127.0.0.1:1".into(),
+                service_name: "orka".into(),
+                service_namespace: "control".into(),
+                service_uid: "svc".into(),
+                deployment_name: "orka".into(),
+                deployment_namespace: "control".into(),
+                deployment_uid: "dep".into(),
+                watched_namespace: "agents".into(),
+                image: "fixture-image".into(),
+                api_port: 8080,
+            },
+            read_only: true,
+            cancel_only: false,
+        }
+    }
     #[test]
     fn a_reply_echoing_a_bearer_through_json_escapes_is_refused() {
         let (bearer, creator) = ("fixture-access-token", "fixture-creator-token");
@@ -965,11 +1053,10 @@ mod tests {
     // no renewal can help, so the access is lost and nothing is sent a third time.
     #[tokio::test(start_paused = true)]
     async fn a_renewed_bearer_rejected_again_loses_the_access_without_another_send() {
-        use super::super::bearer::{Bearer, Mint, MintFuture, Minted};
         /// Mints the renewed token, as TokenRequest would for the confirmed account.
         struct Renew;
         impl Mint for Renew {
-            fn mint(&self) -> MintFuture<'_> {
+            fn mint<'a>(&'a self, _: Guard<'a>) -> MintFuture<'a> {
                 Box::pin(async {
                     Ok(Minted {
                         token: "renewed-fixture-token".into(),
@@ -985,54 +1072,16 @@ mod tests {
             },
             Arc::new(Renew),
         ));
-        let transport = OrkaStreamTransport {
-            connection: Connection {
-                peer: ForwardPeer {
-                    pod_name: "fixture".into(),
-                    pod_namespace: "fixture".into(),
-                    pod_uid: "fixture".into(),
-                    port: 80,
-                },
-                sender: AsyncMutex::new(None),
-                drivers: Mutex::new(Drivers {
-                    forward: None,
-                    http: None,
-                }),
-                closing: AsyncMutex::new(None),
-                closed: AtomicBool::new(false),
-            },
-            namespace: "agents".into(),
-            provider: String::new(),
-            bearer: bearer.clone(),
-            creator_bearer: "fixture-creator".into(),
-            current: ClusterClient::new(kube::config::Kubeconfig::default(), Arc::new(PodOrkaRead)),
-            creator: Client::try_from(kube::Config::new("https://127.0.0.1:1".parse().unwrap()))
-                .unwrap(),
-            binding: TargetBinding {
-                cluster_identity: "fixture-cluster".into(),
-                context_id: ContextId(Uuid::new_v4()),
-                context_name: "test".into(),
-                server_address: "https://127.0.0.1:1".into(),
-                service_name: "orka".into(),
-                service_namespace: "control".into(),
-                service_uid: "svc".into(),
-                deployment_name: "orka".into(),
-                deployment_namespace: "control".into(),
-                deployment_uid: "dep".into(),
-                watched_namespace: "agents".into(),
-                image: "fixture-image".into(),
-                api_port: 8080,
-            },
-            read_only: true,
-            cancel_only: false,
-        };
+        let transport = fixture_transport(bearer.clone());
         let sent = Mutex::new(Vec::new());
         let send = |bearer: String| {
             sent.lock().unwrap().push(bearer);
-            async { Err::<(), _>(ErrorKind::Authentication) }
+            async { Err::<Value, _>(ErrorKind::Authentication) }
         };
         assert_eq!(
-            transport.authorized(send).await,
+            transport
+                .authorized(Instant::now() + REQUEST_TIMEOUT, send)
+                .await,
             Err(ErrorKind::Authentication)
         );
         assert_eq!(
@@ -1041,9 +1090,157 @@ mod tests {
         );
         assert!(bearer.lost(), "lost at once, not on the next request");
         assert_eq!(
-            transport.authorized(send).await,
+            transport
+                .authorized(Instant::now() + REQUEST_TIMEOUT, send)
+                .await,
             Err(ErrorKind::Authentication)
         );
         assert_eq!(sent.lock().unwrap().len(), 2);
+    }
+    /// Issues the renewed token, guards it, and shows it to Orka (as the identity check does),
+    /// then waits to be released before the renewal adopts it.
+    struct Gated {
+        shown: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    impl Mint for Gated {
+        fn mint<'a>(&'a self, guard: Guard<'a>) -> MintFuture<'a> {
+            Box::pin(async move {
+                let expires = Instant::now() + Duration::from_secs(600);
+                assert!(guard.add("renewed-fixture-token", expires));
+                self.shown.notify_one();
+                self.release.notified().await;
+                Ok(Minted {
+                    token: "renewed-fixture-token".into(),
+                    expires,
+                })
+            })
+        }
+    }
+    // Reads, writes and cancellations all send through `authorized`. A renewal that shows Orka a
+    // new token while a request is pending must not let that request's reply carry it, neither
+    // while the renewal is still under way nor after it adopts the token.
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_reply_echoing_a_token_issued_by_a_concurrent_renewal_is_refused() {
+        for adopted_first in [false, true] {
+            let mint = Arc::new(Gated {
+                shown: Default::default(),
+                release: Default::default(),
+            });
+            let bearer = Arc::new(Bearer::minted(
+                Minted {
+                    token: "first-fixture-token".into(),
+                    expires: Instant::now() + Duration::from_secs(600),
+                },
+                mint.clone(),
+            ));
+            let transport = fixture_transport(bearer.clone());
+            let reply = tokio::sync::Notify::new();
+            // As the real senders do: the guard is taken when the request is sent.
+            let send = |bearer: String| {
+                let guarded = transport.guarded(&bearer);
+                let reply = &reply;
+                async move {
+                    reply.notified().await;
+                    let value = serde_json::json!({"status":{"answer":"renewed-fixture-token"}});
+                    if guarded
+                        .iter()
+                        .any(|t| super::super::client::echoed(&value, t))
+                    {
+                        return Err(ErrorKind::Response);
+                    }
+                    Ok(value)
+                }
+            };
+            let request = async {
+                let result = transport
+                    .authorized(Instant::now() + REQUEST_TIMEOUT, send)
+                    .await;
+                mint.release.notify_one();
+                result
+            };
+            let renewal = bearer.rejected("first-fixture-token");
+            // The reply arrives while the renewal is still deciding, or once it has adopted.
+            let arrive = async {
+                mint.shown.notified().await;
+                if adopted_first {
+                    mint.release.notify_one();
+                    while bearer.peek() != "renewed-fixture-token" {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                reply.notify_one();
+            };
+            let (pending, renewed, ()) = tokio::join!(request, renewal, arrive);
+            assert_eq!(
+                pending,
+                Err(ErrorKind::Response),
+                "adopted first: {adopted_first}"
+            );
+            assert_eq!(renewed.as_deref(), Ok("renewed-fixture-token"));
+        }
+    }
+    /// A renewal that never finishes, as a stalled sign-in or cluster would.
+    struct Stalled;
+    impl Mint for Stalled {
+        fn mint<'a>(&'a self, _: Guard<'a>) -> MintFuture<'a> {
+            Box::pin(std::future::pending())
+        }
+    }
+    // Waiting for a bearer, the first send and the one retry all spend the caller's budget: once it
+    // has passed, nothing more is sent and the caller hears Deadline at its deadline.
+    #[tokio::test(start_paused = true)]
+    async fn authorization_and_its_one_retry_stay_inside_the_caller_deadline() {
+        let first = || Minted {
+            token: "first-fixture-token".into(),
+            expires: Instant::now() + Duration::from_secs(600),
+        };
+        let budget = Duration::from_secs(5);
+        let sent = Mutex::new(Vec::new());
+        let rejected = |bearer: String| {
+            sent.lock().unwrap().push(bearer);
+            async { Err::<Value, _>(ErrorKind::Authentication) }
+        };
+        // A renewal that is due, or one for a rejection, stalls past the deadline.
+        for due in [true, false] {
+            sent.lock().unwrap().clear();
+            let transport = fixture_transport(Arc::new(Bearer::minted(first(), Arc::new(Stalled))));
+            if due {
+                tokio::time::advance(Duration::from_secs(500)).await;
+            }
+            let start = Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(60),
+                transport.authorized(start + budget, rejected),
+            )
+            .await;
+            assert_eq!(result, Ok(Err(ErrorKind::Deadline)), "due: {due}");
+            assert_eq!(Instant::now() - start, budget, "due: {due}");
+            assert_eq!(sent.lock().unwrap().len(), usize::from(!due), "due: {due}");
+        }
+        // A rejected first send that used up the budget is not retried, however fast the renewal.
+        sent.lock().unwrap().clear();
+        struct Renew;
+        impl Mint for Renew {
+            fn mint<'a>(&'a self, _: Guard<'a>) -> MintFuture<'a> {
+                Box::pin(async {
+                    Ok(Minted {
+                        token: "renewed-fixture-token".into(),
+                        expires: Instant::now() + Duration::from_secs(600),
+                    })
+                })
+            }
+        }
+        let transport = fixture_transport(Arc::new(Bearer::minted(first(), Arc::new(Renew))));
+        let slow = |bearer: String| {
+            sent.lock().unwrap().push(bearer);
+            async move {
+                tokio::time::sleep(budget).await;
+                Err::<Value, _>(ErrorKind::Authentication)
+            }
+        };
+        let result = transport.authorized(Instant::now() + budget, slow).await;
+        assert_eq!(result, Err(ErrorKind::Deadline));
+        assert_eq!(*sent.lock().unwrap(), ["first-fixture-token"]);
     }
 }

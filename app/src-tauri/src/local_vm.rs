@@ -1939,11 +1939,12 @@ impl LocalVm {
                     Err(RuntimeError::Closed
                         | RuntimeError::Image(crate::runtime::image_types::ImageError::Cancelled))
                 );
-            // Native preflight/version policy refuses before creating a session.
-            // Its retained journal still needs explicit release for replacement.
+            // Native preflight/version policy and the engine check refuse before creating
+            // a session. Its retained journal still needs explicit release for replacement.
             let custody_safe = result.is_ok()
                 || cancelled_error
                 || matches!(&result, Err(RuntimeError::Preflight(_)
+                    | RuntimeError::EngineIncomplete(_)
                     | RuntimeError::Image(crate::runtime::image_types::ImageError::WorkspaceUpdateRequired
                         | crate::runtime::image_types::ImageError::WorkspaceVersionUnsupported)));
             // Launch has joined native cleanup. Sample custody before taking facade locks.
@@ -3643,6 +3644,46 @@ fn facade_cancel_pending_launch_preserves_safe_refusal() {
                 });
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn facade_incomplete_engine_keeps_adopted_fresh_journal_recoverable() {
+    // The engine beside Bridge is checked before admission, so an adopted fresh
+    // journal is never consumed when it is incomplete.
+    struct IncompleteEngine;
+    impl LocalFactory for IncompleteEngine {
+        fn creation_consumed(&self) -> Option<bool> {
+            Some(false)
+        }
+        fn launch(
+            &self,
+            _: watch::Receiver<bool>,
+            _: Arc<dyn Fn(LocalProgress) + Send + Sync>,
+        ) -> StartFuture<'_> {
+            Box::pin(async { Err(RuntimeError::EngineIncomplete(None)) })
+        }
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let vm = LocalVm::new(Arc::new(IncompleteEngine));
+            let mut fresh = UpgradeStatusDto::none();
+            fresh.state = "fresh";
+            fresh.can_replace = true;
+            fresh.can_restore = true;
+            vm.cache_upgrade_status(fresh);
+            vm.start();
+            let startup = vm.inner.state.lock().unwrap().startup.take().unwrap();
+            assert!(startup.await.unwrap(), "refusal must leave custody safe");
+            assert_eq!(vm.status(), LocalVmStatus::Failed);
+            let dto = vm.upgrade_cache.lock().unwrap().clone().unwrap();
+            assert_eq!(dto.state, "fresh");
+            assert_eq!(dto.error, None);
+            assert!(dto.can_replace && dto.can_restore);
+        });
 }
 
 #[cfg(test)]

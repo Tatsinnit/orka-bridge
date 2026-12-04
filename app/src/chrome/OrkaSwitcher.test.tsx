@@ -111,6 +111,30 @@ test('a remembered cluster not connected in this run opens in Clusters without a
   expect(calls.map(call => call.command)).toEqual(['cluster_places']);
 });
 
+test('a cluster confirmed earlier but now stale opens in Clusters and never clears the cluster in use', async () => {
+  let places = [remembered('k-stale-a', 'team-a'), remembered('k-stale-b', 'team-b')];
+  let selectedKey = 'k-stale-a';
+  mockIPC((command, args) => {
+    calls.push({ command, args });
+    if (command === 'cluster_places') return { places, selectedKey, persistenceState: 'complete', accessLost: false };
+    if (command === 'cluster_select') return { target, providers: [provider] };
+    return null;
+  });
+  const user = userEvent.setup(); const { onPlace, onClusters, button } = switcher({ kind: 'cluster', target, providers: [provider], providerId: provider.id });
+  // A is confirmed in this run while native has it selected.
+  await user.click(button); await screen.findByRole('menu'); await user.keyboard('{Escape}');
+  // B is chosen elsewhere, then observation marks A stale.
+  const staleA = { ...places[0], stale: true };
+  places = [staleA, places[1]]; selectedKey = 'k-stale-b'; calls.length = 0;
+  await user.click(button);
+  const row = await screen.findByRole('menuitemradio', { name: 'team-a' });
+  expect(row.textContent).toContain('Connect again');
+  await user.click(row);
+  expect(onClusters).toHaveBeenCalledWith(staleA);
+  expect(onPlace).not.toHaveBeenCalled();
+  expect(calls.map(call => call.command)).toEqual(['cluster_places']);
+});
+
 test('a selection that replies after a newer place choice changes nothing, whether it succeeded or failed', async () => {
   for (const outcome of ['selected', 'refused'] as const) {
     let release!: () => void;

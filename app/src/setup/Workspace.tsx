@@ -33,11 +33,11 @@ export default function Workspace({ status, busy, stopping, starting, error, act
 }) {
   const [agents, setAgents] = useState<AgentEntry[]>();
   const [path, setPath] = useState<string>();
-  // A failed start's details start open, as the board shows: the stage and what the workspace reported. A stop's stay closed.
+  // Every failure's details start folded: they carry raw native text, shown only when the person asks with Show details.
   // The choice is kept per failure and read during render, so a new failure never draws with the last one's state, even for one frame.
   const failureKey = `${status.localVm}/${status.workspaceFailure?.operation ?? ''}/${status.workspaceFailure?.cause ?? ''}`;
   const [detailsChoice, setDetailsChoice] = useState<{ key: string; open: boolean }>();
-  const details = detailsChoice?.key === failureKey ? detailsChoice.open : status.workspaceFailure?.operation !== 'stop';
+  const details = detailsChoice?.key === failureKey && detailsChoice.open;
   const setDetails = (open: boolean) => setDetailsChoice({ key: failureKey, open });
   const [quitError, setQuitError] = useState(false);
   const [quitting, setQuitting] = useState(false);

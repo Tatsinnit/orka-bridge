@@ -504,9 +504,8 @@ try {
     // Only a starting workspace shows its progress bar.
     const starting = state === 'starting-after-quit-synthetic';
     if (probe.heading !== 'This computer' || probe.bar !== starting || probe.choices || probe.runs || probe.firstTest !== 'attempted' || !probe.grid) fail('invalid returning workspace');
-    // A failed start opens its diagnostics as the board shows; every other state, a stop's failure included, starts folded.
-    const opensDetails = ['failed', 'stopped-unexpectedly'].includes(state);
-    if (!probe.text.includes('Agents') || !probe.text.includes('Files') || probe.detailsOpen !== opensDetails) fail(opensDetails ? 'facts or open start-failure diagnostics missing' : 'facts or folded diagnostics missing');
+    // Every state starts with its diagnostics folded, a failed start's included; the capture below opens them with Show details.
+    if (!probe.text.includes('Agents') || !probe.text.includes('Files') || probe.detailsOpen) fail('facts or folded diagnostics missing');
     if (probe.buttons.some(label => ['Start', 'Stop', 'Stop the workspace'].includes(label)) || !starting && probe.buttons.includes('Cancel')) fail('obsolete workspace action');
     if (size === 'compact' && (probe.width !== 540 || probe.height !== 640)) fail('minimum viewport is not 540x640');
     if (state === 'ready' && (probe.pill !== 'Ready' || probe.primary.length)) fail('Ready must have no primary action');

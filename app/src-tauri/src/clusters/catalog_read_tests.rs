@@ -163,7 +163,7 @@ async fn catalog_command_rejects_unconfirmed_ids_without_reading_configuration()
 /// Mints the renewed token, as TokenRequest would for the confirmed account.
 struct Renew;
 impl Mint for Renew {
-    fn mint(&self) -> MintFuture<'_> {
+    fn mint<'a>(&'a self, _: Guard<'a>) -> MintFuture<'a> {
         Box::pin(async {
             Ok(Minted {
                 token: "renewed-fixture-token".into(),
@@ -225,4 +225,84 @@ async fn a_renewed_token_rejected_again_loses_the_access_without_another_read() 
         .await
         .is_err());
     assert_eq!(*read.calls.lock().unwrap(), 2);
+}
+/// Issues the renewed token, guards it and shows it to Orka (as the identity check does), then
+/// waits to be released before the renewal adopts it.
+struct Gated {
+    shown: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+impl Mint for Gated {
+    fn mint<'a>(&'a self, guard: Guard<'a>) -> MintFuture<'a> {
+        Box::pin(async move {
+            let expires = Instant::now() + Duration::from_secs(600);
+            assert!(guard.add("renewed-fixture-token", expires));
+            self.shown.notify_one();
+            self.release.notified().await;
+            Ok(Minted {
+                token: "renewed-fixture-token".into(),
+                expires,
+            })
+        })
+    }
+}
+/// Answers once released, echoing the token the renewal issued.
+struct Delayed(tokio::sync::Notify);
+impl OrkaRead for Delayed {
+    fn get<'a>(
+        &'a self,
+        _: &'a Client,
+        _: &'a TargetBinding,
+        _: &'a str,
+        _: OrkaResource,
+        _: &'a str,
+        _: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, AccessOutcome>> + Send + 'a>> {
+        Box::pin(async move {
+            self.0.notified().await;
+            Ok(json!({"items":[],"metadata":{},"status":{"answer":"renewed-fixture-token"}}))
+        })
+    }
+}
+// A renewal that shows Orka a new token while a read is pending must not let the read's reply
+// carry it, neither while the renewal is still under way nor after it adopts the token.
+#[tokio::test(start_paused = true)]
+async fn a_pending_reply_echoing_a_token_issued_by_a_concurrent_renewal_is_refused() {
+    for adopted_first in [false, true] {
+        let mint = Arc::new(Gated {
+            shown: Default::default(),
+            release: Default::default(),
+        });
+        let read = Arc::new(Delayed(Default::default()));
+        let mut access = access(Arc::new(Read {
+            pages: vec![],
+            calls: Mutex::new(0),
+        }));
+        access.bearer = Arc::new(Bearer::minted(
+            Minted {
+                token: "first-fixture-token".into(),
+                expires: Instant::now() + Duration::from_secs(600),
+            },
+            mint.clone(),
+        ));
+        let pending = async {
+            let reply = access.read_via(&*read, OrkaResource::Agents, None).await;
+            mint.release.notify_one();
+            reply
+        };
+        let renewal = access.bearer.rejected("first-fixture-token");
+        let arrive = async {
+            mint.shown.notified().await;
+            if adopted_first {
+                mint.release.notify_one();
+                while access.bearer.peek() != "renewed-fixture-token" {
+                    tokio::task::yield_now().await;
+                }
+            }
+            read.0.notify_one();
+        };
+        let (reply, renewed, ()) = tokio::join!(pending, renewal, arrive);
+        assert!(reply.is_err(), "adopted first: {adopted_first}: {reply:?}");
+        assert_eq!(renewed.as_deref(), Ok("renewed-fixture-token"));
+    }
 }

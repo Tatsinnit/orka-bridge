@@ -167,7 +167,14 @@ export default function App() {
   const observeCreating = useCallback((value: boolean) => { if (creatingShown.current && !value) appMove.current?.(); creatingShown.current = value; setCreatingAgent(value); }, []);
   const [documentAction, setDocumentAction] = useState<DocumentAction>();
   const actionSequence = useRef(0);
-  const handleDocumentAction = useCallback((id: number) => setDocumentAction(current => current?.id === id ? undefined : current), []);
+  // Back and Forward wait to hear whether Designer applied the view they asked for.
+  const restoreOutcome = useRef<{ id: number; settle: (applied: boolean) => void }>(undefined);
+  const settleRestore = useCallback((id: number, applied: boolean) => {
+    if (restoreOutcome.current?.id !== id) return;
+    restoreOutcome.current.settle(applied); restoreOutcome.current = undefined;
+  }, []);
+  const handleDocumentAction = useCallback((id: number) => { settleRestore(id, true); setDocumentAction(current => current?.id === id ? undefined : current); }, [settleRestore]);
+  const refuseDocumentAction = useCallback((id: number) => settleRestore(id, false), [settleRestore]);
   const [exampleAttempt, setExampleAttempt] = useState(0);
   const [setup, setSetup] = useState<SetupStatus>();
   const [setupReadOnly, setSetupReadOnly] = useState(true);
@@ -464,16 +471,18 @@ export default function App() {
     if (item) localCluster.current?.showCluster(item, snapshot?.selectedKey === key); else localCluster.current?.showPlaces();
   };
   // Back and Forward go where the sidebar, the agent picker and the Clusters list go, through the same calls.
-  const restorePlace = (target: Location) => {
+  const restorePlace = (target: Location): Promise<boolean> | undefined => {
     setDocumentAction(undefined); setSidebarOpen(false);
+    if (restoreOutcome.current) settleRestore(restoreOutcome.current.id, true);
     if (target.page === 'Designer') {
       if (target.creating) { openDesigner(undefined, true); return; }
       const id = target.documentId;
       if (!id) { if (exampleOpen) setPage('Designer'); else openDesigner(); return; }
       // Switching agents saves pending edits first, as the picker does; the view follows once the agent is open.
       if (exampleOpen && id === documentId) setPage('Designer'); else openDesigner(id);
-      setDocumentAction({ id: ++actionSequence.current, documentId: id, action: target.view === 'Try' ? 'chat' : target.view === 'File' ? 'file' : 'open' });
-      return;
+      const action = ++actionSequence.current;
+      setDocumentAction({ id: action, documentId: id, action: target.view === 'Try' ? 'chat' : target.view === 'File' ? 'file' : 'open' });
+      return new Promise(settle => { restoreOutcome.current = { id: action, settle }; });
     }
     setPage(target.page);
     if (target.page !== 'Clusters') return;
@@ -564,7 +573,7 @@ export default function App() {
           // Designer's own gate for the agent it has open (unsaved edits, missing instructions, pending reloads).
           blockedFor={id => designerChat?.documentId === id ? designerChat.reason : undefined} />
         {page === 'Designer' && overviewNotice && <p className="muted" role="status">{overviewNotice}</p>}
-        {exampleOpen && <div hidden={page !== 'Designer'}><Example key={exampleAttempt} sampleRevision={sampleRevision} actionRequest={documentAction} onActionHandled={handleDocumentAction} agentsRevision={agentsRevision} onRegistered={() => setAgentsRevision(value => value + 1)} documentId={documentId} persistInitialSelection={persistInitialSelection} openDocumentRequest={openDocumentRequest} newAgentRequest={newAgentRequest} onNewAgentHandled={() => setNewAgentRequest(0)} onDocument={setDocumentId} remote={remote} accessLost={accessLost} catalogPaused={!remote && automaticTestPending} catalogKey={catalogReady ? catalogEpoch : undefined} localCatalogBlocker={setup?.selected !== 'localVm' || localOff ? undefined : !workspaceReady || workspaceBusy ? 'workspace' : !catalogConnected || setup.model === 'locked' ? 'ai' : undefined} place={place} onChooseCluster={() => setPage('Clusters')} workspaceReady={workspaceReady && !workspaceBusy} localUnavailable={localOff ? unavailableCopy.detail : undefined} workspaceWaiting={workspaceExited(setup) && !workspaceBusy ? stoppedWaiting : undefined} setupPending={exampleReadOnly} active={page === 'Designer'} onPair={observePair} onRun={observeRun} onSaveState={observeSave} onStale={observeStale} onSeeInOverview={seeInOverview} startSend={startSend} onChatBlocked={observeChatBlocked} onView={setDesignerView} onCreating={observeCreating} /></div>}
+        {exampleOpen && <div hidden={page !== 'Designer'}><Example key={exampleAttempt} sampleRevision={sampleRevision} actionRequest={documentAction} onActionHandled={handleDocumentAction} onActionRefused={refuseDocumentAction} agentsRevision={agentsRevision} onRegistered={() => setAgentsRevision(value => value + 1)} documentId={documentId} persistInitialSelection={persistInitialSelection} openDocumentRequest={openDocumentRequest} newAgentRequest={newAgentRequest} onNewAgentHandled={() => setNewAgentRequest(0)} onDocument={setDocumentId} remote={remote} accessLost={accessLost} catalogPaused={!remote && automaticTestPending} catalogKey={catalogReady ? catalogEpoch : undefined} localCatalogBlocker={setup?.selected !== 'localVm' || localOff ? undefined : !workspaceReady || workspaceBusy ? 'workspace' : !catalogConnected || setup.model === 'locked' ? 'ai' : undefined} place={place} onChooseCluster={() => setPage('Clusters')} workspaceReady={workspaceReady && !workspaceBusy} localUnavailable={localOff ? unavailableCopy.detail : undefined} workspaceWaiting={workspaceExited(setup) && !workspaceBusy ? stoppedWaiting : undefined} setupPending={exampleReadOnly} active={page === 'Designer'} onPair={observePair} onRun={observeRun} onSaveState={observeSave} onStale={observeStale} onSeeInOverview={seeInOverview} startSend={startSend} onChatBlocked={observeChatBlocked} onView={setDesignerView} onCreating={observeCreating} /></div>}
         <Overview onNewAgent={() => openDesigner(undefined, true)} localAiConnected={overviewAiConnected} active={page === 'Overview'} runBusy={firstTest === 'running' || !!run?.busy} activeDocumentId={firstTest === 'running' ? SAMPLE_DOCUMENT_ID : run?.busy?.documentId} workspaceKey={`${setup?.localVm ?? 'unknown'}/${workspaceBusy}`} workspaceNote={overviewWorkspaceNote} localUnavailable={localOff} filesRevision={agentsRevision} placesRevision={placesRevision} onCounts={setOverviewCounts} onSavedCount={setSavedAgents}
           onOpenDocument={(id, key) => { void openOverviewDocument(id, 'open', key); }}
           onChatDocument={id => openOverviewDocument(id, 'chat')}

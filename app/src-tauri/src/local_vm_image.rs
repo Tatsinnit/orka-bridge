@@ -350,21 +350,26 @@ pub(super) fn prepare_installation(
     if *closed.borrow() {
         return Err(RuntimeError::Closed);
     }
-    progress(LocalProgress::Image(ImageProgress::Verifying));
+    let verifying = || progress(LocalProgress::Image(ImageProgress::Verifying));
     let mut source = source.clone();
     let existing = if let Some(journal) = &custody.0 {
+        verifying();
         match open_selected(&mut source, journal) {
             Ok(image) => Some(image),
             Err(RuntimeError::Image(ImageError::RetainedImage)) => None,
             Err(error) => return Err(error),
         }
     } else {
-        match super::reopen(root, &mut source)? {
+        // A missing or malformed saved record fails before verification has begun.
+        match super::reopen(root, &mut source, verifying)? {
             Some((journal, image)) => {
                 custody.0 = Some(journal);
                 Some(image)
             }
-            None => None,
+            None => {
+                verifying();
+                None
+            }
         }
     };
     let resolved = match &source {
