@@ -64,6 +64,7 @@ jobs:
           - os: windows-2022
             artifact: windows-x64
             suite: bundle
+            timeout: 45
             rust-cache: app-windows-2022-bundle-rust-1.98.1
           # Keep cold Mac debug/helper checks separate from release checks too.
           - os: macos-15
@@ -312,6 +313,144 @@ jobs:
           New-Item -ItemType Directory $env:BRIDGE_DEV_IMAGE_DIR | Out-Null
           node ../scripts/native-recovery-windows.mjs src-tauri/target/debug/orka-bridge.exe windows-artifact/native-workspace-upgrade workspace-upgrade
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      # After the walks, which need a fresh profile. Packages the release executable already
+      # in windows-artifact and the engine verified above: no rebuild and no binary patching,
+      # so the installed executable is byte-identical to the ZIP's.
+      - name: Windows installer
+        if: runner.os == 'Windows' && matrix.suite == 'bundle'
+        timeout-minutes: 15
+        run: |
+          cmp src-tauri/target/release/orka-bridge.exe windows-artifact/orka-bridge.exe
+          npm run tauri -- bundle --bundles nsis --no-sign --no-binary-patching --config src-tauri/installer/windows.conf.json
+          cmp src-tauri/target/release/orka-bridge.exe windows-artifact/orka-bridge.exe
+          setups=(src-tauri/target/release/bundle/nsis/*-setup.exe)
+          test "${#setups[@]}" = 1
+          mkdir windows-installer
+          cp "${setups[0]}" windows-installer/bridge-windows-x64-setup.exe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: runner.os == 'Windows' && matrix.suite == 'bundle'
+        with:
+          name: bridge-windows-x64-setup
+          path: app/windows-installer/bridge-windows-x64-setup.exe
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+      # Install what was uploaded, not the local file.
+      # An artifact can be missing from the run's list for a few seconds after its upload
+      # finishes, so a failed first download waits and tries once more.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        id: setup-download
+        if: runner.os == 'Windows' && matrix.suite == 'bundle'
+        continue-on-error: true
+        with:
+          name: bridge-windows-x64-setup
+          path: ${{ runner.temp }}/uploaded-setup
+      - name: Wait for the uploaded installer to be listed
+        if: runner.os == 'Windows' && matrix.suite == 'bundle' && steps.setup-download.outcome == 'failure'
+        shell: bash
+        run: sleep 30
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: runner.os == 'Windows' && matrix.suite == 'bundle' && steps.setup-download.outcome == 'failure'
+        with:
+          name: bridge-windows-x64-setup
+          path: ${{ runner.temp }}/uploaded-setup
+      - name: Windows installer installs, inspects and uninstalls (no VM)
+        if: runner.os == 'Windows' && matrix.suite == 'bundle'
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Join-Path $env:RUNNER_TEMP 'uploaded-setup/bridge-windows-x64-setup.exe'
+          if ((Get-FileHash $setup).Hash -ne (Get-FileHash windows-installer/bridge-windows-x64-setup.exe).Hash) { throw 'Uploaded installer differs from the one built' }
+          # Per user: the installer asks Windows for no elevation.
+          $bytes = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($setup))
+          if (!$bytes.Contains('requestedExecutionLevel level="asInvoker"') -or $bytes.Contains('requireAdministrator') -or $bytes.Contains('highestAvailable')) { throw 'Installer would ask for elevation' }
+          Write-Output "Installer: $((Get-Item $setup).Length) bytes"
+          $dir = Join-Path $env:RUNNER_TEMP "Bridge install café $([Guid]::NewGuid().ToString('N'))"
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Bridge'
+          $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Bridge.lnk'
+          $desktop = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Bridge.lnk'
+          $install = {
+            # /D must come last and unquoted, even with spaces.
+            $run = Start-Process -FilePath $setup -ArgumentList @('/S', "/D=$dir") -Wait -PassThru
+            if ($run.ExitCode) { throw "Installer exited $($run.ExitCode)" }
+          }
+          $uninstall = { param([string[]]$options)
+            # _?= runs the uninstaller in place, so the wait covers all of it; it then leaves only
+            # itself and the folder, which an ordinary run from Apps removes too. Last, unquoted.
+            $run = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList (@('/S') + $options + "_?=$dir") -Wait -PassThru
+            if ($run.ExitCode) { throw "Uninstaller exited $($run.ExitCode)" }
+            $left = @(Get-ChildItem $dir -Recurse -Force | ForEach-Object { [IO.Path]::GetRelativePath($dir, $_.FullName) })
+            if (($left -join ',') -ne 'uninstall.exe') { throw "Uninstall left files: $($left -join ', ')" }
+            Remove-Item -LiteralPath (Join-Path $dir 'uninstall.exe'), $dir
+            foreach ($left in @($key, 'HKCU:\Software\orka\Bridge', 'HKCU:\Software\orka', $menu, $desktop)) {
+              if (Test-Path $left) { throw "Uninstall left $left" }
+            }
+          }
+          & $install
+          & ../scripts/verify-windows-engine.ps1 -Artifact $dir -Native src-tauri/src/local_vm_native.rs -Inputs ../runtime/windows/runtime-inputs.json
+          # The installed QEMU runs, with a Windows-only PATH.
+          & ../runtime/windows/inspect-delivery.ps1 -Installed $dir
+          $top = @(Get-ChildItem $dir -Force | ForEach-Object Name | Sort-Object)
+          if (Compare-Object $top (@('licenses', 'native', 'orka-bridge.exe', 'QEMU-SOURCE.txt', 'uninstall.exe') | Sort-Object)) { throw "Installed layout differs: $top" }
+          if ((@(Get-ChildItem (Join-Path $dir 'native') -Force | ForEach-Object Name) -join ',') -ne 'qemu') { throw 'Installed native folder differs' }
+          if ((Get-FileHash (Join-Path $dir 'orka-bridge.exe')).Hash -ne (Get-FileHash windows-artifact/orka-bridge.exe).Hash) { throw 'Installed executable differs from the ZIP' }
+          if ((Get-FileHash (Join-Path $dir 'QEMU-SOURCE.txt')).Hash -ne (Get-FileHash windows-artifact/QEMU-SOURCE.txt).Hash) { throw 'Installed source notice differs' }
+          $notices = @(Get-ChildItem public/licenses -Filter *.txt)
+          if (@(Get-ChildItem (Join-Path $dir 'licenses') -Force).Count -ne $notices.Count) { throw 'Installed notices differ' }
+          foreach ($notice in $notices) {
+            if ((Get-FileHash (Join-Path $dir "licenses/$($notice.Name)")).Hash -ne (Get-FileHash $notice.FullName).Hash) { throw "Installed notice differs: $($notice.Name)" }
+          }
+          $shell = New-Object -ComObject WScript.Shell
+          if (!(Test-Path $menu) -or $shell.CreateShortcut($menu).TargetPath -ne (Join-Path $dir 'orka-bridge.exe')) { throw 'Start menu entry missing or pointing elsewhere' }
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ((Get-ItemProperty $key).DisplayVersion -ne $version) { throw 'Apps list entry differs' }
+          if (Test-Path 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Bridge') { throw 'Installed for all users' }
+          if (!(Test-Path 'HKCU:\Software\orka\Bridge')) { throw 'Remembered install folder missing' }
+          # Bridge's data: both app-data folders (the walks above used the real ones) and a
+          # saved sign-in, beside the user's agent files and a credential Bridge doesn't own.
+          $local = Join-Path $env:LOCALAPPDATA 'ai.orka.bridge'
+          $roaming = Join-Path $env:APPDATA 'ai.orka.bridge'
+          $agents = Join-Path $env:USERPROFILE 'Orka/agents'
+          $mark = "uninstall-marker-$([Guid]::NewGuid().ToString('N'))"
+          foreach ($folder in @($local, $roaming, $agents)) { New-Item -ItemType Directory -Force $folder | Out-Null; Set-Content (Join-Path $folder $mark) 'marker' }
+          $signIn = "ai.orka.bridge.signin.v1/$([Guid]::NewGuid())"
+          $other = "ai.orka.bridge.unrelated/$([Guid]::NewGuid())"
+          # Saved as Bridge saves its sign-in (credential_store.rs): a generic credential written
+          # with CredWriteW, not through cmdkey.
+          Add-Type -Namespace Fixture -Name Cred -MemberDefinition @'
+          [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+          public struct CREDENTIAL { public uint Flags; public uint Type; public string TargetName; public string Comment; public long LastWritten; public uint CredentialBlobSize; public IntPtr CredentialBlob; public uint Persist; public uint AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName; }
+          [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool CredWriteW(ref CREDENTIAL credential, uint flags);
+          [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool CredReadW(string target, uint type, uint flags, out IntPtr credential);
+          [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool CredDeleteW(string target, uint type, uint flags);
+          [DllImport("advapi32.dll")] public static extern void CredFree(IntPtr buffer);
+          '@
+          foreach ($target in @($signIn, $other)) {
+            $blob = [Runtime.InteropServices.Marshal]::StringToCoTaskMemUni('fixture')
+            try {
+              $credential = New-Object Fixture.Cred+CREDENTIAL
+              $credential.Type = 1; $credential.TargetName = $target; $credential.UserName = 'fixture'; $credential.Persist = 2
+              $credential.CredentialBlob = $blob; $credential.CredentialBlobSize = 14
+              if (![Fixture.Cred]::CredWriteW([ref]$credential, 0)) { throw "Could not save $target ($([Runtime.InteropServices.Marshal]::GetLastWin32Error()))" }
+            } finally { [Runtime.InteropServices.Marshal]::FreeCoTaskMem($blob) }
+          }
+          $saved = { param($target) $found = [IntPtr]::Zero; if ([Fixture.Cred]::CredReadW($target, 1, 0, [ref]$found)) { [Fixture.Cred]::CredFree($found); $true } else { $false } }
+          if (!(& $saved $signIn) -or !(& $saved $other)) { throw 'Fixture credentials missing' }
+          # An ordinary uninstall keeps all of it.
+          & $uninstall -options @()
+          foreach ($folder in @($local, $roaming, $agents)) { if (!(Test-Path (Join-Path $folder $mark))) { throw "Uninstall removed $folder" } }
+          if (!(& $saved $signIn)) { throw 'Uninstall removed the saved sign-in' }
+          # The documented switch removes Bridge's data, and only Bridge's.
+          & $install
+          & $uninstall -options @('/DELETEAPPDATA')
+          foreach ($gone in @($local, $roaming)) { if (Test-Path $gone) { throw "Uninstall with /DELETEAPPDATA left $gone" } }
+          if (& $saved $signIn) { throw 'Uninstall with /DELETEAPPDATA left the saved sign-in' }
+          if (!(& $saved $other)) { throw 'Uninstall removed a credential Bridge does not own' }
+          if (!(Test-Path (Join-Path $agents $mark))) { throw 'Uninstall touched the agent files' }
+          [void][Fixture.Cred]::CredDeleteW($other, 1, 0)
+          Remove-Item -LiteralPath (Join-Path $agents $mark)
+          Write-Output 'Installed per user and inspected; uninstall kept user data, and with /DELETEAPPDATA removed only Bridge''s.'
       # Restored targets do not include generated helper resources. Warm debug
       # dependencies outside the lifecycle walk's six-minute desktop deadline.
       - name: Prepare Mac lifecycle build
@@ -467,6 +606,69 @@ jobs:
           osascript -e "tell application \"System Events\" to tell appearance preferences to set dark mode to $dark"
           test "$(osascript -e 'tell application "System Events" to tell appearance preferences to get dark mode')" = "$dark"
           swift ../scripts/native-smoke.swift "native-walk/$theme" "$PWD/smoke-app/Bridge.app" "$theme"
+      # The same sealed bundle as the tar.gz, beside an Applications shortcut. One theme suffices.
+      - name: Mac disk image
+        if: runner.os == 'macOS' && matrix.suite == 'bundle' && matrix.theme == 'light'
+        timeout-minutes: 10
+        run: |
+          stage="$(mktemp -d "$RUNNER_TEMP/dmg-stage.XXXXXX")"
+          ditto src-tauri/target/release/bundle/macos/Bridge.app "$stage/Bridge.app"
+          ln -s /Applications "$stage/Applications"
+          mkdir mac-dmg
+          # hdiutil is occasionally busy on hosted runners.
+          for attempt in 1 2 3; do
+            hdiutil create -volname Bridge -srcfolder "$stage" -fs HFS+ -format UDZO -ov mac-dmg/bridge-macos-arm64.dmg && break
+            test "$attempt" -lt 3
+            sleep 5
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: runner.os == 'macOS' && matrix.suite == 'bundle' && matrix.theme == 'light'
+        with:
+          name: bridge-macos-arm64-dmg
+          path: app/mac-dmg/bridge-macos-arm64.dmg
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+      # Check what was uploaded, not the local file.
+      # An artifact can be missing from the run's list for a few seconds after its upload
+      # finishes, so a failed first download waits and tries once more.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        id: dmg-download
+        if: runner.os == 'macOS' && matrix.suite == 'bundle' && matrix.theme == 'light'
+        continue-on-error: true
+        with:
+          name: bridge-macos-arm64-dmg
+          path: ${{ runner.temp }}/uploaded-dmg
+      - name: Wait for the uploaded disk image to be listed
+        if: runner.os == 'macOS' && matrix.suite == 'bundle' && matrix.theme == 'light' && steps.dmg-download.outcome == 'failure'
+        shell: bash
+        run: sleep 30
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: runner.os == 'macOS' && matrix.suite == 'bundle' && matrix.theme == 'light' && steps.dmg-download.outcome == 'failure'
+        with:
+          name: bridge-macos-arm64-dmg
+          path: ${{ runner.temp }}/uploaded-dmg
+      - name: Mac disk image opens with its app and helper intact
+        if: runner.os == 'macOS' && matrix.suite == 'bundle' && matrix.theme == 'light'
+        timeout-minutes: 5
+        run: |
+          dmg="$RUNNER_TEMP/uploaded-dmg/bridge-macos-arm64.dmg"
+          cmp "$dmg" mac-dmg/bridge-macos-arm64.dmg
+          hdiutil verify "$dmg"
+          ls -l "$dmg"
+          mount="$(mktemp -d "$RUNNER_TEMP/dmg-mount.XXXXXX")"
+          hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mount" "$dmg"
+          trap 'hdiutil detach "$mount" || hdiutil detach -force "$mount"' EXIT
+          test "$(find "$mount" -mindepth 1 -maxdepth 1 ! -name '.*' -exec basename {} \; | sort | tr '\n' ' ')" = 'Applications Bridge.app '
+          test "$(readlink "$mount/Applications")" = /Applications
+          bundle=src-tauri/target/release/bundle/macos/Bridge.app
+          app="$mount/Bridge.app"
+          test -x "$app/Contents/MacOS/orka-bridge"
+          test "$(lipo -archs "$app/Contents/MacOS/orka-bridge")" = arm64
+          bash ../scripts/check-vm-helper-bundle-macos.sh "$app"
+          bash ../scripts/check-app-opens-macos.sh "$app"
+          diff -r "$bundle" "$app"
+          for notice in public/licenses/*.txt; do cmp "$notice" "$app/Contents/Resources/licenses/${notice##*/}"; done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && runner.os == 'Windows' && matrix.suite == 'bundle'
         with:
@@ -477,8 +679,21 @@ jobs:
           # The engine's licence tree has dot-directories (edk2's .pytool); without this they are dropped.
           include-hidden-files: true
       # The build as testers download it: every staged file back, and the whole engine against its pins.
+      # An artifact can be missing from the run's list for a few seconds after its upload
+      # finishes, so a failed first download waits and tries once more.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        id: zip-download
         if: runner.os == 'Windows' && matrix.suite == 'bundle'
+        continue-on-error: true
+        with:
+          name: bridge-${{ matrix.artifact }}
+          path: ${{ runner.temp }}/uploaded-windows-artifact
+      - name: Wait for the uploaded Windows build to be listed
+        if: runner.os == 'Windows' && matrix.suite == 'bundle' && steps.zip-download.outcome == 'failure'
+        shell: bash
+        run: sleep 30
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: runner.os == 'Windows' && matrix.suite == 'bundle' && steps.zip-download.outcome == 'failure'
         with:
           name: bridge-${{ matrix.artifact }}
           path: ${{ runner.temp }}/uploaded-windows-artifact

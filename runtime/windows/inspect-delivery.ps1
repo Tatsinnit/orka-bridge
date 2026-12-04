@@ -1,9 +1,15 @@
-# Inspect the actual app ZIP using Windows-native extraction; never boot a VM.
-param([Parameter(Mandatory)][string]$Archive)
+# Inspect the actual app ZIP using Windows-native extraction, or the folder the
+# installer actually installed (-Installed); never boot a VM.
+param([string]$Archive, [string]$Installed)
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrEmpty($Archive) -eq [string]::IsNullOrEmpty($Installed)) { throw 'Pass -Archive or -Installed' }
 $policy = Get-Content (Join-Path $PSScriptRoot 'runtime-inputs.json') -Raw | ConvertFrom-Json
-$clean = Join-Path $env:RUNNER_TEMP ('Bridge delivery café ' + [guid]::NewGuid())
-Expand-Archive -LiteralPath $Archive -DestinationPath $clean
+if ($Archive) {
+    $clean = Join-Path $env:RUNNER_TEMP ('Bridge delivery café ' + [guid]::NewGuid())
+    Expand-Archive -LiteralPath $Archive -DestinationPath $clean
+} else {
+    $clean = (Resolve-Path -LiteralPath $Installed).Path
+}
 $qemuRoot = Join-Path $clean 'native/qemu'
 $manifestPath = Join-Path $qemuRoot 'provenance/runtime-manifest.json'
 if ((Get-Item $manifestPath).Length -ne $policy.runtimeManifest.bytes -or
@@ -12,7 +18,7 @@ if ((Get-Item $manifestPath).Length -ne $policy.runtimeManifest.bytes -or
 }
 $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
 $expected = @('provenance/runtime-manifest.json') + @($manifest.files.path)
-$actual = @(Get-ChildItem $qemuRoot -File -Recurse | ForEach-Object {
+$actual = @(Get-ChildItem $qemuRoot -File -Recurse -Force | ForEach-Object {
     [IO.Path]::GetRelativePath($qemuRoot, $_.FullName).Replace('\', '/')
 })
 if (Compare-Object ($expected | Sort-Object) ($actual | Sort-Object)) { throw 'Extracted runtime inventory differs' }
@@ -44,4 +50,4 @@ try {
     $env:PATH = $priorPath
     Pop-Location
 }
-Write-Output "Verified $($actual.Count) runtime files in the portable app; no VM boot."
+Write-Output "Verified $($actual.Count) runtime files in the $(if ($Archive) { 'portable' } else { 'installed' }) app; no VM boot."

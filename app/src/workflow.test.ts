@@ -59,6 +59,12 @@ describe('App workflow cache ownership', () => {
         timeout: 45,
       }),
       expect.objectContaining({
+        os: 'windows-2022',
+        artifact: 'windows-x64',
+        suite: 'bundle',
+        timeout: 45,
+      }),
+      expect.objectContaining({
         os: 'macos-15',
         artifact: 'macos-arm64-light',
         suite: 'bundle',

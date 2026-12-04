@@ -1,0 +1,30 @@
+{
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "resources": {
+      "../public/licenses/": "licenses/",
+      "../windows-artifact/QEMU-SOURCE.txt": "QEMU-SOURCE.txt",
+      "../windows-artifact/native/qemu/": "native/qemu/"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "compression": "lzma",
+        "installerHooks": "installer/windows-hooks.nsh",
+        "languages": [
+          "English"
+        ],
+        "customLanguageFiles": {
+          "English": "installer/English.nsh"
+        }
+      }
+    }
+  }
+}
