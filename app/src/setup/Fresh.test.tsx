@@ -235,6 +235,22 @@ test('an ordinary start failure offers a fresh workspace only after the same fai
   await waitFor(() => expect(within(card).queryByRole('button', { name: 'Start a fresh workspace' })).toBeNull());
 });
 
+test('a missing or incomplete VM engine never offers a fresh workspace, even after the same failure follows a retry', async () => {
+  const failed: SetupStatus = { selected: 'localVm', localVm: 'failed', model: 'locked', localVmError: 'Starting the local VM failed: The VM engine beside Bridge is missing or incomplete: The system cannot find the path specified. (os error 3)', workspaceFailure: { operation: 'verify', cause: 'engineMissing', codes: [3] }, workspaceFreshPlan: { image: { kind: 'cached' } } };
+  status = failed;
+  const user = userEvent.setup();
+  render(<App />);
+  await openLocalSetup(user);
+  const card = await screen.findByRole('region', { name: 'Workspace' });
+  expect(within(card).getByText('Extract the whole download again, then open Bridge from the extracted folder.')).toBeTruthy();
+  await user.click(within(card).getByRole('button', { name: 'Restart workspace' }));
+  await observe(failed);
+  await within(card).findByRole('button', { name: 'Restart workspace' });
+  expect(within(card).queryByRole('button', { name: /fresh workspace/i })).toBeNull();
+  expect(within(card).queryByText(/start a fresh workspace/i)).toBeNull();
+  expect(calls('workspace_fresh_start')).toHaveLength(0);
+});
+
 test('Manage keeps a quiet Start a fresh workspace in the workspace details, and reports space left to reclaim', async () => {
   const user = userEvent.setup();
   render(<App />);

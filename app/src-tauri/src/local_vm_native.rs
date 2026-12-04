@@ -356,6 +356,30 @@ fn read_runtime_manifest(root: &Path, pin: &FilePin) -> Result<Vec<FilePin>, Run
     pins.push(pin.clone()); // Nested provenance manifest is itself in the exact inventory.
     Ok(pins)
 }
+/// The bundled VM engine, checked against the compiled manifest pin. A missing folder or
+/// file, or bytes that differ from the pins, is reported as an incomplete engine beside
+/// Bridge, not as a bare OS error. Other errors, such as denied access, keep their cause.
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn verified_engine(
+    root: PathBuf,
+    pin: &FilePin,
+) -> Result<crate::runtime::windows::inputs::VerifiedWindowsInputs, RuntimeError> {
+    use std::io::ErrorKind;
+    read_runtime_manifest(&root, pin)
+        .and_then(|pins| verify_windows_runtime(&pins, root))
+        .map_err(|error| match error {
+            RuntimeError::Io(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidData
+                ) =>
+            {
+                RuntimeError::EngineIncomplete(Some(error))
+            }
+            RuntimeError::Unavailable => RuntimeError::EngineIncomplete(None),
+            error => error,
+        })
+}
 fn reopen(
     root: &Path,
     source: &mut image::ImageSource,
@@ -517,10 +541,9 @@ impl LocalFactory for NativeFactory {
                             &root,
                             bridge_runtime_protocol::Uuid::nil(),
                         )?;
-                        let path = resources.join("native/qemu");
-                        Arc::new(verify_windows_runtime(
-                            &read_runtime_manifest(&path, &runtime_manifest_pin())?,
-                            path,
+                        Arc::new(verified_engine(
+                            resources.join("native/qemu"),
+                            &runtime_manifest_pin(),
                         )?)
                     };
                     // Admission must use the exact live creator journal when present.

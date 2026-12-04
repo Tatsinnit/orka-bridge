@@ -180,3 +180,18 @@ test('AI failure marks its setup step and every shell status without losing the 
   expect(document.querySelector('.host-chip .live-dot')?.className).toContain('ready');
   expect(screen.getByRole('alert').textContent).toContain('Your workspace and agent files are kept');
 });
+
+test('a missing or incomplete VM engine names the fix, keeps the OS text in details and offers nothing destructive', async () => {
+  native({ cause: 'engineMissing', operation: 'verify', codes: [3] }, 'Starting the local VM failed: The VM engine beside Bridge is missing or incomplete: The system cannot find the path specified. (os error 3)');
+  const user = userEvent.setup(); render(<App />); await openLocalSetup();
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain('missing or incomplete in the folder Bridge was opened from.');
+  expect(alert.textContent).toContain('Extract the whole download again, then open Bridge from the extracted folder.');
+  expect(alert.textContent).toContain('Nothing on this computer was changed. Your agent files are kept.');
+  expect(alert.textContent).not.toContain('os error');
+  const names = within(alert).getAllByRole('button').map(button => button.textContent);
+  expect(names).toEqual(['Try again', 'Copy details for help', 'Show details', 'Use a cluster you already have instead']);
+  expect(within(alert).queryByText(/fresh workspace/i)).toBeNull();
+  await user.click(within(alert).getByRole('button', { name: 'Show details' }));
+  expect(within(alert).getByText(/\(os error 3\)$/).tagName).toBe('PRE');
+});

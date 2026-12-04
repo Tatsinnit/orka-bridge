@@ -54,3 +54,19 @@ test('copied help is fixed labels and accepted codes, not a free-form summary or
   expect(copied).toContain('OS code: 5');
   expect(copied).not.toContain(info.summary);
 });
+
+test('a missing or incomplete VM engine says what is missing and how to fix it, without the OS error', () => {
+  const metadata = failure('engineMissing', 'verify', [3]);
+  expect(isWorkspaceFailure(metadata)).toBe(true);
+  const info = workspaceRecovery(metadata);
+  expect(info.heading).toBe('Part of Bridge is missing');
+  expect(info.summary).toBe('Some files Bridge needs to run the local cluster are missing or incomplete in the folder Bridge was opened from.');
+  expect(info.action).toBe('Extract the whole download again, then open Bridge from the extracted folder.');
+  expect(info.preservation).toBe('Nothing on this computer was changed. Your agent files are kept.');
+  expect(info.stage).toBe('Checking cluster files');
+  expect(info.topic).toBeUndefined();
+  expect(`${info.summary} ${info.action}`).not.toMatch(/os error|QEMU|engine|fresh|delete|remove/i);
+  const copied = helpDetails(info, metadata.codes);
+  expect(copied).toContain('Category: engineMissing');
+  expect(copied).toContain('OS code: 3');
+});

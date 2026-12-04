@@ -459,7 +459,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   const freshUnfinished = freshStatus?.state === 'interrupted' || freshStatus?.state === 'conflict';
   // Offered beside a failure the ordinary recovery can't get past: different cluster files, or the same failure after a retry.
   const failure = status?.localVm === 'failed' && !status.preflightFailure ? status.workspaceFailure : undefined;
-  const freshOffered = !!failure && !['stopUnconfirmed', 'forcedStop', 'network'].includes(failure.cause) && !['download', 'requirements', 'stop'].includes(failure.operation)
+  const freshOffered = !!failure && !['stopUnconfirmed', 'forcedStop', 'network', 'engineMissing'].includes(failure.cause) && !['download', 'requirements', 'stop'].includes(failure.operation)
     && (['workspaceVersionUnsupported', 'workspaceUpdateRequired'].includes(failure.cause) || retriedFailure === failureKey(status)) && !freshBlocked;
   function askFresh() {
     if (changing || !status || status.selected !== 'localVm' || freshBlocked) return;

@@ -55,6 +55,8 @@ pub enum WorkspaceCause {
     /// The running workspace's VM stopped by itself, or its guest channel was lost, and its
     /// native stop was confirmed. Starting it again needs no quit.
     Exited,
+    /// The VM engine that ships beside Bridge is missing or does not match its pins.
+    EngineMissing,
     Unknown,
 }
 /// Bounded renderer-safe facts. Private diagnostics never contribute to these fields.
@@ -99,6 +101,14 @@ impl WorkspaceFailure {
             RuntimeError::Infrastructure(_) => (O::Services, C::Services, None),
             RuntimeError::StopUnconfirmed(_) => (O::Stop, C::StopUnconfirmed, None),
             RuntimeError::ShutdownForced => (O::Stop, C::ForcedStop, None),
+            RuntimeError::EngineIncomplete(error) => (
+                O::Verify,
+                C::EngineMissing,
+                error
+                    .as_ref()
+                    .and_then(std::io::Error::raw_os_error)
+                    .and_then(|code| u32::try_from(code).ok()),
+            ),
             RuntimeError::Io(error) => (
                 operation,
                 match error.kind() {
@@ -172,12 +182,21 @@ pub enum RuntimeError {
     /// The guest started but its services did not become ready; text is private.
     Infrastructure(String),
     Startup(Box<StartupFailure>),
+    /// The VM engine beside Bridge is missing or incomplete; any OS error is private detail.
+    EngineIncomplete(Option<std::io::Error>),
 }
 impl std::fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Infrastructure(detail) => f.write_str(detail),
             Self::Startup(context) => f.write_str(&context.diagnostic),
+            Self::EngineIncomplete(error) => {
+                f.write_str("The VM engine beside Bridge is missing or incomplete")?;
+                match error {
+                    Some(error) => write!(f, ": {error}"),
+                    None => Ok(()),
+                }
+            }
             _ => write!(f, "Runtime operation failed: {self:?}"),
         }
     }
@@ -188,6 +207,7 @@ impl std::error::Error for RuntimeError {
             Self::Io(e) => Some(e),
             Self::Protocol(e) => Some(e),
             Self::Startup(context) => Some(&context.error),
+            Self::EngineIncomplete(Some(e)) => Some(e),
             _ => None,
         }
     }
@@ -375,6 +395,23 @@ mod workspace_failure_tests {
                 "{label}"
             );
         }
+    }
+    #[test]
+    fn a_missing_or_mismatched_vm_engine_is_its_own_cause_with_the_os_code() {
+        assert_eq!(
+            classify(
+                RuntimeError::EngineIncomplete(Some(Error::from_raw_os_error(3))),
+                O::Start
+            ),
+            (O::Verify, C::EngineMissing, vec![3])
+        );
+        assert_eq!(
+            classify(RuntimeError::EngineIncomplete(None), O::Start),
+            (O::Verify, C::EngineMissing, vec![])
+        );
+        let detail = RuntimeError::EngineIncomplete(Some(Error::from_raw_os_error(2))).to_string();
+        assert!(detail.starts_with("The VM engine beside Bridge is missing or incomplete: "));
+        assert!(detail.ends_with("(os error 2)"), "{detail}");
     }
     #[test]
     fn typed_origin_overrides_the_latest_progress_operation() {

@@ -1248,6 +1248,71 @@ fn missing_manifest_and_untrusted_self_description_cannot_supply_runtime_pins() 
     .unwrap();
     assert!(read_runtime_manifest(temp.path(), &runtime_manifest_pin()).is_err());
 }
+fn engine_failure(error: RuntimeError) -> WorkspaceFailure {
+    assert!(
+        matches!(error, RuntimeError::EngineIncomplete(_)),
+        "{error:?}"
+    );
+    WorkspaceFailure::from_error(&error, WorkspaceOperation::Start)
+}
+#[test]
+fn a_missing_vm_engine_folder_is_reported_as_an_incomplete_engine() {
+    let temp = tempfile::tempdir().unwrap();
+    let error = verified_engine(temp.path().join("native/qemu"), &runtime_manifest_pin())
+        .err()
+        .unwrap();
+    // The OS text stays in the private detail; only the finite cause reaches the renderer.
+    let detail = error.to_string();
+    assert!(
+        detail.starts_with("The VM engine beside Bridge is missing or incomplete: "),
+        "{detail}"
+    );
+    let failure = engine_failure(error);
+    assert_eq!(failure.operation, WorkspaceOperation::Verify);
+    assert_eq!(failure.cause, WorkspaceCause::EngineMissing);
+    assert!(failure.codes.len() <= 1);
+}
+#[test]
+fn a_vm_engine_that_differs_from_its_pins_is_reported_as_an_incomplete_engine() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("bin")).unwrap();
+    fs::create_dir(root.join("provenance")).unwrap();
+    let bytes = b"inert runtime fixture";
+    let sha = format!("{:x}", Sha256::digest(bytes));
+    for name in ["qemu-img.exe", "qemu-system-x86_64.exe"] {
+        fs::write(root.join("bin").join(name), bytes).unwrap();
+    }
+    let manifest = serde_json::to_vec(&serde_json::json!({"files":[
+        {"path":"bin/qemu-img.exe","bytes":bytes.len(),"sha256":sha},
+        {"path":"bin/qemu-system-x86_64.exe","bytes":bytes.len(),"sha256":sha}
+    ]}))
+    .unwrap();
+    let pin = FilePin {
+        name: "provenance/runtime-manifest.json".into(),
+        bytes: manifest.len() as u64,
+        sha256: format!("{:x}", Sha256::digest(&manifest)),
+    };
+    fs::write(root.join(&pin.name), &manifest).unwrap();
+    drop(verified_engine(root.to_owned(), &pin).unwrap());
+    // A file that differs from the manifest's pin.
+    fs::write(root.join("bin/qemu-img.exe"), b"inert runtime fixtur!").unwrap();
+    let failure = engine_failure(verified_engine(root.to_owned(), &pin).err().unwrap());
+    assert_eq!(
+        (failure.operation, failure.cause),
+        (WorkspaceOperation::Verify, WorkspaceCause::EngineMissing)
+    );
+    // A file missing from the manifest's inventory.
+    fs::remove_file(root.join("bin/qemu-img.exe")).unwrap();
+    engine_failure(verified_engine(root.to_owned(), &pin).err().unwrap());
+    // A manifest that differs from the compiled pin.
+    fs::write(root.join("bin/qemu-img.exe"), bytes).unwrap();
+    engine_failure(
+        verified_engine(root.to_owned(), &runtime_manifest_pin())
+            .err()
+            .unwrap(),
+    );
+}
 #[test]
 fn reopen_never_creates_or_repairs_missing_or_incomplete_installations() {
     let temp = tempfile::tempdir().unwrap();

@@ -232,11 +232,37 @@ jobs:
           cp public/licenses/*.txt windows-artifact/licenses/
           for notice in public/licenses/*.txt; do cmp "$notice" "windows-artifact/licenses/${notice##*/}"; done
           # Embedded frontend, but debug-only local-image integration remains enabled.
+          # Beside the release build, so both use the one VM engine in native/qemu.
           npm run tauri -- build --debug --features custom-protocol --no-bundle -- --locked
-          mkdir -p windows-artifact/development/licenses
-          cp src-tauri/target/debug/orka-bridge.exe windows-artifact/development/
-          cp public/licenses/*.txt windows-artifact/development/licenses/
-          for notice in public/licenses/*.txt; do cmp "$notice" "windows-artifact/development/licenses/${notice##*/}"; done
+          cp src-tauri/target/debug/orka-bridge.exe windows-artifact/orka-bridge-development.exe
+      - name: Windows VM engine beside the executables
+        if: runner.os == 'Windows' && matrix.suite == 'bundle'
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          # The unchanged engine shipped in a published release, read anonymously and pinned by
+          # digest. Its runtime manifest must match runtime_manifest_pin in local_vm_native.rs.
+          ENGINE_RELEASE_URL: https://github.com/orka-agents/orka-bridge/releases/download/v0.1.4/bridge-windows-x64.zip
+          ENGINE_RELEASE_BYTES: '58110067'
+          ENGINE_RELEASE_SHA256: 8de673801d589351533960b6f1ac7fe1d87b8140f04ab6e6f2d9b4e53cf4dc48
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP "engine-$([Guid]::NewGuid().ToString('N')).zip"
+          Invoke-WebRequest -Uri $env:ENGINE_RELEASE_URL -OutFile $zip
+          if ((Get-Item $zip).Length -ne [long]$env:ENGINE_RELEASE_BYTES -or (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:ENGINE_RELEASE_SHA256) { throw 'Engine release differs from its pin' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $artifact = (Resolve-Path windows-artifact).Path
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            foreach ($entry in $archive.Entries) {
+              if (!($entry.FullName.StartsWith('native/qemu/') -or $entry.FullName -eq 'QEMU-SOURCE.txt') -or $entry.FullName.EndsWith('/')) { continue }
+              $target = [IO.Path]::GetFullPath((Join-Path $artifact $entry.FullName))
+              if (!$target.StartsWith($artifact + [IO.Path]::DirectorySeparatorChar)) { throw "Unsafe engine path: $($entry.FullName)" }
+              [void][IO.Directory]::CreateDirectory((Split-Path $target))
+              [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target)
+            }
+          } finally { $archive.Dispose() }
+          & ../scripts/verify-windows-engine.ps1 -Artifact windows-artifact -Native src-tauri/src/local_vm_native.rs -Inputs ../runtime/windows/runtime-inputs.json
       - name: Windows integrated debug lifecycle walk (no VM)
         if: runner.os == 'Windows' && matrix.suite == 'bundle'
         timeout-minutes: 5
@@ -448,6 +474,30 @@ jobs:
           path: app/windows-artifact/
           retention-days: 3
           if-no-files-found: error
+          # The engine's licence tree has dot-directories (edk2's .pytool); without this they are dropped.
+          include-hidden-files: true
+      # The build as testers download it: every staged file back, and the whole engine against its pins.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: runner.os == 'Windows' && matrix.suite == 'bundle'
+        with:
+          name: bridge-${{ matrix.artifact }}
+          path: ${{ runner.temp }}/uploaded-windows-artifact
+      - name: Uploaded Windows build matches what was staged
+        if: runner.os == 'Windows' && matrix.suite == 'bundle'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $uploaded = Join-Path $env:RUNNER_TEMP 'uploaded-windows-artifact'
+          $list = { param($root) Get-ChildItem $root -File -Recurse -Force | ForEach-Object { [IO.Path]::GetRelativePath($root, $_.FullName).Replace('\', '/') } | Sort-Object }
+          $staged = @(& $list (Resolve-Path windows-artifact).Path); $received = @(& $list $uploaded)
+          $difference = Compare-Object $staged $received
+          if ($difference) { $difference | ForEach-Object { Write-Output "$(if ($_.SideIndicator -eq '<=') { 'lost' } else { 'added' }): $($_.InputObject)" }; throw 'Uploaded Windows build differs from the staged one' }
+          foreach ($path in $staged) {
+            if ((Get-FileHash (Join-Path windows-artifact $path) -Algorithm SHA256).Hash -ne (Get-FileHash (Join-Path $uploaded $path) -Algorithm SHA256).Hash) { throw "Uploaded file differs: $path" }
+          }
+          Write-Output "Uploaded build has all $($staged.Count) staged files, byte for byte."
+          & ../scripts/verify-windows-engine.ps1 -Artifact $uploaded -Native src-tauri/src/local_vm_native.rs -Inputs ../runtime/windows/runtime-inputs.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && runner.os == 'macOS' && matrix.suite == 'bundle'
         with:

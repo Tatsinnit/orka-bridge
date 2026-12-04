@@ -143,11 +143,13 @@ then launch the app:
 .\src-tauri\target\debug\orka-bridge.exe
 ```
 
-The `bridge-windows-x64` CI artifact includes an embedded-frontend debug build
-at `development\orka-bridge.exe`. Place QEMU at `development\native\qemu`, set
-`BRIDGE_DEV_IMAGE_DIR` in PowerShell, and run `development\orka-bridge.exe`
-from that shell. The executable at the artifact root is a release build and
-cannot use the local development image.
+The `bridge-windows-x64` CI artifact already includes the pinned QEMU tree at
+`native\qemu` and its `QEMU-SOURCE.txt` notice, copied unchanged from a
+published release and checked against the pin. Extract the whole artifact and
+keep its layout. `orka-bridge.exe` is a release build and cannot use the local
+development image. Beside it, `orka-bridge-development.exe` is an
+embedded-frontend debug build that can: set `BRIDGE_DEV_IMAGE_DIR` in
+PowerShell and run it from that shell.
 
 ### Apple silicon Mac
 
