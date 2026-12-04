@@ -16,6 +16,7 @@ import FileLocation from './FileLocation';
 import NewAgent from './NewAgent';
 import { listDocuments, selectDocument, type AgentEntry } from './documents-api';
 import { readAgentName, readForm } from './agent-form';
+import { modelLabel } from './model-label';
 import type { RunSnapshot } from './run-api';
 import type { SelectedPlace } from '../clusters/api';
 import Send, { SendHistory } from '../clusters/Send';
@@ -283,13 +284,30 @@ export default function Example({ sampleRevision = 0, actionRequest, onActionHan
       : pending.key ? `${pending.name} needs reconnecting. Reconnect it in Clusters to try a task on it.` : `Finish connecting ${pending.name} in Clusters to try a task on it.` : 'Connect this cluster in Clusters to try a task on it.'
     : accessLost ? `${clusterName} needs reconnecting. Reconnect it in Clusters to try a task on it.`
     : !providerId ? `Choose an AI connection for ${clusterName} in Clusters to try a task on it.` : undefined;
+  // The model in the file, against what the connected AI offers. On this computer the catalog is the list the AI
+  // connection offers (unless it was cut at 1,000), so a model outside it fails the task: Try a task and Run tests refuse
+  // it up front. A cluster's catalog names only its AI connection's default, so there a task still runs, and a failure
+  // names the likely reason.
+  const fileModel = readForm(draft).model;
+  const catalogModels = currentCatalog?.reply?.models.state === 'ready' ? currentCatalog.reply.models.items : undefined;
+  const connectionModel = currentCatalog?.reply?.defaultModel ?? undefined;
+  const offered = catalogModels?.find(model => model.id === fileModel);
+  const usable = offered && offered.pickerEnabled !== false && offered.chatSupported !== false;
+  const instead = connectionModel && connectionModel !== fileModel ? `, such as ${modelLabel(connectionModel)}` : '';
+  const unofferedReason = remote || !fileModel || !catalogModels || catalogModels.length >= 1000 || usable ? undefined
+    : offered ? `Bridge can’t use ${modelLabel(fileModel)} for tasks. Choose another model under It thinks with${instead}, then try again.`
+    : `The connected AI doesn’t offer ${modelLabel(fileModel)}. Choose a listed model under It thinks with${instead}, then try again.`;
+  const modelProblem = !fileModel ? undefined : unofferedReason ? { model: fileModel, reason: unofferedReason }
+    : remote && connectionModel && fileModel !== connectionModel ? { model: fileModel, reason: `${place.kind === 'cluster' && place.target ? `${place.target.context_name}’s` : 'The cluster’s'} AI connection may not offer ${modelLabel(fileModel)}: it uses ${modelLabel(connectionModel)}. Choose that model under It thinks with, then try again.` }
+    : undefined;
   const setupWaiting = workspaceWaiting ?? 'Waiting for the workspace to start.';
   const chatBlocked = !remote && !workspaceReady ? localUnavailable ?? workspaceWaiting ?? 'Waiting for the workspace to start.' : instructionsMissing ? 'Write instructions in Agent view before trying a task.' : remoteBlock ? remoteBlock
     : setupPending ? 'Connect the workspace and the AI in Clusters before trying a task.'
     : documentId !== boundDocument ? 'Wait for your agent to finish saving before switching.'
     : reloading ? 'Wait for your saved files to reload.'
     : pendingSoul ? 'Wait for your personality edit to save. Check Agent view if it needs attention.'
-    : saveState !== 'saved' ? saveState === 'error' ? 'Your changes could not be saved. Try saving again in Agent view.' : 'Wait for your changes to save.' : undefined;
+    : saveState !== 'saved' ? saveState === 'error' ? 'Your changes could not be saved. Try saving again in Agent view.' : 'Wait for your changes to save.'
+    : unofferedReason;
   useEffect(() => { onChatBlocked?.(boundDocument, chatBlocked); }, [onChatBlocked, boundDocument, chatBlocked]);
   const testSource = pair && <Disclosure className="check-source" label={<>Test file: {pair.name ?? 'web-reader'}.agent.test.md</>}><pre className="example-source" tabIndex={0} aria-label="Test file, read-only">{pair.tests}</pre></Disclosure>;
   // The Send card is present once a cluster is chosen. Then a local failure is told there ("This computer: Failed")
@@ -302,7 +320,7 @@ export default function Example({ sampleRevision = 0, actionRequest, onActionHan
         {instructionsMissing && !testDraft && <p>Write instructions in Agent view before running tests.</p>}
         {testDraft ? <div><h3>Tests</h3><p>Your first test is incomplete. Write instructions in Agent view, then add a question and at least one assertion to the test file on disk before running tests or sending to a cluster.</p><div className="heading-actions"><Button type="button" kind="primary" disabled title="Complete your instructions and test file first">Run tests</Button><Button type="button" kind="secondary" disabled={reloading || pendingSoul || saveState !== 'saved'} title={pendingSoul || saveState !== 'saved' ? 'Wait for your changes to save before reloading.' : undefined} onClick={() => { void reloadSource().catch(() => undefined); }}>{reloading ? 'Reloading…' : 'Reload saved files'}</Button></div><p className="muted">Complete your instructions and test file first</p>{sourceReloadError && <p role="alert">Your saved files could not be read. Your current instructions are kept. Try reloading again.</p>}{testSource}</div>
           : setupPending ? <div><h3>Tests</h3><span className="coming-control" tabIndex={0} role="group" aria-label={`Run tests: ${setupWaiting}`}><Button type="button" kind="secondary" className="action-spaced" disabled>Run tests</Button><span className="control-tip" aria-hidden="true">{setupWaiting}</span></span><p className="muted">{setupWaiting}</p>{onChooseCluster && <Button type="button" kind="primary" onClick={onChooseCluster}>Go to Clusters</Button>}</div>
-          : <Run tests={pair.tests} workspaceReady={workspaceReady} unavailable={localUnavailable ?? workspaceWaiting} onChooseCluster={onChooseCluster} onEditInstructions={editInstructions} documentId={boundDocument} source={pair.source} onSnapshot={observeRun} blocked={instructionsMissing || pendingSoul || saveState !== 'saved'} stale={stale} collapsed={testsFolded} details={view === 'File'} saveLabel={saveLabel} startRequest={actionReady && view === 'Agent' && actionRequest?.action === 'run' ? actionRequest.id : undefined} onStartRequestHandled={finishAction} onStart={() => { if (latest.current === draft) setStale(false); }} />}
+          : <Run tests={pair.tests} workspaceReady={workspaceReady} unavailable={localUnavailable ?? workspaceWaiting} onChooseCluster={onChooseCluster} onEditInstructions={editInstructions} documentId={boundDocument} source={pair.source} onSnapshot={observeRun} blocked={instructionsMissing || pendingSoul || saveState !== 'saved' || !!unofferedReason} blockedReason={unofferedReason} stale={stale} collapsed={testsFolded} details={view === 'File'} saveLabel={saveLabel} startRequest={actionReady && view === 'Agent' && actionRequest?.action === 'run' ? actionRequest.id : undefined} onStartRequestHandled={finishAction} onStart={() => { if (latest.current === draft) setStale(false); }} />}
         {/* Run shows the test list and test file itself; this copy is only for the not-ready state. */}
         {setupPending && !testDraft && <><DesignerTests definitions={definitions} stale={false} /><Details hint="Test file">{testSource}</Details></>}
       </div></section>;
@@ -351,7 +369,7 @@ export default function Example({ sampleRevision = 0, actionRequest, onActionHan
       </div>
       <section className="designer-try" hidden={view !== 'Try'} aria-labelledby={`try-title-${boundDocument}`}>
         <div className="file-toolbar"><h2 className="section-label" id={`try-title-${boundDocument}`}>Try a task</h2></div>
-        <TryTask key={boundDocument} documentId={boundDocument} agentName={savedName ?? pair.name ?? 'your agent'} model={readForm(draft).model ?? currentCatalog?.reply?.defaultModel ?? undefined} blocked={chatBlocked} place={chatPlace} active={active && !creating && view === 'Try'} />
+        <TryTask key={boundDocument} documentId={boundDocument} agentName={savedName ?? pair.name ?? 'your agent'} model={readForm(draft).model ?? currentCatalog?.reply?.defaultModel ?? undefined} modelProblem={modelProblem} blocked={chatBlocked} place={chatPlace} active={active && !creating && view === 'Try'} />
       </section>
       <div className="designer-side" hidden={view === 'Try'}>
       {/* While a Send runs or has a result, Team cluster leads and This computer folds to its head line. Keys keep

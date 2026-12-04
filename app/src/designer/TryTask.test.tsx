@@ -404,6 +404,23 @@ test('a failed task says what happened first, then what is unchanged, in a faile
   expect(within(result()).getByText('Failed', { selector: '.pill' }).classList.contains('status-failed')).toBe(true);
   expect(screen.getByText('The task failed without an answer.')).toBeTruthy();
 });
+test('a task that failed on a model the connected AI doesn’t offer says so, with what to do', async () => {
+  const problem = { model: 'gpt-5.6-terra', reason: 'The connected AI doesn’t offer GPT-5.6 Terra. Choose a listed model under It thinks with, then try again.' };
+  send = () => (snapshot = { ...idle, state: 'working', busy: true, canSend: false, versions: [{ turns: [{ ...turn, answer: null, phase: 'Running', finishedAt: null }] }] });
+  render(<TryTask documentId={id} agentName="web-reader" model="gpt-5.6-terra" modelProblem={problem} />); await settle(); await enter();
+  snapshot = { ...idle, versions: [{ turns: [{ ...turn, phase: 'Failed', answer: null }] }] }; await poll();
+  const alert = screen.getByText('This task failed.').closest('.alert')!;
+  expect(alert.textContent).toBe(`This task failed.${problem.reason}Your agent file and test results are unchanged.`);
+  expect(screen.getByText('Your agent didn’t answer: its model wasn’t available.')).toBeTruthy();
+  expect(screen.queryByText('The task failed without an answer.')).toBeNull();
+});
+test('a failed task on another model than the one named as a problem gives no guessed reason', async () => {
+  send = () => (snapshot = { ...idle, state: 'working', busy: true, canSend: false, versions: [{ turns: [{ ...turn, answer: null, phase: 'Running', finishedAt: null }] }] });
+  render(<TryTask documentId={id} agentName="web-reader" model="gpt-6.1-terra" modelProblem={{ model: 'gpt-5.6-terra', reason: 'Not this one.' }} />); await settle(); await enter();
+  snapshot = { ...idle, versions: [{ turns: [{ ...turn, phase: 'Failed', answer: null }] }] }; await poll();
+  expect(screen.queryByText('Not this one.')).toBeNull();
+  expect(screen.getByText('The task failed without an answer.')).toBeTruthy();
+});
 test('composer grows with text and shrinks again after acceptance', async () => {
   await open();
   Object.defineProperty(field(), 'scrollHeight', { configurable: true, value: 144 });

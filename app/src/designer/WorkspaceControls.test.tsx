@@ -231,7 +231,7 @@ test('workspace loss invalidates catalog and waits for startup without freezing 
   });
   const user = userEvent.setup(); render(<App />); await openLocalSetup();
   await user.click(await screen.findByRole('button', { name: 'Connect the AI' }));
-  await within(screen.getByRole('region', { name: 'Connect the AI' })).findByText('Connected');
+  await within(await screen.findByRole('region', { name: 'AI' })).findByText('Connected');
   await user.click(screen.getByRole('button', { name: 'Designer' }));
   await screen.findByRole('option', { name: 'listed' });
   current = { ...ready, localVm: 'starting', model: 'locked' };

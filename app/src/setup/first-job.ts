@@ -52,3 +52,17 @@ export async function discardUnreadableFirstJob(token: string): Promise<{ ok: tr
   try { await invoke('first_job_discard_unreadable', { token }); return { ok: true }; }
   catch { return { ok: false, message: 'The unreadable job could not be discarded.' }; }
 }
+
+// A saved job whose run reached a result (reviewed or stopped) is no longer setup to continue: This computer reads as a
+// ready workspace and the job stays only as a way back to that result. Native keeps the job; this remembers, by the
+// job's id, that its run got that far, so a relaunch doesn't offer the finished job as the next step again.
+const resultPreference = 'bridge.firstJobResult.v1';
+export function firstJobResultId(): string | undefined {
+  try { const value = localStorage.getItem(resultPreference); return isFirstJobId(value) ? value : undefined; } catch { return undefined; }
+}
+export function rememberFirstJobResult(id: string) {
+  try { localStorage.setItem(resultPreference, id); } catch { /* Without it, a relaunch shows the job's setup again. */ }
+}
+export function forgetFirstJobResult(id?: string) {
+  try { if (id === undefined || localStorage.getItem(resultPreference) === id) localStorage.removeItem(resultPreference); } catch { /* Ids are compared before use. */ }
+}

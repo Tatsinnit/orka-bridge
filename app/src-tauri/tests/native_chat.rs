@@ -961,7 +961,8 @@ async fn navigator_turns_use_navigator_names_and_keep_one_agent_and_session() {
     .unwrap();
     ready(&chat, id).await;
     assert!(chat.thinks_with().is_some());
-    // A newly saved agent does not restart the conversation's Session.
+    // A newly saved agent does not restart the conversation's Session: the next message
+    // carries the current list, and the turn still shows only what the person wrote.
     chat.send_navigator(
         f.vm.clone(),
         "- web-reader\n- inbox-digest".into(),
@@ -971,6 +972,8 @@ async fn navigator_turns_use_navigator_names_and_keep_one_agent_and_session() {
     let second = ready(&chat, id).await;
     assert_eq!(second.versions.len(), 1);
     assert_eq!(second.versions[0].turns.len(), 2);
+    assert_eq!(second.versions[0].turns[1].message, "And a Session?");
+    assert!(second.versions[0].turns[1].context_retained);
     let g = f.guest.lock().unwrap();
     let agents = g.posts("agents");
     assert_eq!(agents.len(), 1);
@@ -985,6 +988,14 @@ async fn navigator_turns_use_navigator_names_and_keep_one_agent_and_session() {
     assert!(!prompt.contains("inbox-digest"));
     let tasks = g.posts("tasks");
     assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0]["spec"]["prompt"], "What is a Task?");
+    assert_eq!(
+        tasks[1]["spec"]["prompt"],
+        bridge_engine::navigator::with_saved_agents(
+            "- web-reader\n- inbox-digest",
+            "And a Session?"
+        )
+    );
     for task in &tasks {
         assert!(task["name"]
             .as_str()

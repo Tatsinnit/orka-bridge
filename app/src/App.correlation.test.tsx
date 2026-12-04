@@ -21,9 +21,12 @@ afterEach(() => { cleanup(); clearMocks(); vi.unstubAllGlobals(); localStorage.c
 test('Check again replaces an in-flight sample observation without accepting its late reply or running', async () => {
   result.snapshot = undefined;
   vi.stubGlobal('isTauri', true); localStorage.setItem('bridge.welcomeSeen.v1', '1');
-  let old!: (value: unknown) => void; let reads = 0;
+  // The first counted read is the Designer's observation, held open. Later reads include the AI card's own connection
+  // read each time Clusters is shown, so Check again is proved by a new read, however many there are.
+  let old!: (value: unknown) => void; let reads = 0; let observing = false;
   const unknown = { documentId: '9b2b93c4-375c-4815-9717-39852a96e411', busy: null, state: 'unknown', canRun: false, report: null, acknowledged: [], pending: null, error: null };
   const ipc = vi.fn((command: string) => {
+    if (command === 'agent_run_status' && !observing) return unknown;
     if (command === 'agent_run_status') return ++reads === 1 ? new Promise(resolve => { old = resolve; }) : unknown;
     if (command === 'setup_status') return { selected: 'localVm', localVm: 'ready', model: 'available' };
     if (command === 'setup_connect_model') return { ready: true };
@@ -32,11 +35,12 @@ test('Check again replaces an in-flight sample observation without accepting its
   });
   mockIPC(ipc); const user = userEvent.setup(); render(<App />); await openLocalSetup(user);
   await user.click(await screen.findByRole('button', { name: 'Connect the AI' }));
+  observing = true;
   await user.click(screen.getByRole('button', { name: 'Read its instructions' }));
   await waitFor(() => expect(reads).toBe(1));
   await user.click(screen.getByRole('button', { name: 'Clusters' }));
   await user.click(screen.getByRole('button', { name: 'Check again' }));
-  await waitFor(() => expect(reads).toBe(2));
+  await waitFor(() => expect(reads).toBeGreaterThanOrEqual(2));
   old({ ...unknown, state: 'running' });
   await new Promise(resolve => setTimeout(resolve, 50));
   expect(screen.getByRole('button', { name: 'Check again' })).toBeTruthy();

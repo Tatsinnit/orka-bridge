@@ -70,8 +70,11 @@ function ToolRow({ tool }: { tool: { name: string; state: Status; word: string }
   const label = Object.hasOwn(builtInTools, tool.name) ? builtInTools[tool.name] : undefined;
   return <li className="try-tool"><StatusIcon state={tool.state} /><span>{label && <>{label} </>}<code className="code-chip">{tool.name}</code></span><span className="muted">{tool.word}</span></li>;
 }
-function Result({ label, turn, live, lost, waiting, model, actions }: { label: string; turn: ChatTurn; live?: ChatSnapshot['state']; lost?: string; waiting?: string; model?: string; actions?: ReactNode }) {
+// A model the connected AI doesn't offer, with what to do; a failed task that used it gives this as its reason.
+export type ModelProblem = { model: string; reason: string };
+function Result({ label, turn, live, lost, waiting, model, modelProblem, actions }: { label: string; turn: ChatTurn; live?: ChatSnapshot['state']; lost?: string; waiting?: string; model?: string; modelProblem?: ModelProblem; actions?: ReactNode }) {
   const end = outcome(turn, live, lost);
+  const why = turn.phase === 'Failed' && turn.answer === null && model && modelProblem?.model === model ? modelProblem.reason : undefined;
   const settled = end.state !== 'running' && end.state !== 'needs-you';
   const at = stepIndex(turn.phase);
   const finalState: Status = turn.phase === 'Succeeded' ? 'passed' : turn.phase === 'Failed' ? 'failed' : 'stale';
@@ -89,7 +92,7 @@ function Result({ label, turn, live, lost, waiting, model, actions }: { label: s
     </ol>}
     {at < 0 && turn.phase && <p className="muted">Last reported phase: {turn.phase}</p>}
     {end.note && <div className={`alert${end.state === 'failed' ? ' alert-failed' : end.state === 'needs-you' ? ' alert-needs-you' : ''}`}><p className="alert-title">{end.note}</p></div>}
-    {turn.phase === 'Failed' && <div className="alert alert-failed"><p className="alert-title">This task failed.</p><p>Your agent file and test results are unchanged.</p></div>}
+    {turn.phase === 'Failed' && <div className="alert alert-failed"><p className="alert-title">This task failed.</p>{why && <p>{why}</p>}<p>Your agent file and test results are unchanged.</p></div>}
     {!!calls.length && <CardSection title={calls.length === 1 ? 'Used a tool' : 'Used tools'}>
       <ul className="try-tools" aria-label="Tools used">{calls.slice(-3).map((tool, index) => <ToolRow key={index} tool={tool} />)}</ul>
       {calls.length > 3 && <Disclosure label={`${calls.length - 3} more tool call${calls.length === 4 ? '' : 's'}`}>
@@ -100,7 +103,7 @@ function Result({ label, turn, live, lost, waiting, model, actions }: { label: s
       {/* A one-word answer is a value (a checksum, an id): it reads in mono, like code. */}
       {turn.answer !== null ? <p className={/^\S+$/.test(turn.answer.trim()) ? 'try-answer-value' : 'reading'}>{turn.answer}</p>
         : waiting ? <p className="try-waiting"><StatusIcon state="running" />{waiting}</p>
-        : <p className="muted">{turn.phase === 'Failed' ? 'The task failed without an answer.' : 'No answer was received.'}</p>}
+        : <p className="muted">{why ? 'Your agent didn’t answer: its model wasn’t available.' : turn.phase === 'Failed' ? 'The task failed without an answer.' : 'No answer was received.'}</p>}
     </CardSection>
     {(took || model) && <p className="try-result-meta muted">{took && <>Took {took}</>}{took && model && ' · '}{model && <>Thinks with <code>{modelLabel(model)}</code></>}</p>}
     {actions && <div className="try-result-actions">{actions}</div>}
@@ -111,8 +114,8 @@ function Result({ label, turn, live, lost, waiting, model, actions }: { label: s
 const clusterErrors: ChatSnapshot['error'][] = ['permission', 'sessionsUnsupported', 'clusterUnavailable', 'accessLost'];
 // This computer's workspace didn't answer one request. If it stopped answering entirely, the error is workspaceUnavailable.
 const localConnection = 'The workspace on this computer didn’t answer. Run the task again. If it keeps happening, quit Bridge and open it again to restart the workspace.';
-export default function TryTask({ documentId, agentName, model, blocked, place, active = true }: {
-  documentId: string; agentName: string; model?: string; blocked?: string; active?: boolean;
+export default function TryTask({ documentId, agentName, model, modelProblem, blocked, place, active = true }: {
+  documentId: string; agentName: string; model?: string; modelProblem?: ModelProblem; blocked?: string; active?: boolean;
   // A connected cluster and its chosen AI connection; absent means this computer.
   place?: ChatPlace & { name: string };
 }) {
@@ -222,11 +225,11 @@ export default function TryTask({ documentId, agentName, model, blocked, place, 
       {!recoveryOnCard && (canStop || canReconnect) && <div className="try-recovery">{recovery}</div>}
       {place && snapshot?.keptOnCluster && <p className="muted">Earlier tasks stay on {place.name}: Bridge couldn’t delete them.</p>}
     </form>
-    {current ? <Result label="Task result" turn={current} live={live} lost={snapshot?.error === 'accessLost' ? chatErrors.accessLost : undefined} waiting={waiting} model={models.current.get(turns.length - 1)}
+    {current ? <Result label="Task result" turn={current} live={live} lost={snapshot?.error === 'accessLost' ? chatErrors.accessLost : undefined} waiting={waiting} model={models.current.get(turns.length - 1)} modelProblem={modelProblem}
       actions={recoveryOnCard ? recovery : <Button type="button" kind="secondary" disabled={!!reason} title={reason} onClick={() => { void run(current.message); }}>Run again</Button>} />
       : <p className="empty-state try-empty">No tasks run yet. The result shows here: what it used, what it answered, and how the task ended.</p>}
     {!!earlier.length && <Disclosure className="try-earlier" label={`Earlier tasks: ${earlier.length}`}>
-      <div className="try-earlier-list">{earlier.map(({ turn, index }) => <Result key={index} label="Earlier task" turn={turn} model={models.current.get(index)} />)}</div>
+      <div className="try-earlier-list">{earlier.map(({ turn, index }) => <Result key={index} label="Earlier task" turn={turn} model={models.current.get(index)} modelProblem={modelProblem} />)}</div>
     </Disclosure>}
     {/* What Try a task keeps and what Stop can promise, from the native conversation path. */}
     <Disclosure className="try-about" label="About tasks here">

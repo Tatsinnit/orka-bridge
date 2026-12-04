@@ -56,6 +56,10 @@
 .nav-sources { font-size: 12.5px; }
 .nav-thinking { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--color-text-secondary); }
 .nav-thinking .status-icon { color: var(--color-status-running); }
+/* The half-filled running icon turns slowly while the Navigator works. Only a transform, so nothing around it moves. */
+.nav-thinking .status-icon { transform-box: fill-box; transform-origin: center; animation: nav-thinking-turn 1.6s linear infinite; }
+@keyframes nav-thinking-turn { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) { .nav-thinking .status-icon { animation: none; } }
 /* Held at the bottom while the turns scroll under it. */
 .nav-composer-dock { position: sticky; bottom: 0; z-index: 1; padding-top: var(--space-2); background: linear-gradient(to bottom, transparent, var(--color-page) var(--space-2)); }
 

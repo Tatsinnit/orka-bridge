@@ -25,6 +25,8 @@ function native(holdSave = false, lostReplies = false) {
   vi.stubGlobal('isTauri', true);
   let selected = false; let running = false; let finished = false; let stopped = false; let workspaceFailed = false;
   let attemptId: unknown;
+  // Like the workspace, the AI is connected only once Connect has succeeded.
+  let connected = false;
   let unreadable = false; let unreadableFiles = false; let verdict = 'passed'; let saved = pair; let modelUnavailable = false;
   const status = () => ({ selected: selected ? 'localVm' : null, localVm: workspaceFailed ? 'failed' : stopped ? 'cancelled' : selected ? 'ready' : 'idle', model: selected && !stopped && !workspaceFailed ? 'available' : 'locked' });
   const ipc = vi.fn((command: string, payload?: unknown): unknown => {
@@ -36,8 +38,8 @@ function native(holdSave = false, lostReplies = false) {
     if (command === 'setup_cancel_local') { stopped = true; running = false; return status(); }
     if (command === 'setup_change_local') { selected = false; return status(); }
     if (command === 'setup_example') return { agent: pair.agent, tests: pair.tests };
-    if (command === 'setup_connect_model') return { ready: true };
-    if (command === 'setup_remove_model') return { ready: false };
+    if (command === 'setup_connect_model') { connected = true; return { ready: true }; }
+    if (command === 'setup_remove_model') { connected = false; return { ready: false }; }
     if (command === 'workspace_catalog') return { defaultModel: 'file-model', models: { state: 'ready', items: [{ id: 'file-model' }] }, tools: { state: 'ready', items: [] } };
     if (command === 'agent_select') return null;
     if (command === 'agents_list') return [{ id: sample, name: 'web-reader', path: '/agents/web-reader.agent.md', available: true }, { id: other, name: 'other', path: '/agents/other.agent.md', available: true }];
@@ -45,10 +47,13 @@ function native(holdSave = false, lostReplies = false) {
     if (command === 'agent_save') { if (holdSave) return new Promise(() => {}); saved = { ...pair, agent: String(args?.content), source: { ...pair.source, agent: 'c'.repeat(64) } }; return { ...saved, documentId: sample, name: 'web-reader' }; }
     if (command === 'agent_run') { attemptId = args?.attemptId; running = true; finished = false; if (lostReplies) throw Error('Lost run reply'); return { ...idle, ...(attemptId ? { attemptId } : {}), state: 'running', canRun: false, busy: { documentId: sample, name: 'web-reader' } }; }
     if (command === 'agent_run_status') {
-      if (args?.documentId === other) return { ...idle, documentId: other };
-      if (unreadable) throw Error('Lost sample status');
-      if (modelUnavailable) return { ...idle, state: 'unknown', error: 'model' };
-      return finished ? { ...idle, ...(attemptId ? { attemptId } : {}), source: pair.source, state: 'complete', report: { verdict, cases: [{ id: 'checksum', question: 'What checksum is on the page?', phase: 'Succeeded', answer: 'Correct checksum', completedTools: ['web_fetch'], assertions: [{ id: 'checksum', kind: 'contains', expected: 'Correct checksum', verdict }], verdict }] } } : running ? { ...idle, state: 'running', canRun: false, busy: { documentId: sample, name: 'web-reader' } } : idle;
+      const reply = ((): Record<string, unknown> => {
+        if (args?.documentId === other) return { ...idle, documentId: other };
+        if (unreadable) throw Error('Lost sample status');
+        if (modelUnavailable) return { ...idle, state: 'unknown', error: 'model' };
+        return finished ? { ...idle, ...(attemptId ? { attemptId } : {}), source: pair.source, state: 'complete', report: { verdict, cases: [{ id: 'checksum', question: 'What checksum is on the page?', phase: 'Succeeded', answer: 'Correct checksum', completedTools: ['web_fetch'], assertions: [{ id: 'checksum', kind: 'contains', expected: 'Correct checksum', verdict }], verdict }] } } : running ? { ...idle, state: 'running', canRun: false, busy: { documentId: sample, name: 'web-reader' } } : idle;
+      })();
+      return { ...reply, modelConnected: connected };
     }
     if (command === 'send_history' || command === 'cluster_contexts') return [];
     if (command === 'overview_files') return { state: 'complete', files: [{ documentId: other, name: 'other', state: 'readable', source: null, summary: null, reason: null }], runActive: running && !finished };

@@ -450,10 +450,12 @@ try {
     if (await evaluate(`document.querySelector('main')?.dataset.page === 'Home'`)) await evaluate(`document.querySelector('button.page-tab[aria-label="Clusters"]').click()`);
     if (!keepWelcome && await evaluate(`!!document.querySelector('.welcome-screen')`)) await clickAction('Start with an example');
   }
+  // Wait for the button, then find and click it in one evaluation, so a button that goes away in between is reported by
+  // its label rather than as a TypeError. Waiting first keeps the click's timing as before.
   async function clickAction(label) {
     const action = `[...document.querySelectorAll('button')].find(button => button.textContent === ${JSON.stringify(label)} && !button.disabled && button.getClientRects().length)`;
     await until(() => evaluate(`!!${action}`), label);
-    await evaluate(`${action}.click()`);
+    if (!await evaluate(`(() => { const button = ${action}; if (!button) return false; button.click(); return true; })()`)) throw Error(`${label}: the button went away before it could be clicked`);
   }
   async function chooseContext(name) {
     await until(() => evaluate(`!!document.querySelector('button#cluster-context:not(:disabled)')`), 'context picker');
@@ -705,6 +707,9 @@ try {
       window.__bridgeCatalogCalls = [];
       window.__bridgeOverviewLiveReads = 0;
       const localCancel = name.startsWith('local-cancel-');
+      // What agent_run_status says about the AI, and how often Setup has asked: its AI card shows the workspace's answer.
+      window.__bridgeNativeConnected = () => localCancel || connected;
+      window.__bridgeRunStatusReads = 0;
       window.__bridgeCancellation = name.slice('local-cancel-'.length);
       window.__bridgeCancelCalls = [];
       const finished = { id: 'finished-answer', question: 'What did the page say?', phase: 'Succeeded', answer: 'The page says fixture-checksum.', completedTools: ['web_fetch'], assertions: [{ id: 'checksum', kind: 'contains', expected: 'fixture-checksum', verdict: 'passed' }], verdict: 'passed' };
@@ -929,7 +934,7 @@ try {
           if (name === 'first-test-lost-reply') throw Error('Synthetic lost run reply');
           return snapshot();
         }
-        if (command === 'agent_run_status') return snapshot();
+        if (command === 'agent_run_status') { window.__bridgeRunStatusReads++; return snapshot(); }
         if (command === 'send_history' || command === 'cluster_contexts') return [];
         throw Error('Unmocked action fixture command: ' + command);
       } };
@@ -957,7 +962,15 @@ try {
     }
     // First setup VM-ready offers Connect the AI. This click only opens local detail.
     if (first || preflight) await clickAction('Set up');
-    else if (!places) await clickAction('Connect the AI');
+    else if (!places) {
+      // Setup asks the workspace whether the AI is already connected. Choose the row's action only once the row shows
+      // that answer: Manage where the scene's workspace already holds a connection, Connect the AI where it doesn't.
+      const rowAction = await until(() => evaluate(`(() => {
+        const expected = window.__bridgeNativeConnected() ? 'Manage' : 'Connect the AI';
+        return window.__bridgeRunStatusReads > 0 && document.querySelector('[aria-label="This computer"] button')?.textContent === expected ? expected : '';
+      })()`), `This computer row matching the workspace's AI connection (${name})`);
+      await clickAction(rowAction);
+    }
     if (first) await clickAction('Continue');
     if (first || ['ai-cli-missing', 'ai-connecting', 'ai-connected', 'ai-reset', 'local-completed', 'ai-removal-confirmation', 'ai-removal-retry'].includes(name)) await clickAction('Connect the AI');
     if (name.startsWith('ai-removal-')) {

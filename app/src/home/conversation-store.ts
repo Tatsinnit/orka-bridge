@@ -19,7 +19,8 @@ export type CardRecord = {
   agentId?: string;
   task?: TaskRun;
   // `unwritten`: the agent file was created but its draft could not be written, so it may still be blank.
-  agent?: { documentId: string; name: string; unwritten?: true };
+  // `model`: the model the file was created with, when the Navigator's model was known.
+  agent?: { documentId: string; name: string; unwritten?: true; model?: string };
   // A Create task, Run again or Create agent on its way. It is kept here, not in the card, so a card that remounts
   // before the reply (another place, then back) never offers it again; the action records its result when it settles.
   sending?: true;

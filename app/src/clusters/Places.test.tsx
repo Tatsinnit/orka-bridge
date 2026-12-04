@@ -292,7 +292,7 @@ test('Back preserves a queued local Model and its one eventual connection while 
   await act(async () => window.dispatchEvent(new Event('focus')));
   await within(row('This computer')).findByText('Workspace ready');
   await user.click(within(row('This computer')).getByRole('button', { name: 'Manage' }));
-  expect(within(screen.getByRole('region', { name: 'Connect the AI' })).getByText('Connected')).toBeTruthy();
+  expect(within(screen.getByRole('region', { name: 'AI' })).getByText('Connected')).toBeTruthy();
   expect(ipc.mock.calls.filter(([c]) => c === 'setup_connect_model')).toHaveLength(1);
   expect(ipc.mock.calls.map(([c]) => c)).not.toContain('setup_select_local');
   expect(ipc.mock.calls.map(([c]) => c)).not.toContain('setup_change_local');

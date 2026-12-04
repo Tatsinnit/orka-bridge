@@ -229,9 +229,9 @@ describe('preview backend replies', () => {
 
   it.each([
     ['jobReady', { error: null, job: { review: { verdict: 'done', gaps: [] } } }],
-    ['jobPartly', { error: null, job: { review: { verdict: 'partly', gaps: ['A third bullet point.'] } } }],
+    ['jobPartly', { error: null, job: { review: { verdict: 'partly', gaps: ['When a specification says MAY.'] } } }],
     ['jobNotDone', { error: null, job: { review: { verdict: 'notDone' } } }],
-    ['jobUnknown', { error: 'review', job: { review: null, answer: expect.stringContaining('Example Domain') } }],
+    ['jobUnknown', { error: 'review', job: { review: null, answer: expect.stringContaining('RFC 2119 says') } }],
   ])('runs %s\'s saved job to the ending it names, in snapshots the run screen reads', async (scenario, ending) => {
     await preview(`scenario=${scenario}&speed=100`);
     const ready = await setupStatus();

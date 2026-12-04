@@ -16,10 +16,10 @@ const card = (value: unknown) => '```navigator-card\n' + JSON.stringify(value) +
 const webReader = '---\nname: web-reader\ndescription: Answers from the web page named in the request\nmodel: gpt-5.6-terra\nkmx:\n  schemaVersion: 1\n  runtime: orka\n  tools: []\n---\nRead pages.';
 
 // `refuse`: navigator_send throws this native error. `settle`: it is accepted, then ends with this error and no turn.
-let nav: { turns: Turn[]; busy: boolean; state: string; error: string | null; cluster?: boolean; tooOld?: boolean; refuse?: string; settle?: string; denied?: string | null };
+let nav: { turns: Turn[]; busy: boolean; state: string; error: string | null; cluster?: boolean; tooOld?: boolean; refuse?: string; settle?: string; denied?: string | null; model?: string };
 let task: { turns: Turn[]; busy: boolean };
 const calls: { command: string; args: Record<string, unknown> }[] = [];
-const navSnapshot = () => ({ chat: { documentId: NAVIGATOR_ID, state: nav.state, busy: nav.busy, canSend: !nav.busy, versions: [{ turns: nav.turns }], error: nav.error, denied: nav.denied ?? null, keptOnCluster: false, readOnly: false }, thinksWith: nav.cluster ? { kind: 'cluster', model: 'fixture-model' } : { kind: 'copilot', model: 'gpt-5.6-terra' }, workspaceTooOld: !!nav.tooOld });
+const navSnapshot = () => ({ chat: { documentId: NAVIGATOR_ID, state: nav.state, busy: nav.busy, canSend: !nav.busy, versions: [{ turns: nav.turns }], error: nav.error, denied: nav.denied ?? null, keptOnCluster: false, readOnly: false }, thinksWith: nav.cluster ? { kind: 'cluster', model: 'fixture-model' } : { kind: 'copilot', model: nav.model ?? 'gpt-5.6-terra' }, workspaceTooOld: !!nav.tooOld });
 beforeEach(() => {
   resetConversation(); calls.length = 0;
   nav = { turns: [], busy: false, state: 'ready', error: null }; task = { turns: [], busy: false };
@@ -66,7 +66,10 @@ test('an empty conversation offers the message box and starters, and sends to th
   expect(screen.getByRole('main', { name: 'What do you want done?' })).toBeTruthy();
   expect(screen.getByText('The Navigator explains Orka and sets things up with you. Nothing is created until you confirm a card.')).toBeTruthy();
   expect(await screen.findByText('gpt-5.6-terra', { exact: false })).toBeTruthy();
-  expect(screen.getByRole('group', { name: 'Or start with' }).textContent).toContain('Explain Orka to me');
+  const starters = screen.getByRole('group', { name: 'Or start with' });
+  expect(within(starters).getAllByRole('button').map(button => button.textContent)).toEqual(['Create a task', 'Summarize releases', 'Set up an agent', 'How tests work', 'Explain Orka to me']);
+  // Every starter is something the Navigator can do here; it can't set up a repository monitor or write a charter yet.
+  expect(starters.textContent).not.toMatch(/Watch a repo|charter/);
   await user.type(screen.getByRole('textbox', { name: 'Message' }), 'What is a Session?');
   await user.click(screen.getByRole('button', { name: 'Send' }));
   await waitFor(() => expect(calls.find(call => call.command === 'navigator_send')?.args).toEqual({ message: 'What is a Session?' }));
@@ -204,9 +207,11 @@ test('a block that fails validation is shown as text and offers nothing', async 
   expect(screen.queryByRole('article')).toBeNull();
 });
 
-test('an agent card writes an ordinary agent file only after Create agent', async () => {
+test('an agent card writes an ordinary agent file on the Navigator’s model only after Create agent', async () => {
   const draft = { kind: 'agent', name: 'issue-summary', description: 'Summarises new issues', instructions: 'Read each issue.', tools: ['web_fetch'] };
   nav.turns = [turn('Q', `A first draft.\n\n${card(draft)}`)];
+  // The connected AI offers the model the Navigator thinks with, not Bridge's built-in default.
+  nav.model = 'gpt-6.1-terra';
   let created = '';
   mockIPC((command, raw) => {
     const args = (raw ?? {}) as Record<string, unknown>;
@@ -220,16 +225,33 @@ test('an agent card writes an ordinary agent file only after Create agent', asyn
   });
   const user = userEvent.setup(); const { onAgentCreated, onOpenAgent } = home();
   const proposed = await screen.findByRole('article', { name: 'Proposed agent' });
+  const thinks = 'gpt-6.1-terra, the model the Navigator thinks with. You can change it in Designer.';
+  await waitFor(() => expect(within(proposed).getByText('Thinks with').nextElementSibling?.textContent).toBe(thinks));
   expect(calls.some(call => call.command === 'agent_create')).toBe(false);
   await user.click(within(proposed).getByRole('button', { name: 'Create agent' }));
   const done = await screen.findByRole('article', { name: 'Agent issue-summary: Created' });
-  expect(calls.find(call => call.command === 'agent_create')?.args).toEqual({ name: 'issue-summary' });
+  expect(calls.find(call => call.command === 'agent_create')?.args).toEqual({ name: 'issue-summary', model: 'gpt-6.1-terra' });
+  expect(within(done).getByText('Thinks with').nextElementSibling?.textContent).toBe(thinks);
   expect(created).toContain('description: "Summarises new issues"');
   expect(created).toContain('Read each issue.');
   expect(created).toContain('web_fetch');
   expect(onAgentCreated).toHaveBeenCalled();
   await user.click(within(done).getByRole('button', { name: 'Open in Designer' }));
   expect(onOpenAgent).toHaveBeenCalledWith('1b2b93c4-375c-4815-9717-39852a96e412');
+});
+
+test('an agent card naming a saved agent offers that agent, to open or to give a task, instead of a second create', async () => {
+  const draft = { kind: 'agent', name: 'web-reader', description: 'Reads pages', instructions: 'Read the page.', tools: ['web_fetch'] };
+  nav.turns = [turn('Q', `A first draft.\n\n${card(draft)}`)];
+  const user = userEvent.setup(); const { onOpenAgent } = home();
+  const proposed = await screen.findByRole('article', { name: 'Proposed agent' });
+  await waitFor(() => expect(within(proposed).getByText('You already have an agent named web-reader. Open it, give it a task, or choose another name with Edit.')).toBeTruthy());
+  expect(within(proposed).queryByRole('button', { name: 'Create agent' })).toBeNull();
+  await user.click(within(proposed).getByRole('button', { name: 'Open in Designer' }));
+  expect(onOpenAgent).toHaveBeenCalledWith(SAMPLE_DOCUMENT_ID);
+  await user.click(within(proposed).getByRole('button', { name: 'Give it a task' }));
+  await waitFor(() => expect(calls.find(call => call.command === 'navigator_send')?.args.message).toBe('I want to give my agent web-reader a task.'));
+  expect(calls.some(call => call.command === 'agent_create')).toBe(false);
 });
 
 test('an agent created after switching places is recorded in the conversation it was proposed in', async () => {
@@ -302,6 +324,17 @@ test('an agent card that remounts while its file is being created offers nothing
   release();
   expect(await screen.findByRole('article', { name: 'Agent issue-summary: Created' })).toBeTruthy();
   expect(calls.filter(call => call.command === 'agent_create')).toHaveLength(1);
+});
+
+test('an agent card that doesn’t know the Navigator’s model names Bridge’s default without claiming it runs', async () => {
+  const view = agentIPC();
+  const user = userEvent.setup();
+  render(view(ready));
+  const proposed = await screen.findByRole('article', { name: 'Proposed agent' });
+  expect(within(proposed).getByText('Thinks with').nextElementSibling?.textContent).toBe('Bridge’s default model, GPT-5.6 Terra. Choose a model your AI offers in Designer.');
+  await user.click(within(proposed).getByRole('button', { name: 'Create agent' }));
+  await screen.findByRole('article', { name: 'Agent issue-summary: Created' });
+  expect(calls.find(call => call.command === 'agent_create')?.args).toEqual({ name: 'issue-summary' });
 });
 
 test('an agent file whose draft could not be written still says so after the card remounts', async () => {
@@ -657,7 +690,7 @@ const failures: { kind: string; refuse?: string; settle?: string; says: string }
   { kind: 'lost workspace', settle: 'workspaceUnavailable', says: 'The workspace on this computer stopped answering. Start it again from This computer in Clusters. Your agents and files are kept.' },
   { kind: 'permission', settle: 'permission', says: 'Your access to this cluster doesn’t allow “create agents” in its namespace. Ask the cluster’s administrator to add it.' },
   { kind: 'model', refuse: 'model', says: 'Connect the AI in Clusters, then try again.' },
-  { kind: 'unsupported', settle: 'workspaceOutdated', says: 'The workspace on this computer can’t run the Navigator yet. A later Bridge update brings it. Nothing was sent to the workspace.' },
+  { kind: 'unsupported', settle: 'workspaceOutdated', says: 'The workspace on this computer can’t run the Navigator. Nothing was sent to the workspace.' },
   { kind: 'storage', refuse: 'source', says: 'Bridge could not prepare the Navigator. Try again.' },
 ];
 for (const failure of failures) test(`a ${failure.kind} failure keeps the message and says why`, async () => {
@@ -691,11 +724,11 @@ test('a starter that fails behaves exactly as typing its text and sending', asyn
   await waitFor(() => expect(starter.matches(':disabled')).toBe(false));
   await user.click(starter);
   expect(await screen.findByRole('article', { name: 'Not sent' })).toBeTruthy();
-  expect(screen.getByText('I want to give one of my agents a task.', { selector: '.nav-user' })).toBeTruthy();
-  expect((screen.getByRole('textbox', { name: 'Message' }) as HTMLTextAreaElement).value).toBe('I want to give one of my agents a task.');
+  expect(screen.getByText('Have an agent read https://go.dev/VERSION?m=text and tell me the latest Go release.', { selector: '.nav-user' })).toBeTruthy();
+  expect((screen.getByRole('textbox', { name: 'Message' }) as HTMLTextAreaElement).value).toBe('Have an agent read https://go.dev/VERSION?m=text and tell me the latest Go release.');
   nav.refuse = undefined;
   await user.click(screen.getByRole('button', { name: 'Try again' }));
-  await waitFor(() => expect(calls.filter(call => call.command === 'navigator_send').map(call => call.args.message)).toEqual(['I want to give one of my agents a task.', 'I want to give one of my agents a task.']));
+  await waitFor(() => expect(calls.filter(call => call.command === 'navigator_send').map(call => call.args.message)).toEqual(['Have an agent read https://go.dev/VERSION?m=text and tell me the latest Go release.', 'Have an agent read https://go.dev/VERSION?m=text and tell me the latest Go release.']));
   expect(screen.queryByRole('article', { name: 'Not sent' })).toBeNull();
 });
 
@@ -706,7 +739,9 @@ test('a workspace too old for the Navigator says so before anything is sent, and
   render(<main aria-labelledby="page-title"><Home active revision={0} gate={ready} {...handlers} switchTo={{ name: 'team-dev', choose }} /></main>);
   expect(await screen.findByRole('heading', { name: 'The Navigator isn’t available on this computer yet.' })).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Send' }).matches(':disabled')).toBe(true);
-  for (const starter of within(screen.getByRole('group', { name: 'Or start with' })).getAllByRole('button')) expect(starter.matches(':disabled')).toBe(true);
+  // Starters would lead nowhere here, so none is offered; and nothing promises a later update.
+  expect(screen.queryByRole('group', { name: 'Or start with' })).toBeNull();
+  expect(screen.queryByText(/later Bridge update/)).toBeNull();
   expect(screen.queryByRole('textbox', { name: 'Message' })).toBeNull();
   expect(screen.queryByText(/Start a fresh workspace/)).toBeNull();
   await user.click(screen.getByRole('button', { name: 'Switch to team-dev' }));
@@ -786,4 +821,11 @@ test('New is final for the place: reconnecting it in this run does not bring cle
 test('Home says conversations are kept only while Bridge is open', () => {
   home();
   expect(screen.getByText('Conversations are kept only while Bridge is open.')).toBeTruthy();
+});
+
+test('the Navigator\'s Thinking icon turns while it works and stays still with reduced motion', () => {
+  const css = readFileSync('src/home/home.css', 'utf8');
+  expect(css).toContain('.nav-thinking .status-icon { transform-box: fill-box; transform-origin: center; animation: nav-thinking-turn 1.6s linear infinite; }');
+  expect(css).toContain('@keyframes nav-thinking-turn { to { transform: rotate(1turn); } }');
+  expect(css).toContain('@media (prefers-reduced-motion: reduce) { .nav-thinking .status-icon { animation: none; } }');
 });

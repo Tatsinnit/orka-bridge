@@ -264,6 +264,11 @@ struct Context {
     earlier: Vec<ResourceId>,
     /// A refusal ended it before it held a turn: the next message starts a fresh one.
     broken: bool,
+    /// The saved agents this computer's Navigator was told when its instructions were built.
+    told: Option<String>,
+    /// The Task's prompt: the person's message, after the current saved agents when they changed.
+    /// The Session's record of the turn is checked against it.
+    prompt: String,
 }
 /// Where a conversation lives. Each place keeps its own conversation per source, so switching
 /// the selected place never shows, continues or confirms another place's turns.
@@ -1016,6 +1021,8 @@ impl Worker {
         }
         if let Some((origin, message)) = send {
             let family = origin.family();
+            let mut told = None;
+            let mut prompt = message.clone();
             let source = match origin {
                 ChatSource::Document(folder) => {
                     tokio::task::spawn_blocking(move || folder.capture_agent())
@@ -1025,11 +1032,22 @@ impl Worker {
                 }
                 // A Navigator conversation keeps the instructions it started with, so a newly
                 // saved agent does not cost it its Session. A new model starts a new one.
+                // The saved agents can change during it, such as an agent created from one of its
+                // cards: the message then carries the current list, so the next answer can use it.
                 ChatSource::Navigator(saved) => {
                     match self.context.as_ref().filter(|c| c.binding == binding) {
-                        Some(c) => c.source.clone(),
+                        Some(c) => {
+                            told = c.told.clone();
+                            if let Some(earlier) = &told {
+                                if *earlier != saved {
+                                    prompt = crate::navigator::with_saved_agents(&saved, &message);
+                                }
+                            }
+                            c.source.clone()
+                        }
                         None => match &binding {
                             Binding::Local { connection, .. } => {
+                                told = Some(saved.clone());
                                 crate::navigator::agent_source(&connection.selection.model, &saved)
                             }
                             // Never this computer's saved agents: see `navigator::ON_A_CLUSTER`.
@@ -1085,7 +1103,7 @@ impl Worker {
                     sent: true,
                 }
             };
-            let mut task_spec = json!({"type":"ai","agentRef":{"name":agent.name()},"prompt":message,"timeout":"120s","retryPolicy":{"maxRetries":0},"sessionRef":{"name":session,"append":true,"maxMessages":50}});
+            let mut task_spec = json!({"type":"ai","agentRef":{"name":agent.name()},"prompt":&prompt,"timeout":"120s","retryPolicy":{"maxRetries":0},"sessionRef":{"name":session,"append":true,"maxMessages":50}});
             // Go omits false Create; only the first turn may create a Session.
             if fresh {
                 task_spec["sessionRef"]["create"] = json!(true);
@@ -1122,6 +1140,8 @@ impl Worker {
                 cluster: self.cluster().cloned(),
                 earlier,
                 broken: false,
+                told,
+                prompt,
             });
             self.owner.edit(&self.id, self.epoch, |s| {
                 if fresh {
@@ -1520,6 +1540,7 @@ impl Worker {
             .map(|t| t.uid.as_str())
             .unwrap_or("");
         let prefix = format!("task:{uid}:");
+        let prompt = c.prompt.clone();
         let mut messages = HashMap::new();
         for line in text.lines() {
             let m: TranscriptMessage =
@@ -1552,7 +1573,7 @@ impl Worker {
                 .cloned()
                 .ok_or(ChatError::WorkspaceChanged)?
         };
-        if user.is_some_and(|u| u != turn.message)
+        if user.is_some_and(|u| u != prompt)
             || assistant.is_some_and(|a| turn.answer.as_ref().is_some_and(|answer| answer != a))
         {
             return Err(ChatError::ContextUnavailable);

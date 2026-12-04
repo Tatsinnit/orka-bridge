@@ -97,6 +97,9 @@ export default function App() {
   const [launching, setLaunching] = useState(true);
   const launchOpen = useRef(true);
   const setPage = useCallback((next: Page) => { launchOpen.current = false; setLaunching(false); overviewOpenRequest.current++; setOverviewNotice(undefined); setPageState(next); }, []);
+  // A finished first job moves on to Bridge itself: Home, with the sidebar. Leaving Clusters also ends the guided run.
+  // The button that was pressed goes away, so focus moves to Home's own tab, where the sidebar now starts.
+  const continueToBridge = useCallback(() => { leaveGuided(); setPage('Home'); requestAnimationFrame(() => document.querySelector<HTMLElement>('.page-tab[aria-label="Home"]')?.focus()); }, [leaveGuided, setPage]);
   // Moves the app makes itself replace the current Back/Forward entry instead of adding one.
   const appMove = useRef<() => void>(undefined);
   const observeLaunch = useCallback((home: boolean) => {
@@ -545,7 +548,7 @@ export default function App() {
           </div>}
         </div>}
         <div hidden={page !== 'Clusters'}>
-          <Setup ref={localCluster} onView={setClustersView} place={place} accessLost={accessLost} onPlace={choosePlace} placeChoice={placeChoice} onLocalView={setLocalSetupView} onWorkspaceMode={setReturningWorkspace} onWorkspaceAction={observeWorkspaceAction} active={page === 'Clusters'} firstPass={firstPass} modelUnavailable={sample?.error === 'model'} firstCheck={firstCheck} firstTestResult={firstTestResult} initialAutomatic={initialAutomatic} onCheckFirstTest={checkFirstTest} onStarting={() => setSetupReadOnly(true)} onStatus={observeSetup} onModelState={observeModel} onWelcome={setWelcome} onLaunch={observeLaunch} guided={guided} onSetUpLater={guided ? setUpLater : undefined} onJobDone={guided ? leaveGuided : undefined} onJobResult={setJobResult}
+          <Setup ref={localCluster} onView={setClustersView} place={place} accessLost={accessLost} onPlace={choosePlace} placeChoice={placeChoice} onLocalView={setLocalSetupView} onWorkspaceMode={setReturningWorkspace} onWorkspaceAction={observeWorkspaceAction} active={page === 'Clusters'} firstPass={firstPass} modelUnavailable={sample?.error === 'model'} firstCheck={firstCheck} firstTestResult={firstTestResult} initialAutomatic={initialAutomatic} onCheckFirstTest={checkFirstTest} onStarting={() => setSetupReadOnly(true)} onStatus={observeSetup} onModelState={observeModel} onWelcome={setWelcome} onLaunch={observeLaunch} guided={guided} onSetUpLater={guided ? setUpLater : undefined} onJobDone={guided ? continueToBridge : undefined} onJobResult={setJobResult}
             onOpenExample={() => openDesigner(SAMPLE_DOCUMENT_ID)} onOpenAgent={() => openDesigner()} />
         </div>
         {/* Mounted while hidden, as the other pages are: a draft or a message on its way survives leaving Home. */}

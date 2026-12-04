@@ -7,7 +7,9 @@ import { changedFiles, resultAnnouncement, resultLabel, TestProgress } from '../
 import { SAMPLE_DOCUMENT_ID, type SourceId, sameSource } from './agent-api';
 import { errors, type RunSnapshot, runCall } from './run-api';
 import { testDefinitions } from './test-definitions';
-export default function Run({ tests, documentId = SAMPLE_DOCUMENT_ID, onSnapshot, blocked = false, workspaceReady = true, stale = false, onStart, source, onChooseCluster, onEditInstructions, startRequest, onStartRequestHandled, collapsed = false, details = true, saveLabel, unavailable }: { tests?: string; documentId?: string; onSnapshot?: (snapshot: RunSnapshot | undefined) => void; blocked?: boolean; workspaceReady?: boolean; stale?: boolean; onStart?: () => void; source?: SourceId; onChooseCluster?: () => void; onEditInstructions?: () => void; startRequest?: number; onStartRequestHandled?: () => void;
+export default function Run({ tests, documentId = SAMPLE_DOCUMENT_ID, onSnapshot, blocked = false, blockedReason, workspaceReady = true, stale = false, onStart, source, onChooseCluster, onEditInstructions, startRequest, onStartRequestHandled, collapsed = false, details = true, saveLabel, unavailable }: { tests?: string; documentId?: string; onSnapshot?: (snapshot: RunSnapshot | undefined) => void; blocked?: boolean;
+  /** Why `blocked` holds when it isn't an unsaved edit, such as a model the connected AI doesn't offer. */
+  blockedReason?: string; workspaceReady?: boolean; stale?: boolean; onStart?: () => void; source?: SourceId; onChooseCluster?: () => void; onEditInstructions?: () => void; startRequest?: number; onStartRequestHandled?: () => void;
   /** Why this computer can't run tests on this build; said instead of waiting for the workspace. */
   unavailable?: string;
   /** Folds the card to its head line and closed test rows, so the Send card beside it leads. */
@@ -109,7 +111,7 @@ export default function Run({ tests, documentId = SAMPLE_DOCUMENT_ID, onSnapshot
     {snapshot?.pending && <GeneratedValue label={`Possibly created ${snapshot.pending.kind}`} value={snapshot.pending.name} />}
   </Details>;
   const waiting = unavailable ?? 'Waiting for the workspace to start.';
-  const runActions = (!unconfirmed || !snapshot?.canCheckCancellation) && <div className="workspace-step-actions" role={!workspaceReady ? 'group' : undefined} aria-label={!workspaceReady ? `Run tests: ${waiting}` : undefined}>{workspaceReady && snapshot?.modelConnected === false && onChooseCluster && <Button type="button" kind="primary" onClick={onChooseCluster}>Connect the AI</Button>}<Button type="button" kind={canRun && !blocked && !collapsed ? 'primary' : 'secondary'} disabled={!!action || blocked || !canRun} title={!workspaceReady ? waiting : blocked ? 'Save your changes before running the test' : !canRun ? snapshot?.modelConnected === false ? 'Connect the AI in Clusters first.' : "Tests can't run on this computer yet." : undefined} onClick={() => { void act('agent_run'); }}>Run tests</Button>{/* Saved files are what a run reads; while an edit is still saving, the editor's own status says so. */}{outdated && !collapsed && saveLabel === '' && <span className="save-state">Saved</span>}</div>;
+  const runActions = (!unconfirmed || !snapshot?.canCheckCancellation) && <div className="workspace-step-actions" role={!workspaceReady ? 'group' : undefined} aria-label={!workspaceReady ? `Run tests: ${waiting}` : undefined}>{workspaceReady && snapshot?.modelConnected === false && onChooseCluster && <Button type="button" kind="primary" onClick={onChooseCluster}>Connect the AI</Button>}<Button type="button" kind={canRun && !blocked && !collapsed ? 'primary' : 'secondary'} disabled={!!action || blocked || !canRun} title={!workspaceReady ? waiting : blocked ? blockedReason ?? 'Save your changes before running the test' : !canRun ? snapshot?.modelConnected === false ? 'Connect the AI in Clusters first.' : "Tests can't run on this computer yet." : undefined} onClick={() => { void act('agent_run'); }}>Run tests</Button>{/* Saved files are what a run reads; while an edit is still saving, the editor's own status says so. */}{outdated && !collapsed && saveLabel === '' && <span className="save-state">Saved</span>}</div>;
   // After an edit the card leads with what changed, and Run tests follows it rather than sitting in the head.
   const actionBelow = outdated && !running && !collapsed;
   return <section className={collapsed ? 'example-run example-run-collapsed' : 'example-run'} aria-label="Tests on this computer">
@@ -117,6 +119,7 @@ export default function Run({ tests, documentId = SAMPLE_DOCUMENT_ID, onSnapshot
       action={running ? !cancelling && snapshot?.canCancel && <Button type="button" kind="secondary" onClick={() => { void act('agent_run_cancel'); }}>Stop</Button>
         : !actionBelow && runActions}>
       {!workspaceReady && <p className="muted">{waiting}</p>}
+      {workspaceReady && blockedReason && !running && <p className="muted">{blockedReason}</p>}
       <p className="sr-only test-announcement" role="status" aria-live="polite" aria-atomic="true">{!running ? cancellationLine ?? (!outdated ? uncertain ? 'Test result unknown.' : resultAnnouncement(snapshot?.report) : undefined) : undefined}</p>
       {/* Folded, the card still keeps the test file, hashes and resources in File view: nowhere else shows them. */}
       {collapsed ? <div className="run-body">{content}{list}{fileDetails}</div>

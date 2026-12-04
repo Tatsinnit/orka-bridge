@@ -72,7 +72,8 @@ test('a choice during transfer connects exactly once at readiness, with no secon
   expect(connects()).toBe(1);
   // Once connected the model portal moves from the steps row to its own sidebar card; prove state
   // and once-only IPC rather than requiring the same DOM element identity across that move.
-  expect(screen.getByRole('heading', { name: 'Connect the AI' })).toBeTruthy();
+  // Connected, the card is headed AI.
+  expect(screen.getByRole('heading', { name: 'AI' })).toBeTruthy();
   await observe(ipc);
   expect(connects()).toBe(1);
   expect(within(screen.getByRole('contentinfo')).getByText('Workspace ready')).toBeTruthy();

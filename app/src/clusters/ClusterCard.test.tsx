@@ -196,13 +196,13 @@ test('local model acknowledgement survives a cluster round trip', async () => {
   });
   const user = userEvent.setup(); render(<App />); await openLocalSetup();
   await user.click(await screen.findByRole('button', { name: 'Connect the AI' }));
-  await within(screen.getByRole('region', { name: 'Connect the AI' })).findByText('Connected');
+  await within(await screen.findByRole('region', { name: 'AI' })).findByText('Connected');
   await user.click(screen.getByRole('button', { name: 'Clusters' }));
   await user.click(screen.getByRole('button', { name: 'Add a cluster' }));
   await screen.findByRole('button', { name: 'kubectl context' });
   await user.click(screen.getByRole('button', { name: 'Back to clusters' }));
   await openLocalSetup(user);
-  expect(await within(screen.getByRole('region', { name: 'Connect the AI' })).findByText('Connected')).toBeTruthy();
+  expect(await within(await screen.findByRole('region', { name: 'AI' })).findByText('Connected')).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Connect the AI' })).toBeNull();
 });
 

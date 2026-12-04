@@ -215,7 +215,8 @@ test('Overview fitting Try a task routes to the saved document on This computer'
   await user.click(screen.getByRole('button', { name: 'Overview' }));
   await user.click(screen.getByRole('button', { name: 'Clusters' }));
   await openLocalSetup(user);
-  await user.click(await screen.findByRole('button', { name: 'Connect the AI' }));
+  // The workspace already reports the AI connected, so the card shows it without a new Connect.
+  await waitFor(() => expect(document.querySelector('.setup-model .model-state')?.textContent).toContain('Connected'));
   await user.click(screen.getByRole('button', { name: 'Overview' }));
   const row = await screen.findByRole('article', { name: 'reader' });
   await user.click(within(row).getByRole('button', { name: 'Show places for reader' }));
@@ -385,7 +386,7 @@ test('model acknowledgment and observed check counts survive navigation', async 
   expect(within(screen.getByRole('navigation')).getByText('Its test failed')).toBeTruthy();
   await user.click(screen.getByRole('button', { name: 'Clusters' }));
   expect(within(screen.getByRole('contentinfo')).getByText('Its test failed')).toBeTruthy();
-  expect(within(screen.getByRole('region', { name: 'Connect the AI' })).getByText('Connected')).toBeTruthy();
+  expect(within(screen.getByRole('region', { name: 'AI' })).getByText('Connected')).toBeTruthy();
   expect(screen.queryByRole('button', { name: /Model connected|Connecting/ })).toBeNull();
 });
 
@@ -558,10 +559,10 @@ test('a transient setup read failure does not invalidate an admitted model conne
   fail = true;
   await within(screen.getByRole('navigation')).findByText('Workspace unavailable', {}, { timeout: 2000 });
   await act(async () => { finishConnect({ ready: true }); });
-  expect(within(screen.getByRole('region', { name: 'Connect the AI' })).getByText('Connected')).toBeTruthy();
+  expect(within(screen.getByRole('region', { name: 'AI' })).getByText('Connected')).toBeTruthy();
   fail = false;
   expect(await within(screen.getByRole('contentinfo')).findByText('Workspace ready', {}, { timeout: 2000 })).toBeTruthy();
-  expect(within(screen.getByRole('region', { name: 'Connect the AI' })).getByText('Connected')).toBeTruthy();
+  expect(within(screen.getByRole('region', { name: 'AI' })).getByText('Connected')).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Model connected' })).toBeNull();
 });
 

@@ -38,6 +38,14 @@ pub fn agent_source(model: &str, saved_agents: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+/// A message to a conversation whose saved agents changed since its instructions were built:
+/// the current list first, under a heading the instructions name, then the person's message.
+pub fn with_saved_agents(saved_agents: &str, message: &str) -> String {
+    format!("{SAVED_AGENTS_NOW}\n\n{saved_agents}\n\n{MESSAGE_HEADING}\n\n{message}")
+}
+const SAVED_AGENTS_NOW: &str = "# Saved agents on this computer now";
+const MESSAGE_HEADING: &str = "# The person's message";
+
 /// One line per saved agent whose file can be read: its name and description, bounded.
 pub fn saved_agents(agents: &Agents) -> String {
     let Ok(list) = agents.list() else {

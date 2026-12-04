@@ -200,3 +200,14 @@ test('a workspace that cannot use API keys leads to GitHub Copilot, with nothing
   expect(screen.queryByRole('button', { name: 'Connect the AI' })).toBeNull();
   expect(invoke).toHaveBeenCalledTimes(1);
 });
+// A saved key is never shown back: after a failed connection the card says one is saved instead of an empty field.
+test('a saved key is named, not shown, and Change key brings back the field for a replacement', async () => {
+  invoke.mockRejectedValue({ kind: 'modelConnect' });
+  render(<Model enabled />); keyChoice(); fireEvent.change(field(), { target: { value: key } });
+  fireEvent.click(screen.getByRole('button', { name: 'Connect the AI' })); await screen.findByRole('alert');
+  expect(screen.getByText(/A key is saved for Anthropic\. Bridge doesn't show it again\./)).toBeTruthy();
+  expect(screen.queryByLabelText('API key')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Change key' }));
+  expect((screen.getByLabelText('API key') as HTMLInputElement).value).toBe('');
+  expect(screen.queryByText(/A key is saved for/)).toBeNull();
+});

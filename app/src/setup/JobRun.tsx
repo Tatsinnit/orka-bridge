@@ -28,9 +28,10 @@ const visibleText = (value: string) => [...value].map(character => {
   const point = character.codePointAt(0)!;
   return point < 32 && point !== 9 && point !== 10 || point >= 127 && point <= 159 || [0x200b, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2060, 0x2066, 0x2067, 0x2068, 0x2069, 0xfeff].includes(point) ? '�' : character;
 }).join('');
-// During the guided first run the title bar holds the three steps, so the page doesn't repeat them; Back to workspace
-// then moves on from the first run, as Open web-reader does on the example's first pass.
-export default function JobRun({ job, onDiscard, onManageConnection = () => {}, onBack = onManageConnection, onResultAvailable = () => {}, onResultInvalidated = () => {}, active = true, guided = false, discarding = false, discardError }: { job: FirstJob; onDiscard: () => void; onManageConnection?: () => void; onBack?: () => void; onResultAvailable?: () => void; onResultInvalidated?: () => void; active?: boolean; guided?: boolean; discarding?: boolean; discardError?: string }) {
+// During the guided first run the title bar holds the three steps, so the page doesn't repeat them; Continue to Bridge
+// then moves on from the first run to Home. Outside it, Back to workspace returns to This computer.
+// `resultSeen`: this job's run reached a result before, perhaps in an earlier launch; native keeps a result only in memory.
+export default function JobRun({ job, onDiscard, onManageConnection = () => {}, onBack = onManageConnection, onResultAvailable = () => {}, onResultInvalidated = () => {}, active = true, guided = false, discarding = false, discardError, resultSeen = false }: { job: FirstJob; onDiscard: () => void; onManageConnection?: () => void; onBack?: () => void; onResultAvailable?: () => void; onResultInvalidated?: () => void; active?: boolean; guided?: boolean; discarding?: boolean; discardError?: string; resultSeen?: boolean }) {
   const [snapshot, setSnapshot] = useState<RunSnapshot>();
   const [keptAnswer, setKeptAnswer] = useState<string>();
   const [message, setMessage] = useState<string>();
@@ -81,8 +82,9 @@ export default function JobRun({ job, onDiscard, onManageConnection = () => {}, 
       }
     }
     if (start && automatic && recheck && hasAttempted(job.id)) {
-      setMessage('Bridge may already have started this saved job. Check its status before starting it again.');
-      setRecheckStart(true);
+      // A result reached before is gone once Bridge has quit: say so, rather than suggest the job may still be running.
+      if (resultSeen) { setMessage("This job's earlier result is no longer available. Start the job again for a new result."); setManualStartAvailable(true); }
+      else { setMessage('Bridge may already have started this saved job. Check its status before starting it again.'); setRecheckStart(true); }
       start = false;
     }
     if (start && automatic && !rememberAttempt(job.id)) {
@@ -209,6 +211,12 @@ export default function JobRun({ job, onDiscard, onManageConnection = () => {}, 
   const stageIndex = outcome?.stage === 'review' ? 3 : outcome?.stage === 'run' ? 2 : 1;
   const visibleError = message ?? discardError;
   const uncertainTask = snapshot?.error === 'observe' || snapshot?.error === 'submit' || snapshot?.error === 'session';
+  // When nothing needs fixing, moving on is the main action and Run again comes second. Any recovery action stays first.
+  const runAgain = !!snapshot?.canRun && !recheckStart && !unconfirmed && !uncertainTask && snapshot.modelConnected !== false;
+  const leaveShown = !running && !unconfirmed && !awaitingRelease;
+  const forward = runAgain && leaveShown;
+  const leave = <Button type="button" kind={forward ? 'primary' : 'quiet'} disabled={!!action || discarding} onClick={onBack}>{guided ? 'Continue to Bridge' : 'Back to workspace'}</Button>;
+  const nextLine = 'Your job is saved on this computer. To see this result again, open Clusters, then This computer.';
   return <section className="job-run-screen">
     <div className="job-run-head">
       <StatusIcon state={status} />
@@ -248,15 +256,17 @@ export default function JobRun({ job, onDiscard, onManageConnection = () => {}, 
           <p>{snapshot?.cancellation === 'unconfirmed' ? 'Cancellation was not confirmed. The job worker may still be running.' : snapshot?.error === 'model' ? snapshot.modelConnected === false ? 'The AI connection ended before the job could finish. Reconnect it, then run the job again.' : 'The AI connection ended before this run could finish. The connection is ready now; run it again when you are ready.' : snapshot?.error ? errors[snapshot.error] : rawReview ? 'The review contradicts itself, so Bridge is not showing a reviewed result.' : 'Bridge could not confirm a reviewed result.'}</p>
           {(outcome?.answer ?? keptAnswer) && <><p className="section-label">Last answer received, result unknown</p><p className="reading">{visibleText((outcome?.answer ?? keptAnswer)!)}</p></>}
         </section>}
+        {forward && <p className="muted job-run-next">{nextLine}</p>}
         {!running && <div className="workspace-step-actions job-run-actions">
+          {forward && leave}
           {(recheckStart || uncertainTask || !snapshot && !!visibleError || snapshot && !running && !snapshot.canRun && !awaitingRelease) && <Button type="button" kind="primary" disabled={!!action || discarding} onClick={() => { void admit(true); }}>Check job status</Button>}
           {manualStartAvailable && <Button type="button" kind="primary" disabled={!!action || discarding} onClick={() => { void admit(false); }}>Start job now</Button>}
-          {snapshot?.canRun && !recheckStart && !unconfirmed && !uncertainTask && snapshot.modelConnected !== false && <Button type="button" kind="primary" disabled={!!action || discarding} onClick={() => { void admit(false); }}>Run again</Button>}
+          {runAgain && <Button type="button" kind={forward ? 'secondary' : 'primary'} disabled={!!action || discarding} onClick={() => { void admit(false); }}>Run again</Button>}
           {snapshot?.modelConnected === false && <Button type="button" kind="primary" disabled={!!action || discarding} onClick={onManageConnection}>Reconnect the AI</Button>}
           {unconfirmed && snapshot?.canRetryCancellation && <Button type="button" kind="primary" disabled={!!action} onClick={() => { void cancellation('agent_run_cancel'); }}>Retry stop</Button>}
           {unconfirmed && snapshot?.canCheckCancellation && <Button type="button" kind="secondary" disabled={!!action} onClick={() => { void cancellation('agent_run_check_cancellation'); }}>Check stop</Button>}
           {unconfirmed && snapshot?.error === 'session' && !snapshot.canRetryCancellation && !snapshot.canCheckCancellation && <Button type="button" kind="secondary" onClick={() => { void invoke('quit_bridge').catch(() => setMessage("Couldn't quit Bridge. Use Quit Bridge from its menu.")); }}>Quit Bridge</Button>}
-          {!running && !unconfirmed && !awaitingRelease && <Button type="button" kind="quiet" disabled={!!action || discarding} onClick={onBack}>Back to workspace</Button>}
+          {leaveShown && !forward && leave}
           {!unconfirmed && !awaitingRelease && snapshot && !recheckStart && !uncertainTask && <Button type="button" kind="quiet" disabled={!!action || discarding} onClick={onDiscard}>{discarding ? 'Discarding…' : 'Discard job'}</Button>}
         </div>}
         {/* Waiting for the workspace is not a failure, so only failures take the failed colour. */}

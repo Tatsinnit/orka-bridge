@@ -28,3 +28,13 @@ test('the instructions describe exactly the card kinds Bridge draws', () => {
   expect(kinds).toEqual(['task', 'agent', 'explain']);
   expect(instructions).toContain('```navigator-card');
 });
+
+// navigator.rs tells a cluster's Navigator "This conversation runs on a cluster" in place of the saved agents; the
+// instructions key the dashboard answer on that, and never offer a guessed address for Orka.
+test('the instructions say where the dashboard is for each place, without a guessed address', () => {
+  const text = instructions.replace(/\s+/g, ' ');
+  expect(text).toContain('says this conversation runs on a cluster');
+  expect(text).toContain("the workspace on this computer doesn't offer it yet");
+  expect(text).toContain("point to that cluster's page in Clusters");
+  expect(text).toContain('Never give an address, port or `kubectl port-forward` command for reaching Orka');
+});

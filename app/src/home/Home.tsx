@@ -33,11 +33,13 @@ type Props = {
   switchTo?: { name: string; choose: () => void };
 };
 
+// Each starter asks for something the Navigator can do here: a task card, an agent card or an explanation. None asks for
+// what it can't set up yet (instructions.md), such as a repository monitor or a charter.
 const starters: { label: string; message: string }[] = [
-  { label: 'Create a task', message: 'I want to give one of my agents a task.' },
-  { label: 'Watch a repo', message: 'Review new pull requests on my repo automatically.' },
-  { label: 'Write a charter', message: 'I want agents on the team cluster to ask before they change anything.' },
-  { label: 'Set up an agent', message: 'Help me set up a new agent.' },
+  { label: 'Create a task', message: 'Have an agent read https://go.dev/VERSION?m=text and tell me the latest Go release.' },
+  { label: 'Summarize releases', message: 'Make me an agent that reads a GitHub repository’s latest release page and sums up what changed in five bullet points.' },
+  { label: 'Set up an agent', message: 'Make me an agent that reads a web page I name and lists every date and deadline on it, with the sentence each came from.' },
+  { label: 'How tests work', message: 'How do an agent’s tests work, and how can a test show the agent really used its tools?' },
   { label: 'Explain Orka to me', message: 'I’m new to Orka. What is a Task, and how is it different from an agent?' },
 ];
 const vendors: Record<Exclude<ThinksWith['kind'], 'cluster'>, string> = { copilot: 'GitHub Copilot', openai: 'OpenAI', anthropic: 'Anthropic' };
@@ -127,7 +129,7 @@ function TooOld({ active, onOpenPage, switchTo }: Pick<Props, 'active' | 'onOpen
     <Hero lede={false} active={active} />
     <article className="card nav-gate" aria-labelledby="nav-gate-title">
       <header className="nav-gate-head"><StatusIcon state="not-started" /><h2 id="nav-gate-title">The Navigator isn’t available on this computer yet.</h2><StatusPill state="not-started">Not available yet</StatusPill></header>
-      <p>The workspace on this computer can’t run the Navigator yet, and setting it up again won’t change that: a later Bridge update brings it. Nothing was sent to the workspace. {switchTo ? `The Navigator can think with ${switchTo.name} instead. ` : 'The Navigator can think with a cluster’s AI instead. '}Designer still works here: Try a task runs on this computer.</p>
+      <p>The workspace on this computer can’t run the Navigator, and setting it up again won’t change that. Nothing was sent to the workspace. {switchTo ? `The Navigator can think with ${switchTo.name} instead. ` : 'The Navigator can think with a cluster’s AI instead. '}Designer still works here: Try a task runs on this computer.</p>
       <div className="nav-actions">
         {switchTo && <Button type="button" kind="primary" onClick={switchTo.choose}>Switch to {switchTo.name}</Button>}
         <Button type="button" kind={switchTo ? 'secondary' : 'primary'} onClick={() => onOpenPage('Designer')}>Open Designer</Button>
@@ -139,10 +141,6 @@ function TooOld({ active, onOpenPage, switchTo }: Pick<Props, 'active' | 'onOpen
       <p className="nav-composer-placeholder">Ask anything, or describe a task</p>
       <div className="nav-composer-foot"><span className="nav-line">Navigator · not available on this computer yet</span><Button type="button" kind="secondary" size="large" disabled title={reason}>Send</Button></div>
     </section>
-    <div className="nav-starters" role="group" aria-label="Or start with">
-      <span className="muted">Or start with</span>
-      {starters.map(starter => <Button key={starter.label} type="button" kind="secondary" disabled title={reason}>{starter.label}</Button>)}
-    </div>
   </section>;
 }
 
@@ -284,7 +282,7 @@ function Navigator({ active, revision, gate, onOpenPage, onOpenAgent, onAgentCre
     <ConversationKey.Provider value={conversationKey}><ol className="nav-turns" aria-label="Conversation">
       {turns.map((turn, index) => <Turn key={`${turn.startedAt}-${index}`} turn={turn} newest={index === turns.length - 1 && !awaitingTurn} snapshot={snapshot}
         record={conversation.cards[String(turn.startedAt)]} actionable={kind => latest.get(kind) === String(turn.startedAt)}
-        agents={agents} onAsk={message => { void send(message); }} onRetry={() => { void send(turn.message); }}
+        agents={agents} model={thinksWith?.model} onAsk={message => { void send(message); }} onRetry={() => { void send(turn.message); }}
         onReconnect={() => { void act('agent_chat_reconnect'); }} onStartOver={() => { void startOver(); }}
         onOpenPage={onOpenPage} onOpenAgent={onOpenAgent} onAgentCreated={onAgentCreated} blockedFor={blockedFor} place={place} />)}
       {awaitingTurn && <li className="nav-turn"><p className="nav-user">{pending.current?.message}</p><Thinking /></li>}
@@ -311,11 +309,13 @@ function Thinking() {
 
 type TurnProps = {
   turn: ChatTurn; newest: boolean; snapshot?: ChatSnapshot; record?: CardRecord; actionable: (kind: string) => boolean; agents: AgentEntry[];
+  /** The model the Navigator thinks with on this place, which a new agent starts on. */
+  model?: string;
   onAsk: (message: string) => void; onRetry: () => void; onReconnect: () => void; onStartOver: () => void;
   onOpenPage: (page: HomePage) => void; onOpenAgent: (documentId: string) => void; onAgentCreated: () => void; blockedFor?: (documentId: string) => string | undefined;
   place?: TaskPlace;
 };
-function Turn({ turn, newest, snapshot, record, actionable, agents, onAsk, onRetry, onReconnect, onStartOver, onOpenPage, onOpenAgent, onAgentCreated, blockedFor, place }: TurnProps) {
+function Turn({ turn, newest, snapshot, record, actionable, agents, model, onAsk, onRetry, onReconnect, onStartOver, onOpenPage, onOpenAgent, onAgentCreated, blockedFor, place }: TurnProps) {
   const view = turnView(turn, newest, snapshot);
   // The cluster's access can no longer authenticate: reconnecting the cluster, not this turn, comes first.
   const lost = view.kind === 'held' && view.state === 'observationLost' && snapshot?.error === 'accessLost';
@@ -334,12 +334,12 @@ function Turn({ turn, newest, snapshot, record, actionable, agents, onAsk, onRet
         : <Button type="button" kind="primary" onClick={onReconnect}>Reconnect</Button>}</div>
     </article>}
     {view.kind === 'answer' && <Answer cardKey={String(turn.startedAt)} reply={view.reply} record={record ?? { status: 'proposed' }} actionable={actionable}
-      agents={agents} onAsk={onAsk} onOpenPage={onOpenPage} onOpenAgent={onOpenAgent} onAgentCreated={onAgentCreated} blockedFor={blockedFor} place={place} />}
+      agents={agents} model={model} onAsk={onAsk} onOpenPage={onOpenPage} onOpenAgent={onOpenAgent} onAgentCreated={onAgentCreated} blockedFor={blockedFor} place={place} />}
   </li>;
 }
 
-function Answer({ cardKey, reply, record, actionable, agents, onAsk, onOpenPage, onOpenAgent, onAgentCreated, blockedFor, place }: {
-  cardKey: string; reply: ReturnType<typeof parseReply>; record: CardRecord; actionable: (kind: string) => boolean; agents: AgentEntry[];
+function Answer({ cardKey, reply, record, actionable, agents, model, onAsk, onOpenPage, onOpenAgent, onAgentCreated, blockedFor, place }: {
+  cardKey: string; reply: ReturnType<typeof parseReply>; record: CardRecord; actionable: (kind: string) => boolean; agents: AgentEntry[]; model?: string;
   onAsk: (message: string) => void; onOpenPage: (page: HomePage) => void; onOpenAgent: (documentId: string) => void; onAgentCreated: () => void;
   blockedFor?: (documentId: string) => string | undefined; place?: TaskPlace;
 }) {
@@ -354,8 +354,8 @@ function Answer({ cardKey, reply, record, actionable, agents, onAsk, onOpenPage,
       {words && <Prose text={words} />}
     </div>
     {card?.kind === 'task' && <TaskCard cardKey={cardKey} proposal={card} record={record} actionable={actionable('task')} agents={agents} blockedFor={blockedFor} onOpenAgent={onOpenAgent} onAsk={onAsk} place={place} />}
-    {card?.kind === 'agent' && <AgentCard cardKey={cardKey} proposal={card} record={record} actionable={actionable('agent')} agents={agents}
-      onCreated={onAgentCreated} onOpenAgent={onOpenAgent} />}
+    {card?.kind === 'agent' && <AgentCard cardKey={cardKey} proposal={card} record={record} actionable={actionable('agent')} agents={agents} model={model}
+      onCreated={onAgentCreated} onOpenAgent={onOpenAgent} onAsk={onAsk} />}
     {card?.kind === 'explain' && <Explain card={card} onAsk={onAsk} onOpenPage={onOpenPage} />}
     {/* The digest pages the answer drew on, named by the Navigator and checked against the bundled digest. */}
     {!task && reply.sources.length > 0 && <p className="nav-sources muted">From the docs: {reply.sources.map((source, index) => {

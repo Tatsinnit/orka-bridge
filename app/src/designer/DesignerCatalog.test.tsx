@@ -104,6 +104,33 @@ test('a busy first catalog stays loading and becomes a tool list without Refresh
   expect(screen.queryByText('Loading available tools and models…')).toBeNull();
 });
 
+test('a model this computer’s AI doesn’t offer stops Try a task and Run tests up front, naming the model and what to do', async () => {
+  vi.stubGlobal('isTauri', true);
+  mockIPC(command => {
+    if (command === 'agent_open') return pair;
+    if (command === 'workspace_catalog') return catalog('ready-model');
+    if (command === 'agent_run_status') return { documentId, busy: null, state: 'idle', canRun: true, modelConnected: true, report: null, acknowledged: [], pending: null, error: null };
+    return null;
+  });
+  const onChatBlocked = vi.fn();
+  render(<Example catalogKey={1} onChatBlocked={onChatBlocked} />);
+  const reason = 'The connected AI doesn’t offer saved-model. Choose a listed model under It thinks with, such as ready-model, then try again.';
+  await waitFor(() => expect(onChatBlocked).toHaveBeenLastCalledWith(documentId, reason));
+  const run = await screen.findByRole('button', { name: 'Run tests' });
+  expect(run.matches(':disabled')).toBe(true);
+  expect(run.getAttribute('title')).toBe(reason);
+  expect(screen.getByText(reason, { selector: '.example-run p' })).toBeTruthy();
+});
+
+test('a cluster’s AI connection, which lists only its default, never stops a task up front', async () => {
+  vi.stubGlobal('isTauri', true);
+  mockIPC(command => command === 'agent_open' ? pair : command === 'cluster_catalog' ? catalog('different-model') : null);
+  const onChatBlocked = vi.fn();
+  render(<Example remote place={place()} catalogKey={1} onChatBlocked={onChatBlocked} />);
+  await waitFor(() => expect(screen.getByRole('combobox', { name: 'It thinks with' }).matches(':disabled')).toBe(false));
+  expect(onChatBlocked.mock.calls.some(([, why]) => typeof why === 'string' && why.includes('doesn’t offer'))).toBe(false);
+});
+
 test('Stop clears a busy catalog wait and an older read cannot restart discovery', async () => {
   vi.stubGlobal('isTauri', true); let calls = 0;
   mockIPC(command => {

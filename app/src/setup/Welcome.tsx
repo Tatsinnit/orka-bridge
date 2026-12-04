@@ -10,7 +10,14 @@ export function hasSeenWelcome() {
   catch { return false; }
 }
 
-const starters = ['Summarize a web page', 'Compare two approaches', 'Draft a release checklist'];
+// Each starter fills the box with a whole job, one the AI can finish quickly without asking for more. The person can
+// still edit it. A job's agent can use only web_fetch, so the pages are small, stable plain-text files on long-lived
+// hosts (dl.k8s.io also serves the example agent's test); the last needs no page at all.
+const starters = [
+  { label: 'Summarize a web page', prompt: 'Read RFC 2119 at https://www.rfc-editor.org/rfc/rfc2119.txt and explain in three short bullet points when a specification says MUST, SHOULD and MAY.' },
+  { label: 'Look up a live fact', prompt: 'What is the current stable version of Kubernetes? Read https://dl.k8s.io/release/stable.txt and answer in one sentence, with the version exactly as the page gives it.' },
+  { label: 'Turn notes into a to-do list', prompt: 'Turn these notes into a to-do list with an owner and a due day for each item: Priya sends the launch email on Tuesday. Sam fixes the sign-up bug before Monday. Lee books the venue by Friday and shares the budget with Priya.' },
+];
 
 // The first screen asks for the job; saving it starts setup on this computer. Start with an example needs no typing:
 // it is the guided setup that ends on the example agent's first test. Someone who already runs Orka goes to their cluster.
@@ -46,7 +53,7 @@ export default function Welcome({ titleId, onStart, onExample, onCluster, unavai
         <Button kind="primary" size="large" type="submit" aria-label={busy ? 'Saving job' : 'Save job and set up'} disabled={busy || unavailable || !prompt.trim()}>{busy ? 'Saving job…' : 'Save job and set up'}</Button>
       </div>
     </form>
-    <div className="job-starters" role="group" aria-label="Or try"><span className="muted">Or try</span>{starters.map(starter => <Button key={starter} type="button" kind="secondary" size="small" disabled={busy || unavailable} onClick={() => { setPrompt(starter); setError(undefined); field.current?.focus(); }}>{starter}</Button>)}</div>
+    <div className="job-starters" role="group" aria-label="Or try"><span className="muted">Or try</span>{starters.map(starter => <Button key={starter.label} type="button" kind="secondary" size="small" disabled={busy || unavailable} onClick={() => { setPrompt(starter.prompt); setError(undefined); field.current?.focus(); }}>{starter.label}</Button>)}</div>
     <ol className="welcome-journey" aria-label="What happens next">
       <li><span className="journey-number" aria-hidden="true">1</span><b>Set up</b><span>Download and start a private workspace.</span></li>
       <li><span className="journey-number" aria-hidden="true">2</span><b>Connect AI</b><span>Choose GitHub Copilot or your own key.</span></li>
