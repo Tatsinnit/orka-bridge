@@ -41,8 +41,13 @@ else:
 BUNDLE = Path('/opt/bridge/bundle')
 PHASES = ('identity-prepared', 'cluster-ready', 'cache-verified', 'orka-ready', 'infrastructure-ready')
 # A controller that starts before Service routing works crashes; kubelet back-off doubles from 10 s.
-# Leave room for several such restarts on a slow host; the unit's 900 s start timeout still bounds the run.
+# Leave room for several such restarts on a slow host; the unit's start timeout still bounds the run.
 SERVING_SECONDS = 600
+# A reuse attempt gives up after this, plus one round of checks each bounded at 5 s (at most 13 API
+# reads and one image lookup per image), and runs the full path instead. The unit's start timeout
+# allows 300 s for it on top of the full path's 900 s.
+REUSE_SECONDS = 180
+REUSE_READ = '--request-timeout=5s'
 # CoreDNS and the only Orka workloads kmx's offline profile renders.
 WORKLOADS = (('kube-system', 'coredns'), ('orka-system', 'orka-api-controller'), ('orka-system', 'orka-api-workspace-publisher'), ('orka-system', 'orka-api-scm-egress-proxy'))
 ORKA_READYZ = '/api/v1/namespaces/orka-system/services/http:orka-api:api/proxy/readyz'
@@ -144,18 +149,30 @@ def ready_since(pod, since):
             and all(s is not None and seconds(s) > since for s in started))
 
 
-def not_serving(kubectl, env, since):
+def rolled_out(deployment, replicas):
+    """kmx's offline rollout condition on Deployment status: the latest spec, every replica updated and available."""
+    status = deployment.get('status') or {}
+    return (status.get('observedGeneration', 0) >= deployment['metadata']['generation'] and not status.get('unavailableReplicas')
+            and all(status.get(key) == replicas for key in ('updatedReplicas', 'availableReplicas', 'readyReplicas')))
+
+
+def not_serving(kubectl, env, since, *, rollout=False):
     """Why CoreDNS or Orka is not yet serving since the node started, or None once it is."""
     step = 'Orka API'
     try:
         for namespace, step in WORKLOADS:
-            spec = read_json(execute([*kubectl, '-n', namespace, 'get', 'deployment', step, '-o', 'json'], env=env, timeout=30))['spec']
+            deployment = read_json(execute([*kubectl, '-n', namespace, 'get', 'deployment', step, '-o', 'json'], env=env, timeout=30))
+            spec = deployment['spec']
             selector = spec['selector'].get('matchLabels') or {}
             require(selector and not spec['selector'].get('matchExpressions'), 'unsupported workload selector')
             labels = ','.join(key + '=' + value for key, value in sorted(selector.items()))
             pods = read_json(execute([*kubectl, '-n', namespace, 'get', 'pods', '-l', labels, '-o', 'json'], env=env, timeout=30))['items']
-            if sum(ready_since(pod, since) for pod in pods) < max(spec.get('replicas', 1), 1):
+            replicas = max(spec.get('replicas', 1), 1)
+            if sum(ready_since(pod, since) for pod in pods) < replicas:
                 return step + ' not ready'
+            # kmx checks this on every install; reuse skips kmx, so it checks the same status here.
+            if rollout and not rolled_out(deployment, replicas):
+                return step + ' not rolled out'
         step = 'Orka API'
         answer = read_json(execute([*kubectl, 'get', '--raw=' + ORKA_READYZ], env=env, timeout=30))
     except (ValueError, LookupError, TypeError, AttributeError, subprocess.SubprocessError) as error:
@@ -173,27 +190,91 @@ def wait_serving(kubectl, env, since):
         time.sleep(2)
 
 
+def exact_image(env, node, row, *, timeout=600):
+    reference = row['repository'] + '@' + row['manifestDigest']
+    # The normalized archive must supply this exact reference; no fallback tag.
+    status = json.loads(execute(['docker', 'exec', node, 'crictl', 'inspecti', '-o', 'json', reference], env=env, timeout=timeout))['status']
+    require(status['id'] == row['configDigest'] and reference in status['repoDigests'], 'exact CRI image unavailable')
+
+
+def not_reusable(kubectl, env, since, node, images):
+    """Why the journaled cluster is not yet serving as the last full run left it, or None once it is.
+
+    Raises when the answer cannot change by waiting: kmx's Orka release is no longer deployed,
+    or the node's containerd no longer holds an exact image the full path imported."""
+    step = 'Kubernetes API'
+    try:
+        execute([*kubectl, 'get', '--raw=/readyz'], env=env, timeout=30)
+        step = 'node'
+        nodes = read_json(execute([*kubectl, 'get', 'nodes', '-o', 'json'], env=env, timeout=30))['items']
+        ready = [c for c in (nodes[0].get('status') or {}).get('conditions') or [] if c.get('type') == 'Ready'] if len(nodes) == 1 else []
+        if len(ready) != 1 or ready[0].get('status') != 'True':
+            return 'node not ready'
+        step = 'Orka volumes'
+        claims = read_json(execute([*kubectl, '-n', 'orka-system', 'get', 'pvc', '-o', 'json'], env=env, timeout=30))['items']
+        if not claims or any((claim.get('status') or {}).get('phase') != 'Bound' for claim in claims):
+            return 'Orka volumes not bound'
+        step = 'Orka release'
+        # Helm's own storage labels; the release payload is never printed.
+        listing = execute([*kubectl, '-n', 'orka-system', 'get', 'secrets', '-l', 'owner=helm,name=orka', '-o',
+                           r'jsonpath={range .items[*]}{.metadata.labels.version}{" "}{.metadata.labels.status}{"\n"}{end}'], env=env, timeout=30)
+    except (ValueError, LookupError, TypeError, AttributeError, subprocess.SubprocessError) as error:
+        return step + ': ' + (str(error) if type(error) is ValueError else type(error).__name__)
+    revisions = [line.split(' ') for line in listing.splitlines()]
+    require(revisions and all(len(r) == 2 and matches(r[0], r'[1-9][0-9]{0,8}') for r in revisions), 'Orka release unknown')
+    # As kmx reads it: the latest revision must be deployed, not failed, pending or superseded.
+    require(max(revisions, key=lambda r: int(r[0]))[1] == 'deployed', 'Orka release not deployed')
+    if (reason := not_serving(kubectl, env, since, rollout=True)) is not None:
+        return reason
+    # Serving pods show the node's CRI is up, so a missing image is not still starting.
+    for row in images:
+        exact_image(env, node, row, timeout=5)
+    return None
+
+
+def reuse(kmx, mount, kubectl, env, manifest, images, journal):
+    """Serve again from the cluster a full run left ready with these exact inputs, or raise."""
+    deadline = time.monotonic() + REUSE_SECONDS
+    # kmx's own cluster step: it checks the node evidence, kubeconfig binding and credential mount, and repairs nothing.
+    execute([*kmx, 'up', '--step', 'cluster', '--offline-bundle', str(BUNDLE), *mount], env=env, timeout=REUSE_SECONDS)
+    nodes = node_inventory(env, manifest)
+    require([n['Id'] for n in nodes] == journal['nodeIds'] and nodes[0]['State']['Running'], 'cluster node unavailable')
+    since = seconds(nodes[0]['State']['StartedAt'])
+    while (reason := not_reusable([*kubectl, REUSE_READ], env, since, journal['nodeIds'][0], images)) is not None:
+        require(time.monotonic() < deadline, 'not serving within ' + str(REUSE_SECONDS) + ' s: ' + reason)
+        time.sleep(2)
+
+
 def verified_inputs(lock):
+    """Identity of the lock, executables, kmx manifest, chart and image evidence; not the large archives."""
     validate_lock(lock, production=False)
     tools = {t['name']: t for t in lock['tools']}
-    for name in ('kind', 'kmx', 'kubectl', 'helm', 'kind-node-docker', 'kmx-offline-manifest', 'orka-images'):
+    for name in ('kind', 'kmx', 'kubectl', 'helm', 'kmx-offline-manifest', 'orka-images'):
         checked_file(BUNDLE, tools[name]['path'], tools[name]['sha256'])
     manifest = read_json((BUNDLE / tools['kmx-offline-manifest']['path']).read_bytes())
     require(manifest['profileSha256'] == lock['kmxProfileSha256'] and manifest['kmx']['sha256'] == tools['kmx']['sha256'], 'bundle identity mismatch')
     components = {c['name']: c for c in lock['components']}
     for name, row in [('kind-node', manifest['node'])] + [(r['component'], r) for r in manifest['images']]:
         component = components[name]
-        checked_file(BUNDLE, component['archive'], component['archiveSha256'])
         repository = 'docker.io/kindest/node' if name == 'kind-node' and row['repository'] == 'kindest/node' else row['repository']
         require(repository == component['repository'] and all(row[k] == component[k] for k in ('manifestDigest', 'configDigest')), 'native image identity mismatch')
         for path, digest in ((row['manifestPath'], row['manifestDigest']), (row['configPath'], row['configDigest']), (row['indexPath'], row['indexDigest'])):
             checked_file(BUNDLE, path, digest[7:])
     for component in model_images(lock):
-        checked_file(BUNDLE, component['archive'], component['archiveSha256'])
         if 'indexPath' in component:
             checked_file(BUNDLE, component['indexPath'], component['indexDigest'][7:])
     checked_file(BUNDLE, manifest['chart']['path'], manifest['chart']['sha256'])
     return manifest, tools, components
+
+
+def verified_archives(lock, tools, manifest, components):
+    """The archives only the full path loads or imports: the node and every application image."""
+    # The node ships once, as the Docker-save archive that docker load reads.
+    checked_file(BUNDLE, tools['kind-node-docker']['path'], tools['kind-node-docker']['sha256'])
+    for name in [r['component'] for r in manifest['images']]:
+        checked_file(BUNDLE, components[name]['archive'], components[name]['archiveSha256'])
+    for component in model_images(lock):
+        checked_file(BUNDLE, component['archive'], component['archiveSha256'])
 
 
 def bootstrap(lock: dict, state: Path) -> dict:
@@ -222,6 +303,11 @@ def initialize(lock, state, *, require_existing):
     else:
         require(not require_existing, 'resume needs existing bootstrap journal')
         journal = {**expected, 'phase': 'identity-prepared', 'nodeIds': []}
+    # Only a journal whose last full run reached the end, for this installation and these exact
+    # inputs, lets a boot try the existing cluster first. Otherwise hash everything before any command.
+    reusable = journal['phase'] == 'infrastructure-ready'
+    if not reusable:
+        verified_archives(lock, tools, manifest, components)
     env = environment(state, installation)
     execute(['/usr/lib/bridge/check-state'], env=env)
     (state / 'kmx').mkdir(mode=0o700, exist_ok=True)
@@ -237,16 +323,31 @@ def initialize(lock, state, *, require_existing):
     for node in nodes:
         if not node['State']['Running']:
             execute(['docker', 'start', node['Id']], env=env)
-    execute(['docker', 'load', '--input', str(BUNDLE / tools['kind-node-docker']['path'])], env=env)
     context = 'kind-' + env['KIND_CLUSTER']
     kmx = ['kmx', '--context', context, 'cluster']
+    kubectl = ['kubectl', '--context', context]
+    # Select at creation; kmx validates existing mounts on resume, never repairs them.
+    mount = ['--credential-mount', 'copilot-v1'] if model_images(lock) else []
+    images = [(row['component'], row) for row in manifest['images']]
+    images += [(c['name'], c) for c in model_images(lock)]
+    if reusable:
+        try:
+            reuse(kmx, mount, kubectl, env, manifest, [row for _, row in images], journal)
+            print('guest infrastructure: reused the cluster the last full run left ready', file=sys.stderr, flush=True)
+            return journal
+        except (ValueError, LookupError, TypeError, OSError, subprocess.SubprocessError) as error:
+            reason = str(error) if type(error) is ValueError else type(error).__name__
+            print('guest infrastructure: running every check again: ' + reason, file=sys.stderr, flush=True)
+        # Withdraw the claim before the full path; only its own success restores it.
+        journal['phase'] = 'cluster-ready'
+        save(state, journal)
+        verified_archives(lock, tools, manifest, components)
+    execute(['docker', 'load', '--input', str(BUNDLE / tools['kind-node-docker']['path'])], env=env)
     if not journal['nodeIds']:
         fd = os.open(state / 'cluster-create.intent', os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
         os.fsync(fd)
         os.close(fd)
         save(state, journal)  # Flush the directory containing the durable creation intent.
-    # Select at creation; kmx validates existing mounts on resume, never repairs them.
-    mount = ['--credential-mount', 'copilot-v1'] if model_images(lock) else []
     execute([*kmx, 'up', '--step', 'cluster', '--offline-bundle', str(BUNDLE), *mount], env=env)
     nodes = node_inventory(env, manifest)
     require(len(nodes) == 1 and nodes[0]['State']['Running'], 'cluster node unavailable')
@@ -254,22 +355,16 @@ def initialize(lock, state, *, require_existing):
     journal.update(nodeIds=[nodes[0]['Id']], phase='cluster-ready')
     save(state, journal)
     (state / 'cluster-create.intent').unlink(missing_ok=True)
-    images = [(row['component'], row) for row in manifest['images']]
-    images += [(c['name'], c) for c in model_images(lock)]
     for name, row in images:
         node = journal['nodeIds'][0]
         component = components[name]
         execute(['docker', 'exec', '-i', node, 'ctr', '--namespace', 'k8s.io', 'images', 'import', '--all-platforms', '--digests', '-'], env=env, stdin=BUNDLE / component['archive'])
-        reference = row['repository'] + '@' + row['manifestDigest']
-        # The normalized archive must supply this exact reference; no fallback tag.
-        status = json.loads(execute(['docker', 'exec', node, 'crictl', 'inspecti', '-o', 'json', reference], env=env))['status']
-        require(status['id'] == row['configDigest'] and reference in status['repoDigests'], 'exact CRI image unavailable')
+        exact_image(env, node, row)
     journal['phase'] = 'cache-verified'
     save(state, journal)
     execute([*kmx, 'orka', 'install', '--provider', '-', '--offline-bundle', str(BUNDLE)], env=env)
     journal['phase'] = 'orka-ready'
     save(state, journal)
-    kubectl = ['kubectl', '--context', context]
     execute([*kubectl, 'get', '--raw=/readyz'], env=env)
     execute([*kubectl, '-n', 'kube-system', 'rollout', 'status', 'deployment/coredns', '--timeout=120s'], env=env)
     execute([*kubectl, '-n', 'orka-system', 'wait', 'pvc', '--all', '--for=jsonpath={.status.phase}=Bound', '--timeout=120s'], env=env)

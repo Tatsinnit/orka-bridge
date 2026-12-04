@@ -141,8 +141,8 @@ The public manifest records the v2 input identity and lock hash; it does not add
 a separate launcher digest field or claim publication or credential qualification.
 
 These are OCI archives, not Docker-save archives. Do not feed the node archive
-directly to a Docker version that cannot load OCI layout; the later cluster
-installer must consume/convert it locally without changing image identity.
+directly to a Docker version that cannot load OCI layout; offline assembly converts
+it to a Docker-save archive without changing image identity, and ships only that.
 The later guest path must import application archives in node containerd's
 `k8s.io` namespace, prove exact CRI references, and pass native standalone and
 session-bound Tasks with registry egress blocked. This collector does not claim
@@ -186,6 +186,15 @@ not a pre-created cluster. AMD64 output is standalone GPT QCOW2; ARM64 output is
 GPT raw. The OS has 16 GiB virtual capacity. A separate descriptor requests a new
 32 GiB state disk, not a distributed initialized filesystem. Actual file and
 allocated sizes are recorded in `build.json` and differ from virtual capacity.
+
+Nothing in the guest reads manual pages, info pages or message translations: it
+has no login or SSH, the lifecycle runs its commands with `LANG=C.UTF-8`, and a
+missing translation only falls back to the untranslated message. The
+staged `/etc/dpkg/dpkg.cfg.d/bridge-excludes` keeps `/usr/share/man`,
+`/usr/share/info` and `/usr/share/locale/*/LC_MESSAGES/*.mo` out of the selected
+packages, and assembly removes the base's copies of the same paths before
+regenerating the initramfs. `/usr/share/doc`, including every copyright file, and
+`locale.alias` stay.
 
 The initramfs hook selects state by `bridge-state` serial, validates its ext4 UUID
 and persistent journal, binds machine identity before systemd, and mounts private
@@ -321,11 +330,29 @@ six image identities must agree with the input lock. Source bundles use the
 controller context-token enforcement. This does not approve a production release.
 Missing tools or references fail rather than download.
 
-Assembly normalizes the six OCI archive references with the existing collector,
-retaining original manifest/config/layer bytes. The node additionally becomes a
-Docker-save archive, with original config and verified uncompressed layer diffIDs,
-for Docker's classic outer store. The factory contains only the native node,
-controller, AI worker, general-worker, publisher and session-loader payloads.
+Assembly normalizes the five application OCI archive references with the existing
+collector, retaining original manifest/config/layer bytes. The node ships once, as
+`node.docker.tar`: a Docker-save archive with the original config and verified
+uncompressed layer diffIDs, for Docker's classic outer store. Assembly verifies the
+node's selected OCI archive and converts it, but does not copy it into the factory.
+Nothing at boot would read that copy: lifecycle loads `node.docker.tar` into Docker,
+and kmx reads only the node's index, manifest and config files from the bundle and
+compares Docker's loaded image with them. The runtime `inputs.json` names
+`node.docker.tar` both as the `kind-node-docker` tool and as the node component's
+archive, with one hash. Archive paths are not part of the input identity, so a
+journal written by an earlier bundle with the same inputs still matches.
+
+The bundle under `/opt/bridge/bundle` contains exactly `install.json`,
+`inputs.json`, `node.docker.tar`, the chart and kmx images descriptor, `tools/kmx`,
+`tools/kind`, `tools/helm`, `tools/kubectl`, the index, manifest and config files
+of the node and each image, `components/<role>.oci.tar` for the controller, AI
+worker, general-worker, publisher and session-loader, and, for v2 locks, the two
+model archives and any selected model indexes. Every file's hash is recorded in `build.json`.
+`/usr/local/bin/kind`, `kmx`, `kubectl` and `helm` are links to the bundle's
+`tools/` copies, which the lifecycle hashes at every boot before running anything,
+so the bytes it checks are the bytes kmx runs. Without a native bundle, assembly
+installs `kind` at `/usr/local/bin/kind` as its own file. The factory contains only the native node, controller, AI worker, general-worker,
+publisher and session-loader payloads.
 Future Vekil/adapter declarations are not shipped or qualified. Test archives,
 model fixtures and initialized clusters are not part of the factory.
 
@@ -342,13 +369,15 @@ Rollout checks read Deployment status that survives a restart, so the lifecycle 
 polls for 600 s until CoreDNS and the three Orka Deployments have pods the kubelet
 reported Ready after the node container last started, and Orka's API answers
 `/readyz` with status `ok` through its Service. Otherwise it refuses with the last
-reason and the journal stays at orka-ready. On a slow first boot the unit's 900 s start
+reason and the journal stays at orka-ready. On a slow first boot the unit's 1200 s start
 timeout can stop the run before that refusal; the journal still stays at orka-ready.
-The unit does not retry, and the next run, such as the next boot, repeats every check.
+The unit does not retry. The next run, such as the next boot, repeats every check unless
+the journal allows reuse, described below.
 A kmx refusal keeps leading context (including progress) and its closing lines in the lifecycle's error, without terminal escapes or its confirmation box. Long output keeps up to 40 leading lines and three closing lines with an omission marker, bounded to 8,192 characters; shorter output keeps all filtered lines. Other commands keep only their fixed name. The unit sends that error to the journal and the serial console.
 Freshness compares kubelet and Docker timestamps, so it relies on the guest clock the
 early endpoint sets from the host.
-This marker is not authority: every resume rechecks ownership, caches and kmx.
+This marker is not authority on its own: every run rechecks ownership, and a run that
+reuses the cluster rechecks its identity and health, not its caches or kmx's install checks.
 
 The fsynced journal records identity-prepared, cluster-ready, cache-verified,
 orka-ready and infrastructure-ready observations. A nonblocking per-state lock
@@ -357,6 +386,52 @@ selected node config and cluster label. Missing/replaced nodes, unjournaled node
 and uncertain creation are retained and refused. A durable creation intent covers
 the window before node IDs are journaled. Imports may safely repeat; failed or
 pending Helm effects are left to kmx's refusal semantics, never forced or reset.
+
+### Reuse after a completed run
+
+A run tries the existing cluster first only when the journal is at infrastructure-ready
+and its installation and input identity equal this boot's, the same comparison that
+otherwise refuses the journal. The input identity is the lock's `input_identity`, a hash
+over every pinned image, chart, tool and the kmx profile. Any other journal takes the
+full path or refuses exactly as before. A reuse still:
+
+- validates the lock and hashes kind, kmx, kubectl, helm, the kmx manifest, the chart,
+  and the node and image index, manifest and config files;
+- runs the state check and starts only the exact journaled node with the selected config
+  and cluster label;
+- runs kmx's cluster step, which checks the node evidence, kubeconfig binding and
+  credential mount and repairs nothing;
+- within 180 s, requires the API's `/readyz`, one Ready node, every `orka-system` PVC
+  Bound (at least one), the latest revision of kmx's `orka` Helm release labelled
+  `deployed`, the four Deployments meeting kmx's rollout condition (latest generation
+  observed, every replica updated, available and ready), and the same
+  pods-ready-since-node-start and Orka `/readyz` checks as the full path;
+- once those serve, looks up every exact image reference and config ID in the node's CRI,
+  as the full path does after importing, without importing.
+
+It does not hash the node and application archives, load the node into Docker, import
+images into the node's containerd, or run `kmx cluster orka install`. Reuse does not
+write the journal. Any failed check, error or timeout fsyncs the journal
+back to cluster-ready and runs the full path, which hashes every archive and repeats
+every step. Only that full run's success writes infrastructure-ready again. A release
+that is not deployed, or an image missing from the node, falls back at once. The unit prints which path ran to the journal
+and the serial console.
+
+What reuse does not recheck:
+
+- The archive bytes. Reuse does not use them, and the full path hashes them before use.
+- The image content behind those references. The full path does not recheck it either:
+  an import of content containerd already holds adds nothing.
+- kmx's exact comparison of the Helm release's chart, values and Deployment pod templates
+  with the bundle. A change to them made while the cluster ran after a completed run, by
+  anything allowed to write to `orka-system`, is not caught at the next boot unless it
+  stops a workload serving or changes the release status.
+
+The OS and state disks are private copies that only this VM writes, so nothing changes
+them between a clean shutdown and the next boot. A reuse that gives up takes at most
+180 s plus one round of checks, each bounded at 5 s (the API request timeout for reads,
+a process timeout for image lookups). The unit's 1200 s start timeout leaves the full
+path the 900 s it had before.
 
 ## Fixed infrastructure and Task reference cases
 

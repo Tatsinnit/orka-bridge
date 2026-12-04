@@ -158,6 +158,10 @@ class BuildTests(unittest.TestCase):
         self.assertFalse((root / "run/bridge/boot.json").exists())
         self.assertTrue((root / "var/lib/bridge").is_dir())
         self.assertEqual([], list((root / "var/lib/bridge").iterdir()))
+        # Without a native bundle, kind is installed as its own file.
+        kind = root / "usr/local/bin/kind"
+        self.assertTrue(kind.is_file() and not kind.is_symlink())
+        self.assertEqual(next(t["sha256"] for t in self.value["tools"] if t["name"] == "kind"), self.api.file_hash(kind))
 
     def test_native_payload_installs_only_runtime_modules_and_native_archives(self):
         from .test_offline import native_inputs, SYNTHETIC_PROFILE
@@ -169,7 +173,13 @@ class BuildTests(unittest.TestCase):
         root = self.root / 'native'
         self.assertTrue((root / 'opt/bridge/guest/lifecycle.py').is_file())
         self.assertTrue((root / 'opt/bridge/bundle/install.json').is_file())
-        self.assertTrue((root / 'usr/local/bin/kmx').is_symlink())
+        for name in ('kind', 'kmx', 'kubectl', 'helm'):
+            link = root / 'usr/local/bin' / name
+            self.assertTrue(link.is_symlink(), name)
+            self.assertEqual('/opt/bridge/bundle/tools/' + name, str(link.readlink()))
+            self.assertTrue((root / 'opt/bridge/bundle/tools' / name).is_file())
+        # kind is shipped once, in the bundle the lifecycle hashes at every boot.
+        self.assertEqual(1, sum(p.is_file() and not p.is_symlink() and p.name == 'kind' for p in root.rglob('*')))
         self.assertTrue((root / 'etc/systemd/system/multi-user.target.wants/bridge-infrastructure.service').is_symlink())
         for name in ('boot_test.py', 'test_seed.py', 'reference_host.py'):
             self.assertFalse((root / 'opt/bridge/guest' / name).exists())
@@ -269,3 +279,23 @@ class BuildTests(unittest.TestCase):
         self.assertIn("update-initramfs", joined)
         self.assertIn("--removable --no-nvram", joined)
         self.assertNotIn("kind create", joined)
+
+    def test_unread_documentation_is_excluded_and_removed_but_copyright_kept(self):
+        excludes = (Path(self.api.__file__).with_name("rootfs") / "dpkg-excludes").read_text()
+        rules = [line for line in excludes.splitlines() if line and not line.startswith("#")]
+        self.assertEqual(["path-exclude=/usr/share/man/*", "path-exclude=/usr/share/info/*",
+                          "path-exclude=/usr/share/locale/*/LC_MESSAGES/*.mo"], rules)
+        self.assertNotIn("/usr/share/doc", excludes)
+        self.assertEqual("dpkg-excludes", self.api.ROOTFS_FILES["/etc/dpkg/dpkg.cfg.d/bridge-excludes"])
+        commands = self.api.customize_commands([self.root / "docker.deb"], "amd64")
+        # The excludes are staged with the rootfs before packages install; the base's copies go after.
+        removal = commands.index("run-command " + self.api.UNREAD_PATHS)
+        install = next(i for i, c in enumerate(commands) if "dpkg --force-confold -i" in c)
+        self.assertLess(install, removal)
+        self.assertLess(removal, next(i for i, c in enumerate(commands) if "update-initramfs" in c))
+        self.assertNotIn("/usr/share/doc", self.api.UNREAD_PATHS)
+        self.assertNotIn("initramfs", self.api.UNREAD_PATHS)
+        overlay = self.root / "overlay"
+        result = self.api.stage_rootfs(self.value, source=self.root, out=overlay)
+        self.assertEqual(excludes, (overlay / "etc/dpkg/dpkg.cfg.d/bridge-excludes").read_text())
+        self.assertIn("/etc/dpkg/dpkg.cfg.d/bridge-excludes", result["files"])

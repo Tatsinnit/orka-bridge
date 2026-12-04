@@ -15,6 +15,7 @@ from guest.tests.test_offline import native_inputs, SYNTHETIC_PROFILE
 from guest.lock import VERSIONS
 
 ORKA_READYZ = '--raw=/api/v1/namespaces/orka-system/services/http:orka-api:api/proxy/readyz'
+REUSE_READ = '--request-timeout=5s'
 
 
 class LifecycleTests(unittest.TestCase):
@@ -48,6 +49,15 @@ class LifecycleTests(unittest.TestCase):
         self.sleeps = []
         self.on_sleep = None
         self.pod_overrides = {}
+        # The cluster a full run left ready, as reuse reads it.
+        self.node_ready = 'True'
+        self.claims = ['Bound']
+        self.releases = '1 deployed\n'
+        self.status_overrides = {}
+        self.fail_once = None
+        self.reuse_api_down = False
+        self.journal_at = {}
+        self.missing_images = set()
         self.replicas: dict[tuple[str, str], int | None] = {('kube-system', 'coredns'): 2, ('orka-system', 'orka-api-controller'): 1,
                          ('orka-system', 'orka-api-workspace-publisher'): 1, ('orka-system', 'orka-api-scm-egress-proxy'): 1}
         try:
@@ -83,7 +93,9 @@ class LifecycleTests(unittest.TestCase):
             spec = {'selector': {'matchLabels': {'tier': 'x', 'app': name}, **self.selector_extra.get(name, {})}}
             if self.replicas[(namespace, name)] is not None:
                 spec['replicas'] = self.replicas[(namespace, name)]
-            return json.dumps({'kind': 'Deployment', 'metadata': {'name': name}, 'spec': spec})
+            want = self.replicas[(namespace, name)] or 1
+            status = {'observedGeneration': 2, 'updatedReplicas': want, 'availableReplicas': want, 'readyReplicas': want, **self.status_overrides.get(name, {})}
+            return json.dumps({'kind': 'Deployment', 'metadata': {'name': name, 'generation': 2}, 'spec': spec, 'status': status})
         selector = dict(term.split('=') for term in argv[argv.index('-l') + 1].split(','))
         name = selector['app']
         # Overrides apply to the first replica only; an omitted replica count defaults to one.
@@ -92,8 +104,17 @@ class LifecycleTests(unittest.TestCase):
 
     def execute(self, argv, *, env=None, stdin=None, timeout=None):
         self.calls.append((argv, env))
+        if (self.state / 'bootstrap.json').exists():
+            self.journal_at.setdefault(argv[1] if argv[0] == 'docker' else argv[-1], json.loads((self.state / 'bootstrap.json').read_bytes())['phase'])
+        if argv[:2] == ['docker', 'load']:
+            self.journal_at.setdefault('load at', self.now)
         if self.fail_command and self.fail_command in argv:
             raise ValueError('injected phase failure')
+        if self.fail_once and self.fail_once in argv:
+            self.fail_once = None
+            raise ValueError('injected one-time failure')
+        if self.reuse_api_down and REUSE_READ in argv:
+            raise ValueError('command failed: kubectl')
         if argv[:2] == ['docker', 'ps']:
             return self.node_id if self.has_node else ''
         if argv[:2] == ['docker', 'inspect']:
@@ -107,10 +128,18 @@ class LifecycleTests(unittest.TestCase):
                 raise ValueError('partial create retained')
         if 'inspecti' in argv:
             reference = argv[-1]
+            if reference in self.missing_images:
+                raise ValueError('command failed: docker')
             row = next(r for r in self.manifest['images'] if reference == r['repository'] + '@' + r['manifestDigest'])
             return json.dumps({'status': {'id': row['configDigest'], 'repoDigests': [reference]}})
         if argv[0] == 'kubectl' and ('deployment' in argv or 'pods' in argv):
             return self.workload(argv)
+        if argv[0] == 'kubectl' and 'nodes' in argv:
+            return json.dumps({'kind': 'List', 'items': [{'kind': 'Node', 'status': {'conditions': [{'type': 'Ready', 'status': self.node_ready}]}}]})
+        if argv[0] == 'kubectl' and 'pvc' in argv and 'get' in argv:
+            return json.dumps({'kind': 'List', 'items': [{'kind': 'PersistentVolumeClaim', 'status': {'phase': phase}} for phase in self.claims]})
+        if argv[0] == 'kubectl' and 'secrets' in argv:
+            return self.releases
         if ORKA_READYZ in argv:
             if isinstance(self.orka_answer, Exception):
                 raise self.orka_answer
@@ -141,11 +170,14 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse(any('get' in args and 'pods' in args and '-l' not in args for args in commands))
         self.assertEqual([], self.sleeps)
 
-    def restart(self, *, bootstrap=True):
+    def restart(self, *, bootstrap=True, reuse=False):
         # The VM restarts: the stopped node's StartedAt changes only when it starts again,
         # status from the earlier run is stale and Orka's Service refuses.
         if bootstrap:
             self.api.bootstrap(self.lock, self.state)
+        if not reuse:
+            # These cases exercise the full path's serving wait: a failed release refuses reuse at once.
+            self.releases = '1 failed\n'
         self.calls.clear()
         self.node_started = '2026-11-05T00:20:00.123456789Z'
         self.running, self.next_start = False, '2026-11-05T00:40:00.5Z'
@@ -263,15 +295,12 @@ class LifecycleTests(unittest.TestCase):
             with self.subTest(value), self.assertRaises(ValueError):
                 self.api.seconds(value)
 
-    def test_resume_rechecks_and_starts_only_exact_journaled_ids(self):
+    def test_resume_starts_only_exact_journaled_ids(self):
         self.api.bootstrap(self.lock, self.state)
         self.calls.clear()
         self.running = False
         self.api.resume(self.lock, self.state)
-        commands = [args for args, _ in self.calls]
-        self.assertIn(['docker', 'start', self.node_id], commands)
-        self.assertTrue(any('inspecti' in a for a in commands))
-        self.assertTrue(any(a[0] == 'kmx' and 'install' in a for a in commands))
+        self.assertIn(['docker', 'start', self.node_id], [args for args, _ in self.calls])
         self.node_id = 'b' * 64
         self.calls.clear()
         with self.assertRaisesRegex(ValueError, 'node identity'):
@@ -341,11 +370,226 @@ class LifecycleTests(unittest.TestCase):
             self.assertIn(visible, stream.getvalue())
             self.assertNotIn('secret-', stream.getvalue())
 
+    def test_full_path_hashes_each_shipped_archive_once(self):
+        with patch.object(self.api, 'checked_file', wraps=self.api.checked_file) as checked:
+            self.assertEqual('infrastructure-ready', self.api.bootstrap(self.lock, self.state)['phase'])
+        hashed = [call.args[1] for call in checked.call_args_list if call.args[1].endswith('.tar')]
+        archives = ['node.docker.tar'] + ['components/' + r['component'] + '.oci.tar' for r in self.manifest['images']]
+        self.assertEqual(sorted(archives), sorted(hashed))
+        self.assertFalse((self.bundle / 'components/kind-node.oci.tar').exists())
+        self.assertIn(['docker', 'load', '--input', str(self.bundle / 'node.docker.tar')], [args for args, _ in self.calls])
+
+    def test_altered_node_archive_blocks_before_commands(self):
+        (self.bundle / 'node.docker.tar').write_bytes(b'wrong')
+        with self.assertRaises(ValueError):
+            self.api.bootstrap(self.lock, self.state)
+        self.assertEqual([], self.calls)
+
     def test_altered_archive_blocks_before_commands(self):
         (self.bundle / 'components/controller.oci.tar').write_bytes(b'wrong')
         with self.assertRaises(ValueError):
             self.api.bootstrap(self.lock, self.state)
         self.assertEqual([], self.calls)
+
+
+    # Reuse of the cluster the last full run left ready.
+
+    def full_path_ran(self):
+        commands = [args for args, _ in self.calls]
+        return (['docker', 'load', '--input', str(self.bundle / 'node.docker.tar')] in commands
+                and any('inspecti' in a for a in commands) and any(a[0] == 'kmx' and 'install' in a for a in commands))
+
+    def journal(self):
+        return json.loads((self.state / 'bootstrap.json').read_bytes())
+
+    def test_reuse_skips_archives_node_load_imports_and_orka_install(self):
+        self.api.bootstrap(self.lock, self.state)
+        recorded = (self.state / 'bootstrap.json').read_bytes()
+        self.restart(bootstrap=False, reuse=True)
+        self.orka_answer = '{"status":"ok"}'
+        self.pod_time = '2026-11-05T00:40:20Z'
+        with patch.object(self.api, 'checked_file', wraps=self.api.checked_file) as checked:
+            self.assertEqual('infrastructure-ready', self.api.resume(self.lock, self.state)['phase'])
+        commands = [args for args, _ in self.calls]
+        context = 'kind-bridge-' + self.installation.replace('-', '')
+        kube = ['kubectl', '--context', context, REUSE_READ]
+        self.assertIn(['docker', 'start', self.node_id], commands)
+        self.assertIn(['kmx', '--context', context, 'cluster', 'up', '--step', 'cluster', '--offline-bundle', str(self.bundle)], commands)
+        for read in (['get', '--raw=/readyz'], ['get', 'nodes', '-o', 'json'], ['-n', 'orka-system', 'get', 'pvc', '-o', 'json'], ['get', ORKA_READYZ]):
+            self.assertIn([*kube, *read], commands)
+        self.assertFalse(any(a[:2] == ['docker', 'load'] or 'import' in a or 'install' in a for a in commands))
+        # Every exact image is still looked up in the node's CRI, without importing.
+        self.assertEqual(sorted(r['repository'] + '@' + r['manifestDigest'] for r in self.manifest['images']),
+                         sorted(a[-1] for a in commands if 'inspecti' in a))
+        # The large archives are not read; the identity and executables are.
+        hashed = {call.args[1] for call in checked.call_args_list}
+        self.assertNotIn('node.docker.tar', hashed)
+        self.assertFalse(any(c['archive'] in hashed for c in self.lock['components']))
+        self.assertTrue({t['path'] for t in self.lock['tools'] if t['name'] in ('kmx', 'kubectl', 'kmx-offline-manifest')} <= hashed)
+        # The record is not rewritten by a reuse, and reuse waits nothing when already serving.
+        self.assertEqual(recorded, (self.state / 'bootstrap.json').read_bytes())
+        self.assertEqual([], self.sleeps)
+
+    def test_reuse_waits_for_the_cluster_to_serve_since_node_start(self):
+        self.restart(reuse=True)
+        def kubelet(count):
+            if count == 2:
+                self.pod_time = '2026-11-05T00:40:20Z'
+                self.orka_answer = '{"status":"ok"}'
+        self.on_sleep = kubelet
+        self.assertEqual('infrastructure-ready', self.api.resume(self.lock, self.state)['phase'])
+        self.assertEqual(['infrastructure-ready'] * 2, self.sleeps)
+        self.assertFalse(self.full_path_ran())
+
+    def test_journal_short_of_infrastructure_ready_takes_the_full_path(self):
+        self.api.bootstrap(self.lock, self.state)
+        for phase in ('cluster-ready', 'cache-verified', 'orka-ready'):
+            with self.subTest(phase):
+                self.api.save(self.state, {**self.journal(), 'phase': phase})
+                self.calls.clear()
+                self.assertEqual('infrastructure-ready', self.api.resume(self.lock, self.state)['phase'])
+                self.assertTrue(self.full_path_ran())
+                self.assertFalse(any(REUSE_READ in a for a, _ in self.calls))
+
+    def test_other_or_unreadable_journal_identity_refuses_without_reuse(self):
+        self.api.bootstrap(self.lock, self.state)
+        good = self.journal()
+        for name, value in {'other inputs, as after an upgrade': encoded({**good, 'inputIdentity': 'f' * 64}),
+                            'other installation': encoded({**good, 'installationId': str(uuid.uuid4())}),
+                            'unknown phase': encoded({**good, 'phase': 'ready'}),
+                            'no node identity': encoded({**good, 'nodeIds': []}),
+                            'unreadable': b'{"phase": "infrastructure-ready"'}.items():
+            with self.subTest(name):
+                (self.state / 'bootstrap.json').write_bytes(value)
+                self.calls.clear()
+                with self.assertRaises(ValueError):
+                    self.api.resume(self.lock, self.state)
+                self.assertEqual([], self.calls)
+
+    def test_fresh_workspace_without_journal_takes_the_full_path(self):
+        self.assertEqual('infrastructure-ready', self.api.bootstrap(self.lock, self.state)['phase'])
+        self.assertTrue(self.full_path_ran())
+        self.assertFalse(any(REUSE_READ in a for a, _ in self.calls))
+
+    def doubt(self, change, *, bounded=True):
+        """Reuse refuses for one reason; the full path then runs and reaches infrastructure-ready."""
+        self.api.bootstrap(self.lock, self.state)
+        self.calls.clear()
+        self.journal_at.clear()
+        self.now = 0.0
+        change()
+        self.assertEqual('infrastructure-ready', self.api.resume(self.lock, self.state)['phase'])
+        self.assertTrue(self.full_path_ran())
+        # The claim was withdrawn before the full path's first step.
+        self.assertEqual('cluster-ready', self.journal_at['load'])
+        # Reuse gives up within its bound, or at once when waiting cannot change the answer.
+        reused = [phase for phase in self.sleeps if phase == 'infrastructure-ready']
+        self.assertEqual(reused, self.sleeps[:len(reused)])
+        if bounded:
+            self.assertGreaterEqual(self.journal_at['load at'], self.api.REUSE_SECONDS)
+            self.assertLessEqual(self.journal_at['load at'], self.api.REUSE_SECONDS + 2)
+        else:
+            self.assertEqual(0.0, self.journal_at['load at'])
+            self.assertEqual([], reused)
+
+    def test_kmx_cluster_refusal_falls_back(self):
+        self.doubt(lambda: setattr(self, 'fail_once', 'up'), bounded=False)
+
+    def test_api_not_answering_within_bound_falls_back(self):
+        self.doubt(lambda: setattr(self, 'reuse_api_down', True))
+
+    def test_node_not_ready_falls_back(self):
+        def change():
+            self.node_ready = 'Unknown'
+            self.on_sleep = lambda _: setattr(self, 'node_ready', 'True' if self.journal()['phase'] != 'infrastructure-ready' else 'Unknown')
+        self.doubt(change)
+
+    def test_unbound_or_missing_orka_volumes_fall_back(self):
+        for claims in (['Pending'], ['Bound', 'Lost'], []):
+            with self.subTest(claims):
+                self.setUp()
+                self.doubt(lambda: setattr(self, 'claims', claims))
+
+    def test_release_not_deployed_falls_back_at_once(self):
+        for listing in ('1 failed\n', '1 deployed\n2 pending-upgrade\n', '2 superseded\n', '', 'x deployed\n', '1 deployed extra\n'):
+            with self.subTest(listing):
+                self.setUp()
+                self.doubt(lambda: setattr(self, 'releases', listing), bounded=False)
+
+    def test_deployment_not_rolled_out_falls_back(self):
+        for status in ({'observedGeneration': 1}, {'availableReplicas': 0}, {'updatedReplicas': 0}, {'unavailableReplicas': 1}):
+            with self.subTest(status):
+                self.setUp()
+                self.doubt(lambda: self.status_overrides.update({'orka-api-controller': status}))
+
+    def test_stale_pods_fall_back_and_full_path_then_serves(self):
+        def change():
+            self.running, self.next_start = False, '2026-11-05T00:40:00.5Z'
+            # The pods report ready only once the full path is under way.
+            self.on_sleep = lambda _: setattr(self, 'pod_time', '2026-11-05T00:40:20Z' if self.journal()['phase'] != 'infrastructure-ready' else self.pod_time)
+            self.status_overrides = {}
+        self.doubt(change)
+
+    def test_image_missing_from_the_node_falls_back_at_once_and_is_imported_again(self):
+        row = next(r for r in self.manifest['images'] if r['component'] == 'ai-worker')
+        reference = row['repository'] + '@' + row['manifestDigest']
+        original = self.execute
+        def imported(argv, **kwargs):
+            if 'import' in argv:
+                self.missing_images.discard(reference)
+            return original(argv, **kwargs)
+        def change():
+            self.missing_images.add(reference)
+            patch.object(self.api, 'execute', imported).start()
+        self.doubt(change, bounded=False)
+
+    def test_unexpected_error_during_reuse_falls_back(self):
+        original = self.execute
+        def missing(argv, **kwargs):
+            if REUSE_READ in argv:
+                raise FileNotFoundError('kubectl')
+            return original(argv, **kwargs)
+        def change():
+            patch.object(self.api, 'execute', missing).start()
+        self.doubt(change, bounded=False)
+
+    def test_failed_full_path_after_reuse_does_not_restore_the_record(self):
+        self.api.bootstrap(self.lock, self.state)
+        self.releases, self.fail_command = '1 failed\n', 'install'
+        with self.assertRaisesRegex(ValueError, 'injected'):
+            self.api.resume(self.lock, self.state)
+        self.assertEqual('cache-verified', self.journal()['phase'])
+        # Healthy again, but only a full run that succeeds can vouch for it.
+        self.releases, self.fail_command = '1 deployed\n', None
+        self.calls.clear()
+        self.assertEqual('infrastructure-ready', self.api.resume(self.lock, self.state)['phase'])
+        self.assertTrue(self.full_path_ran())
+        self.assertFalse(any(REUSE_READ in a for a, _ in self.calls))
+
+    def test_reuse_does_not_read_archives_but_the_full_path_after_it_does(self):
+        self.api.bootstrap(self.lock, self.state)
+        (self.bundle / 'components/controller.oci.tar').write_bytes(b'wrong')
+        # The archive is not used by a reuse, so it is not read.
+        self.assertEqual('infrastructure-ready', self.api.resume(self.lock, self.state)['phase'])
+        self.calls.clear()
+        self.releases = '1 failed\n'
+        with self.assertRaises(ValueError):
+            self.api.resume(self.lock, self.state)
+        self.assertEqual('cluster-ready', self.journal()['phase'])
+        self.assertFalse(any(a[:2] == ['docker', 'load'] for a, _ in self.calls))
+
+    def test_reused_kmx_or_kubectl_must_still_match_the_lock(self):
+        self.api.bootstrap(self.lock, self.state)
+        for name in ('kmx', 'kubectl'):
+            with self.subTest(name):
+                path = self.bundle / next(t['path'] for t in self.lock['tools'] if t['name'] == name)
+                original = path.read_bytes()
+                path.write_bytes(b'other')
+                self.calls.clear()
+                with self.assertRaises(ValueError):
+                    self.api.resume(self.lock, self.state)
+                self.assertEqual([], self.calls)
+                path.write_bytes(original)
 
 
 class ExecuteTests(unittest.TestCase):

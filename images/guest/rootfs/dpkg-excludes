@@ -1,0 +1,6 @@
+# Nothing in the guest reads manual pages, info pages or message translations:
+# it has no login, and the lifecycle runs its commands with LANG=C.UTF-8.
+# Copyright files stay.
+path-exclude=/usr/share/man/*
+path-exclude=/usr/share/info/*
+path-exclude=/usr/share/locale/*/LC_MESSAGES/*.mo

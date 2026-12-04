@@ -84,7 +84,8 @@ class OfflineTests(unittest.TestCase):
             out = root / 'out'
             result = api.stage_bundle(value, source=root, out=out)
             self.assertEqual(manifest, json.loads((out / 'install.json').read_bytes()))
-            self.assertEqual({'kind-node', 'controller', 'ai-worker', 'general-worker', 'publisher', 'session-loader'}, {p.name.removesuffix('.oci.tar') for p in (out / 'components').iterdir()})
+            # The node ships once, as node.docker.tar; only the application images are OCI archives.
+            self.assertEqual({'controller', 'ai-worker', 'general-worker', 'publisher', 'session-loader'}, {p.name.removesuffix('.oci.tar') for p in (out / 'components').iterdir()})
             self.assertFalse((out / 'components/telegram.oci.tar').exists())
             self.assertEqual(sha(b'kmx'), sha((out / 'tools/kmx').read_bytes()))
             with tarfile.open(out / 'node.docker.tar') as archive:
@@ -94,7 +95,53 @@ class OfflineTests(unittest.TestCase):
             runtime_lock = json.loads((out / 'inputs.json').read_bytes())
             node = next(t for t in runtime_lock['tools'] if t['name'] == 'kind-node-docker')
             self.assertEqual(node['sha256'], sha((out / node['path']).read_bytes()))
+            self.assertEqual('node.docker.tar', node['path'])
+            # The node's component names that same archive rather than an OCI copy.
+            component = next(c for c in runtime_lock['components'] if c['name'] == 'kind-node')
+            self.assertEqual(('node.docker.tar', node['sha256']), (component['archive'], component['archiveSha256']))
             self.assertIn('install.json', result)
+
+    def test_bundle_contents_and_hashes_are_exact(self):
+        api = self.api()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            value, manifest = native_inputs(root)
+            out = root / 'out'
+            result = api.stage_bundle(value, source=root, out=out)
+            files = {str(p.relative_to(out)) for p in out.rglob('*') if p.is_file()}
+            expected = {'install.json', 'inputs.json', 'node.docker.tar', 'chart.tgz', 'images.json',
+                        'tools/kmx', 'tools/kind', 'tools/helm', 'tools/kubectl'}
+            for row in [manifest['node'], *manifest['images']]:
+                expected |= {row['indexPath'], row['manifestPath'], row['configPath']}
+            expected |= {'components/' + row['component'] + '.oci.tar' for row in manifest['images']}
+            self.assertEqual(expected, files)
+            self.assertNotIn('components/kind-node.oci.tar', files)
+            # Every shipped file is hashed into the build receipt, and nothing else is.
+            self.assertEqual(files, set(result))
+            for name, digest in result.items():
+                self.assertEqual(digest, sha((out / name).read_bytes()), name)
+            # The runtime lock's archives are exactly the shipped archives, each once.
+            runtime_lock = json.loads((out / 'inputs.json').read_bytes())
+            archives = [c['archive'] for c in runtime_lock['components'] if c['name'] in api.NATIVE]
+            self.assertEqual(sorted(['node.docker.tar'] + ['components/' + r['component'] + '.oci.tar' for r in manifest['images']]), sorted(archives))
+            for component in runtime_lock['components']:
+                if component['name'] in api.NATIVE:
+                    self.assertEqual(component['archiveSha256'], result[component['archive']])
+
+    def test_runtime_input_identity_does_not_depend_on_dropping_the_oci_node(self):
+        from guest.lock import input_identity
+        api = self.api()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            value, _ = native_inputs(root)
+            out = root / 'out'
+            api.stage_bundle(value, source=root, out=out)
+            runtime_lock = json.loads((out / 'inputs.json').read_bytes())
+            # A journal written by a bundle that still shipped components/kind-node.oci.tar
+            # recorded the same identity: archive paths and hashes are not part of it.
+            previous = json.loads(json.dumps(runtime_lock))
+            next(c for c in previous['components'] if c['name'] == 'kind-node').update(archive='components/kind-node.oci.tar', archiveSha256='0' * 64)
+            self.assertEqual(input_identity(previous), input_identity(runtime_lock))
 
     def test_kmx_short_node_repository_maps_to_explicit_docker_registry(self):
         api = self.api()

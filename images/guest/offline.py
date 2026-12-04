@@ -16,6 +16,7 @@ else:
     from lock import checked_file, file_hash, read_json, relative_path, require, validate_source_offline, model_images
 
 NATIVE = {'kind-node', 'controller', 'ai-worker', 'general-worker', 'publisher', 'session-loader'}
+NODE_ARCHIVE = 'node.docker.tar'
 
 
 def member(archive, name):
@@ -78,9 +79,13 @@ def stage_bundle(lock, *, source, out):
     model_names = {c['name'] for c in models}
     for component in models:
         inspect_archive(component, source, lock['architecture'])
-    destinations = ['install.json', 'inputs.json', 'node.docker.tar', manifest['chart']['path'], manifest['artifacts']['path'], *['tools/' + name for name in ('kmx', 'kind', 'helm', 'kubectl')]]
+    # The node ships once, as the Docker-save archive Docker loads. kmx reads only its index,
+    # manifest and config files; nothing imports an OCI copy of the node.
+    destinations = ['install.json', 'inputs.json', NODE_ARCHIVE, manifest['chart']['path'], manifest['artifacts']['path'], *['tools/' + name for name in ('kmx', 'kind', 'helm', 'kubectl')]]
     for name, row in rows:
-        destinations += ['components/' + name + '.oci.tar', *[row[key] for key in ('manifestPath', 'configPath', 'indexPath')]]
+        destinations += [row[key] for key in ('manifestPath', 'configPath', 'indexPath')]
+        if name != 'kind-node':
+            destinations.append('components/' + name + '.oci.tar')
     for component in models:
         destinations.append('components/' + component['name'] + '.oci.tar')
         if 'indexPath' in component:
@@ -105,11 +110,12 @@ def stage_bundle(lock, *, source, out):
     selected = {c['name']: c for c in runtime['components']}
     for name, row in rows:
         component = components[name]
-        dest = 'components/' + name + '.oci.tar'
-        reference = lock['nodeLocalRef'] if name == 'kind-node' else row['repository'] + '@' + row['manifestDigest']
-        write_archive(component, inspect_archive(component, source, lock['architecture']), source, out / dest, reference)
-        hashes[dest] = file_hash(out / dest)
-        selected[name].update(archive=dest, archiveSha256=hashes[dest])
+        if name != 'kind-node':
+            dest = 'components/' + name + '.oci.tar'
+            reference = row['repository'] + '@' + row['manifestDigest']
+            write_archive(component, inspect_archive(component, source, lock['architecture']), source, out / dest, reference)
+            hashes[dest] = file_hash(out / dest)
+            selected[name].update(archive=dest, archiveSha256=hashes[dest])
         with tarfile.open(source / component['archive']) as archive:
             for field, digest in (('manifestPath', component['manifestDigest']), ('configPath', component['configDigest'])):
                 relative_path(row[field])
@@ -140,14 +146,16 @@ def stage_bundle(lock, *, source, out):
         require(hashes[dest] == tools[name]['sha256'], 'tool changed during staging')
         (out / dest).chmod(0o755)
         next(t for t in runtime['tools'] if t['name'] == name)['path'] = dest
-    docker_archive(components['kind-node'], source, out / 'node.docker.tar', lock['nodeLocalRef'])
-    hashes['node.docker.tar'] = file_hash(out / 'node.docker.tar')
-    runtime['tools'].append({'name': 'kind-node-docker', 'version': components['kind-node']['manifestDigest'], 'path': 'node.docker.tar', 'sha256': hashes['node.docker.tar']})
+    docker_archive(components['kind-node'], source, out / NODE_ARCHIVE, lock['nodeLocalRef'])
+    hashes[NODE_ARCHIVE] = file_hash(out / NODE_ARCHIVE)
+    runtime['tools'].append({'name': 'kind-node-docker', 'version': components['kind-node']['manifestDigest'], 'path': NODE_ARCHIVE, 'sha256': hashes[NODE_ARCHIVE]})
+    # The node's component names the one node archive shipped, which is not an OCI layout.
+    selected['kind-node'].update(archive=NODE_ARCHIVE, archiveSha256=hashes[NODE_ARCHIVE])
     runtime['orka']['chartPath'] = manifest['chart']['path']
     next(t for t in runtime['tools'] if t['name'] == 'kmx-offline-manifest')['path'] = 'install.json'
     next(t for t in runtime['tools'] if t['name'] == 'orka-images')['path'] = manifest['artifacts']['path']
     for component in runtime['components']:
-        if component['name'] in NATIVE or component['name'] in model_names:
+        if component['name'] in NATIVE - {'kind-node'} or component['name'] in model_names:
             inspect_archive(component, out, lock['architecture'])
     (out / 'inputs.json').write_bytes(encoded(runtime) + b'\n')
     hashes['inputs.json'] = file_hash(out / 'inputs.json')
