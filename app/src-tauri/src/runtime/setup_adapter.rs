@@ -16,7 +16,7 @@ pub async fn prepare_development_image(
     .await
 }
 use super::{
-    acquire::{acquire_image, blocking, ImageHttpClient},
+    acquire::{acquire_healing, blocking, set_aside, ImageHttpClient},
     image_cache::{verification::cancelled, ImageCache},
     image_install::PreparedImage,
     image_types::*,
@@ -41,10 +41,22 @@ pub async fn prepare_pinned_image(
         cancelled(&stop)?;
         Ok(raw)
     })
-    .await?;
+    .await;
+    // A saved manifest that fails its pin is a damaged cache: set it aside and fetch it again.
+    // That is this attempt's one refetch, so a damaged image after it is not fetched again.
+    let healed = matches!(raw, Err(ImageError::Integrity));
+    let raw = if healed {
+        set_aside(cache, pin.manifest_sha256.clone(), &closed, &progress).await?;
+        None
+    } else {
+        raw?
+    };
     let raw = match raw {
         Some(raw) => raw,
-        None => client.manifest(closed.clone()).await?,
+        None => match client.manifest(closed.clone()).await {
+            Err(ImageError::Integrity) if healed => return Err(ImageError::StillDamaged),
+            result => result?,
+        },
     };
     let (selected, host, stop) = (pin.clone(), host.clone(), closed.clone());
     let image = blocking(move || {
@@ -52,7 +64,8 @@ pub async fn prepare_pinned_image(
         resolve_image(&selected, &raw, &host)
     })
     .await?;
-    let verified = acquire_image(&image, cache, client, closed.clone(), progress).await?;
+    let verified =
+        acquire_healing(&image, cache, client, closed.clone(), &progress, !healed).await?;
     blocking(move || {
         cancelled(&closed)?;
         PreparedImage::from_verified(verified)

@@ -95,7 +95,8 @@ type Gh = 'missing' | 'signedOut' | 'signedIn';
 const GiB = 1024 ** 3;
 const imageBytes = 3_334_537_216;
 // Seconds per phase, shaped like a first run on a typical Windows computer.
-const timing = { verify: 3, copy: 8, start: 90, reopen: 30 };
+const timing = { verify: 3, download: 8, copy: 8, start: 90, reopen: 30 };
+const downloadBytes = 1_967_572_914;
 const runSeconds = 20;
 const pageChecksum = 'cf699c56340dc775230fde4ef84237d27563ea6ef52164c7d078072b586c3918';
 const chatSeconds = 3;
@@ -117,6 +118,8 @@ const noWorkspace = scenario === 'noWorkspace' || scenario === 'noWorkspaceChose
 const fresh = scenario === 'jobSaved' || scenario === 'jobUnreadable' || scenario === 'noWorkspace' || scenario === 'fresh' || scenario === 'vmFailed' || scenario === 'ghMissing' || scenario === 'ghSignedOut' || scenario === 'memoryLow' || scenario === 'checkAtStart' || firstRun;
 // firstDownloadFails: the first download stops partway with a network failure; Try again then succeeds.
 let downloadFails = scenario === 'firstDownloadFails';
+// A first setup downloads the cluster files unless they are already on this computer.
+const downloads = fresh && scenario !== 'firstCached';
 let selected: 'localVm' | null = fresh ? null : 'localVm';
 // wsStarting opens a first setup 12 seconds into starting, after the files were checked and installed.
 // wsReinstall: native retired a first install that never booted at launch, so install starts again from checking.
@@ -179,14 +182,17 @@ function phase(): Phase {
   if (scenario === 'vmFailed') return { localVm: 'failed', progress: null };
   if (startedAt === null) return { localVm: 'ready', progress: null };
   const s = (now() - startedAt) / 1000;
-  if (downloadFails && !reopened && s >= timing.verify + timing.copy / 2) return { localVm: 'failed', progress: null };
+  const download = downloads ? timing.download : 0;
+  if (downloadFails && !reopened && s >= timing.verify + download / 2) return { localVm: 'failed', progress: null };
   const ms = (value: number) => Math.max(0, Math.round(value * 1000 / speed));
   if (!reopened) {
     if (s < timing.verify) return { localVm: s < 1 ? 'preparing' : 'installing', progress: { phase: 'verifying', bytes: null, totalBytes: null, elapsedMs: ms(s), remainingMs: null } };
-    const copied = s - timing.verify;
+    const fetched = s - timing.verify;
+    if (fetched < download) return { localVm: 'preparing', progress: { phase: 'downloading', bytes: Math.round(downloadBytes * fetched / download), totalBytes: downloadBytes, elapsedMs: ms(fetched), remainingMs: ms(download - fetched) } };
+    const copied = fetched - download;
     if (copied < timing.copy) return { localVm: 'installing', progress: { phase: 'materializing', bytes: Math.round(imageBytes * copied / timing.copy), totalBytes: imageBytes, elapsedMs: ms(copied), remainingMs: ms(timing.copy - copied) } };
   }
-  const booting = s - (reopened ? 0 : timing.verify + timing.copy);
+  const booting = s - (reopened ? 0 : timing.verify + download + timing.copy);
   if (booting < (reopened ? timing.reopen : timing.start)) return { localVm: 'starting', progress: { phase: 'starting', bytes: null, totalBytes: null, elapsedMs: ms(booting), remainingMs: null } };
   startedAt = null; reopened = false;
   return { localVm: 'ready', progress: null };
@@ -862,7 +868,7 @@ async function commandReply(command: string, args?: Record<string, unknown>): Pr
     case 'setup_select_local':
       await wait(0.3);
       // Try again after the failed download continues it, as native resumes the kept files.
-      if (downloadFails && phase().localVm === 'failed') { downloadFails = false; startedAt = now() - (timing.verify + timing.copy / 2) * 1000; return status(); }
+      if (downloadFails && phase().localVm === 'failed') { downloadFails = false; startedAt = now() - (timing.verify + timing.download / 2) * 1000; return status(); }
       if (!selected || stopped) { selected = 'localVm'; stopped = null; startedAt = now(); }
       return status();
     case 'setup_cancel_local': stopped = 'cancelled'; startedAt = null; return status();

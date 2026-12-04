@@ -31,6 +31,10 @@ pub struct FirstJobSnapshot {
 #[serde(rename_all = "camelCase")]
 pub enum WorkspacePhase {
     Verifying,
+    /// Downloading the image; bytes count every asset.
+    Downloading,
+    /// Downloading the image again after the saved download failed verification.
+    Redownloading,
     Materializing,
     Starting,
 }

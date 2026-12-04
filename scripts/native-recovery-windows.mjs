@@ -325,10 +325,13 @@ try {
   const GiB = 1024 ** 3;
   const transfer = { phase: 'materializing', bytes: Math.round(1.1 * GiB), totalBytes: Math.round(2.8 * GiB), elapsedMs: 20000, remainingMs: 30000 };
   const startup = elapsedMs => ({ phase: 'starting', bytes: null, totalBytes: null, elapsedMs, remainingMs: null });
+  const download = { phase: 'downloading', bytes: Math.round(1.1 * GiB), totalBytes: Math.round(2.8 * GiB), elapsedMs: 20000, remainingMs: 240000 };
   const setupFixtures = runCore ? [
     ['setup-failed', 'failed', null, false, "Your workspace didn't start."],
     ['setup-image-update', 'failed', null, false, 'This version of Bridge needs a new workspace.', false, true, { operation: 'verify', cause: 'workspaceUpdateRequired', codes: [] }],
     ['setup-image-unsupported', 'failed', null, false, 'This workspace uses different cluster files.', false, true, { operation: 'verify', cause: 'workspaceVersionUnsupported', codes: [] }],
+    ['setup-download', 'preparing', download, false, 'Downloading the workspace, 1.2 of 3.0 GB, about 4 min left'],
+    ['setup-still-damaged', 'failed', null, false, 'the fresh download Bridge fetched to replace it was damaged too.', false, true, { operation: 'download', cause: 'stillDamaged', codes: [] }],
     ['setup-transfer', 'installing', transfer, false, 'Installing cluster files, 1.2 of 3.0 GB'],
     ['setup-transfer-queued', 'installing', transfer, true, 'Connects when the workspace is ready.'],
     // A valid first observation, then every later read fails: the card must say unavailable, not keep the old bar.

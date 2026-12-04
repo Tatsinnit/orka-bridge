@@ -286,6 +286,8 @@ struct ProgressClock {
     total: Option<u64>,
     sample: Option<(std::time::Instant, u64)>,
     remaining: Option<u64>,
+    /// The saved download was damaged and this attempt is fetching it again.
+    refetching: bool,
 }
 impl ProgressClock {
     fn observe(&mut self, bytes: u64, total: u64, retained: bool, now: std::time::Instant) {
@@ -346,6 +348,51 @@ mod progress_tests {
         );
     }
     #[test]
+    fn download_progress_reaches_the_snapshot_and_a_refetch_says_so() {
+        use crate::runtime::image_types::ImageProgress;
+        let vm = LocalVm::unavailable();
+        let snapshot = |vm: &LocalVm| {
+            let state = vm.inner.state.lock().unwrap();
+            serde_json::to_value(state.progress.as_ref().unwrap().snapshot()).unwrap()
+        };
+        vm.inner
+            .publish(LocalProgress::Image(ImageProgress::Verifying));
+        vm.inner
+            .publish(LocalProgress::Image(ImageProgress::Download {
+                bytes: 0,
+                total: 1000,
+            }));
+        vm.inner
+            .publish(LocalProgress::Image(ImageProgress::DownloadRetained {
+                bytes: 400,
+                total: 1000,
+            }));
+        let downloading = snapshot(&vm);
+        assert_eq!(downloading["phase"], "downloading");
+        // A failure now belongs to the download, not to the check before it.
+        assert_eq!(
+            vm.inner.state.lock().unwrap().operation,
+            WorkspaceOperation::Download
+        );
+        assert_eq!(downloading["bytes"], 400);
+        assert_eq!(downloading["totalBytes"], 1000);
+        // Kept bytes are a baseline: no time left is measured from them.
+        assert!(downloading["remainingMs"].is_null());
+        vm.inner
+            .publish(LocalProgress::Image(ImageProgress::Refetching));
+        let refetching = snapshot(&vm);
+        assert_eq!(refetching["phase"], "redownloading");
+        assert!(refetching["bytes"].is_null() && refetching["totalBytes"].is_null());
+        vm.inner
+            .publish(LocalProgress::Image(ImageProgress::Download {
+                bytes: 10,
+                total: 1000,
+            }));
+        let again = snapshot(&vm);
+        assert_eq!(again["phase"], "redownloading");
+        assert_eq!(again["bytes"], 10);
+    }
+    #[test]
     fn eta_stays_useful_for_sub_millisecond_copy_events() {
         let now = std::time::Instant::now();
         let total = 3 * 1024 * 1024 * 1024u64;
@@ -356,6 +403,7 @@ mod progress_tests {
             total: None,
             sample: None,
             remaining: None,
+            refetching: false,
         };
         clock.observe(0, total, true, now);
         for i in 1..=20_000u64 {
@@ -381,6 +429,7 @@ mod progress_tests {
             total: None,
             sample: None,
             remaining: None,
+            refetching: false,
         };
         clock.observe(800, 1000, true, now);
         assert!(clock.remaining.is_none());
@@ -491,14 +540,33 @@ impl Inner {
                         total: None,
                         sample: None,
                         remaining: None,
+                        refetching: false,
                     });
                 } else if !matches!(phase, LocalVmStatus::Preparing | LocalVmStatus::Installing) {
                     state.progress = None;
                 }
             }
             LocalProgress::Image(event) => {
+                // Set by the refetch and kept by this attempt's clock until the image is ready.
+                let refetching = event == ImageProgress::Refetching
+                    || state
+                        .progress
+                        .as_ref()
+                        .is_some_and(|clock| clock.refetching);
+                let downloading = if refetching {
+                    WorkspacePhase::Redownloading
+                } else {
+                    WorkspacePhase::Downloading
+                };
                 let (phase, count) = match event {
                     ImageProgress::Verifying => (WorkspacePhase::Verifying, None),
+                    ImageProgress::Refetching => (downloading, None),
+                    ImageProgress::Download { bytes, total } => {
+                        (downloading, Some((bytes, total, false)))
+                    }
+                    ImageProgress::DownloadRetained { bytes, total } => {
+                        (downloading, Some((bytes, total, true)))
+                    }
                     ImageProgress::Materializing { bytes, total } => {
                         (WorkspacePhase::Materializing, Some((bytes, total, false)))
                     }
@@ -509,6 +577,9 @@ impl Inner {
                 };
                 state.operation = match phase {
                     WorkspacePhase::Verifying => WorkspaceOperation::Verify,
+                    WorkspacePhase::Downloading | WorkspacePhase::Redownloading => {
+                        WorkspaceOperation::Download
+                    }
                     _ => WorkspaceOperation::Prepare,
                 };
                 let now = std::time::Instant::now();
@@ -519,7 +590,13 @@ impl Inner {
                     total: None,
                     sample: None,
                     remaining: None,
+                    refetching: false,
                 });
+                clock.refetching = refetching;
+                if event == ImageProgress::Refetching {
+                    // The fresh download starts from nothing; the damaged one's count is gone.
+                    (clock.bytes, clock.total) = (None, None);
+                }
                 if clock.phase != phase {
                     clock.phase = phase;
                     clock.sample = None;

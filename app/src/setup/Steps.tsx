@@ -6,7 +6,7 @@ import { agentInfo } from '../designer/agent-api';
 import type { ModelState } from './Model';
 import { canQueueModel, infraProgress, plural, setupActivity, setupView, workspaceExited } from './progress';
 import Recovery from './Recovery';
-import { modelDetails } from './recovery-info';
+import { modelDetails, operationLabels } from './recovery-info';
 import { type ExamplePair, loadExample, type SetupStatus, type WorkspaceProgress } from './state';
 import './steps.css';
 import { readForm } from '../designer/agent-form';
@@ -49,7 +49,7 @@ function useStepTime(progress: WorkspaceProgress | null | undefined): string | u
   } else if (progress && clock && clock.last !== progress.elapsedMs) setClock({ ...clock, last: progress.elapsedMs });
   if (!progress || progress.phase === 'starting' || !clock || clock.phase !== progress.phase) return undefined;
   const seconds = plural(Math.floor(Math.max(0, progress.elapsedMs - clock.from) / 1000), 'second');
-  return clock.known ? `${seconds} ${progress.phase === 'verifying' ? 'checking files' : 'installing files'}.` : `Setup has been running for ${seconds}.`;
+  return clock.known ? `${seconds} ${progress.phase === 'verifying' ? 'checking files' : progress.phase === 'materializing' ? 'installing files' : 'downloading files'}.` : `Setup has been running for ${seconds}.`;
 }
 const rowClass: Record<Status, string> = { passed: 'step-done', failed: 'step-failed', running: 'step-current', 'needs-you': 'step-current', stale: 'step-waiting', 'not-started': 'step-waiting' };
 // Completed rows stay in place; only the active row opens its progress.
@@ -93,6 +93,8 @@ export function SetupProgress(props: Props) {
   const progress = status.workspaceProgress;
   const stepTime = useStepTime(progress);
   const copying = !stopping && status.localVm === 'installing' && progress?.phase === 'materializing';
+  // While the image downloads its stage leads the list, with the stage label a failure there reports.
+  const downloading = !stopping && (progress?.phase === 'downloading' || progress?.phase === 'redownloading');
   const stateLine = error ? 'Workspace status is unavailable.' : props.replacing ? 'Bridge is replacing this workspace with a fresh one. Your agent files are kept.' : props.updating ? 'Updating the workspace. Your agent files are kept.' : props.updateBlocked ? 'Workspace recovery needs attention.' : stopping ? 'Stopping the workspace…' : ready ? 'Your workspace is ready on this computer.'
     : paused ? 'Setup is paused. Choose Start again to resume.' : status.localVm === 'starting' ? 'Starting the workspace…'
     : status.localVm === 'closing' ? 'Stopping the workspace…'
@@ -124,7 +126,8 @@ export function SetupProgress(props: Props) {
     {/* Once ready, the phases are all done; their details stay only to show an error the workspace reported. */}
     {(!ready || !!status.localVmError) && <Disclosure label={details ? 'Hide details' : 'Show details'} open={details} controls="workspace-progress-details" onOpenChange={setDetails}>
       {details && <div id="workspace-progress-details" className="workspace-progress-details">
-        <dl><div><dt>Checking cluster files</dt><dd>{status.localVm === 'preparing' || progress?.phase === 'verifying' ? 'In progress' : ready || copying || status.localVm === 'starting' ? 'Checked' : 'Waiting'}</dd></div>
+        <dl>{downloading && <div><dt>{operationLabels.download}</dt><dd>In progress</dd></div>}
+          <div><dt>Checking cluster files</dt><dd>{downloading ? 'Waiting' : status.localVm === 'preparing' || progress?.phase === 'verifying' ? 'In progress' : ready || copying || status.localVm === 'starting' ? 'Checked' : 'Waiting'}</dd></div>
           <div><dt>Installing cluster files</dt><dd>{ready || status.localVm === 'starting' ? 'Installed' : copying ? 'In progress' : 'Waiting'}</dd></div>
           <div><dt>Starting the workspace</dt><dd>{ready ? 'Ready' : status.localVm === 'starting' ? 'In progress' : 'Waiting'}</dd></div></dl>
         {stepTime && status.localVm !== 'starting' && <p className="muted">{stepTime}</p>}

@@ -94,7 +94,7 @@ test('no-argument selection requires an acknowledgement of that selection', asyn
   expect((await selectLocal()).ok).toBe(false);
   expect(ipc).toHaveBeenCalledExactlyOnceWith('setup_select_local', {});
 });
-test.each([null, { phase: 'materializing', bytes: 10, totalBytes: 20, elapsedMs: 1000, remainingMs: 1000 }, { phase: 'verifying', bytes: null, totalBytes: null, elapsedMs: 5, remainingMs: null }])('accepts optional native workspace progress %j', async workspaceProgress => {
+test.each([null, { phase: 'materializing', bytes: 10, totalBytes: 20, elapsedMs: 1000, remainingMs: 1000 }, { phase: 'downloading', bytes: 0, totalBytes: 20, elapsedMs: 1000, remainingMs: null }, { phase: 'redownloading', bytes: null, totalBytes: null, elapsedMs: 0, remainingMs: null }, { phase: 'verifying', bytes: null, totalBytes: null, elapsedMs: 5, remainingMs: null }])('accepts optional native workspace progress %j', async workspaceProgress => {
   vi.stubGlobal('isTauri', true);
   const value = { selected: 'localVm', localVm: 'installing', model: 'locked', workspaceProgress };
   mockIPC(() => value);

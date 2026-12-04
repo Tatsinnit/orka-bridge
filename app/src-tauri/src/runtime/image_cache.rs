@@ -19,6 +19,8 @@ pub(crate) mod fs;
 #[path = "image_cache_verify.rs"]
 pub(crate) mod verification;
 use verification::{cancelled, marker, publish_marker, record, record_for, verify_set};
+/// The name prefix of a manifest directory set aside for deletion.
+const DISCARDED: &str = "discarded-";
 #[derive(Clone)]
 pub struct ImageCache {
     root: Arc<Dir>,
@@ -357,6 +359,74 @@ impl ImageCache {
             image: image.clone(),
         }))
     }
+    /// Sets one manifest's cache aside so it downloads again, when verification found it damaged.
+    /// Like Start a fresh workspace, the directory is renamed, never deleted in place: under its
+    /// owner lock, within this versioned folder and without replacing anything, to a
+    /// `discarded-<id>` name that only this cache writes. Each crash leaves either the damaged
+    /// directory in place, found damaged again, or a discarded one, which the next sweep deletes.
+    /// Nothing outside the manifest's own directory is touched.
+    pub(crate) fn set_aside(&self, manifest_sha256: &str) -> Result<(), ImageError> {
+        if manifest_sha256.len() != 64
+            || !manifest_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(ImageError::Invalid("cache pin"));
+        }
+        let Some(entry) = read_directory(&self.root, manifest_sha256)? else {
+            return Ok(());
+        };
+        let lock = regular(&entry, "owner.lock", true, true)?;
+        lock.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => ImageError::Busy,
+            std::fs::TryLockError::Error(e) => storage(e),
+        })?;
+        let lock = OwnerLock(lock, std::process::id());
+        let name = format!(
+            "{DISCARDED}{}",
+            bridge_runtime_protocol::Uuid::new_v4().simple()
+        );
+        // Windows refuses to rename a directory while a handle inside it is open, so the lock is
+        // released just before the rename there; elsewhere it is held through the rename.
+        drop(entry);
+        #[cfg(windows)]
+        drop(lock);
+        fs::publish_named(&self.root, manifest_sha256, &name)?;
+        #[cfg(not(windows))]
+        drop(lock);
+        fs::sync(&self.root)?;
+        self.sweep();
+        Ok(())
+    }
+    /// Deletes set-aside directories in the background, without following links. Best effort: one
+    /// that cannot be deleted now is tried again by the next sweep.
+    fn sweep(&self) {
+        let Ok(root) = self.root.try_clone() else {
+            return;
+        };
+        let discarded = |root: &Dir| -> Vec<String> {
+            root.entries()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| name.starts_with(DISCARDED))
+                .collect()
+        };
+        if discarded(&root).is_empty() {
+            return;
+        }
+        std::thread::spawn(move || {
+            for name in discarded(&root) {
+                if root
+                    .symlink_metadata(&name)
+                    .is_ok_and(|metadata| metadata.is_dir())
+                {
+                    let _ = root.remove_dir_all(&name);
+                }
+            }
+        });
+    }
     /// A native app-local-data location, never a renderer-supplied path.
     pub fn open(path: &Path) -> Result<Self, ImageError> {
         let parent = Dir::open_ambient_dir(
@@ -373,12 +443,14 @@ impl ImageCache {
             root,
             parent,
         ]);
-        Ok(Self {
+        let cache = Self {
             root: Arc::new(versioned),
             ancestors,
             #[cfg(test)]
             available: None,
-        })
+        };
+        cache.sweep();
+        Ok(cache)
     }
     pub fn begin(&self, image: &ResolvedImage) -> Result<CacheTransaction, ImageError> {
         let available = available_space(&self.root)?;
@@ -861,7 +933,25 @@ impl CacheTransaction {
         index: usize,
         decoder: &std::sync::mpsc::SyncSender<Vec<u8>>,
     ) -> Result<(), ImageError> {
-        let mut file = regular(&self.stage, &format!("asset-{index}"), false, false)?;
+        self.replay_from(&format!("asset-{index}"), u64::MAX, decoder)
+    }
+    /// Hands the kept prefix of a partial chunk to the decoder before its download continues.
+    #[allow(dead_code)] // Image-only harnesses omit the acquisition caller.
+    pub(crate) fn replay_prefix(
+        &self,
+        index: usize,
+        length: u64,
+        decoder: &std::sync::mpsc::SyncSender<Vec<u8>>,
+    ) -> Result<(), ImageError> {
+        self.replay_from(&format!("pending-{index}"), length, decoder)
+    }
+    fn replay_from(
+        &self,
+        name: &str,
+        length: u64,
+        decoder: &std::sync::mpsc::SyncSender<Vec<u8>>,
+    ) -> Result<(), ImageError> {
+        let mut file = regular(&self.stage, name, false, false)?.take(length);
         loop {
             self.closed.as_ref().map_or(Ok(()), cancelled)?;
             let mut bytes = vec![0; 65536];
@@ -875,30 +965,73 @@ impl CacheTransaction {
                 .map_err(|_| ImageError::Storage(io::ErrorKind::BrokenPipe))?;
         }
     }
-    pub(crate) fn start_asset(&self, index: usize) -> Result<Option<File>, ImageError> {
-        self.closed.as_ref().map_or(Ok(()), cancelled)?;
+    /// A completed asset kept from an earlier run, rehashed; `true` when it is in place.
+    fn kept_asset(&self, index: usize) -> Result<bool, ImageError> {
         let asset = self
             .image
             .assets
             .get(index)
             .ok_or(ImageError::Invalid("asset index"))?;
-        let name = format!("asset-{index}");
-        match regular(&self.stage, &name, false, false) {
+        match regular(&self.stage, &format!("asset-{index}"), false, false) {
             Ok(mut file) => {
                 verify_checked(&mut file, asset.bytes, &asset.sha256, self.closed.as_ref())?;
                 self.sync_namespace()?;
-                return Ok(None);
+                Ok(true)
             }
-            Err(ImageError::Storage(io::ErrorKind::NotFound)) => {}
-            Err(e) => return Err(e),
+            Err(ImageError::Storage(io::ErrorKind::NotFound)) if self.published => {
+                Err(ImageError::Integrity)
+            }
+            Err(ImageError::Storage(io::ErrorKind::NotFound)) => Ok(false),
+            Err(e) => Err(e),
         }
-        if self.published {
-            return Err(ImageError::Integrity);
+    }
+    /// Opens an asset's download from its first byte, discarding any partial copy.
+    pub(crate) fn start_asset(&self, index: usize) -> Result<Option<File>, ImageError> {
+        self.closed.as_ref().map_or(Ok(()), cancelled)?;
+        if self.kept_asset(index)? {
+            return Ok(None);
         }
+        let asset = &self.image.assets[index];
         let file = regular(&self.stage, &format!("pending-{index}"), true, true)?;
         file.set_len(0).map_err(storage)?;
         self.space(asset.bytes)?;
         Ok(Some(file))
+    }
+    /// Opens an asset's download where an interrupted one stopped. The kept prefix is hashed to
+    /// seed the running hash; the download still has to match the pinned length and SHA-256 as a
+    /// whole, so a damaged prefix fails the final check instead of being trusted.
+    pub(crate) fn resume_asset(&self, index: usize) -> Result<Option<Partial>, ImageError> {
+        self.closed.as_ref().map_or(Ok(()), cancelled)?;
+        if self.kept_asset(index)? {
+            return Ok(None);
+        }
+        let asset = &self.image.assets[index];
+        let mut file = regular(&self.stage, &format!("pending-{index}"), true, true)?;
+        let length = file.metadata().map_err(storage)?.len();
+        let mut hash = Sha256::new();
+        let mut offset = 0u64;
+        if length > 0 && length < asset.bytes {
+            let mut buffer = [0; 65536];
+            while offset < length {
+                self.closed.as_ref().map_or(Ok(()), cancelled)?;
+                let want = buffer.len().min((length - offset) as usize);
+                let n = file.read(&mut buffer[..want]).map_err(storage)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buffer[..n]);
+                offset += n as u64;
+            }
+        }
+        if offset == 0 || offset != length {
+            // Nothing kept, a complete-length file that was never confirmed, or a file that
+            // changed while it was read: start again from the first byte.
+            (hash, offset) = (Sha256::new(), 0);
+            file.set_len(0).map_err(storage)?;
+        }
+        file.seek(SeekFrom::Start(offset)).map_err(storage)?;
+        self.space(asset.bytes - offset)?;
+        Ok(Some(Partial { file, offset, hash }))
     }
     pub(crate) fn finish_asset(&self, index: usize) -> Result<(), ImageError> {
         self.closed.as_ref().map_or(Ok(()), cancelled)?;
@@ -915,6 +1048,13 @@ impl CacheTransaction {
         fs::link(&self.stage, &pending, &format!("asset-{index}"))?;
         self.sync_namespace()
     }
+}
+/// An asset download to continue: the open `pending-N`, positioned after its kept prefix, and the
+/// running hash of that prefix.
+pub(crate) struct Partial {
+    pub(crate) file: File,
+    pub(crate) offset: u64,
+    pub(crate) hash: Sha256,
 }
 #[cfg(test)]
 #[path = "image_cache_tests.rs"]

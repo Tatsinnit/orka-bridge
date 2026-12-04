@@ -22,8 +22,8 @@ pub enum PreflightFailure {
     InsufficientMemory,
 }
 
-/// The finite step a workspace failure belongs to. `Download` is reserved for a typed
-/// network failure; no native acquisition path exists to report progress for it.
+/// The finite step a workspace failure belongs to. `Download` covers a typed network failure,
+/// any failure while the image downloads, and a download still damaged after its one refetch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WorkspaceOperation {
@@ -46,6 +46,8 @@ pub enum WorkspaceCause {
     Permission,
     NoSpace,
     Integrity,
+    /// The saved download was damaged, was fetched again once, and still failed verification.
+    StillDamaged,
     WorkspaceUpdateRequired,
     WorkspaceVersionUnsupported,
     InUse,
@@ -101,6 +103,7 @@ impl WorkspaceFailure {
             }
             RuntimeError::Preflight(_) => (O::Requirements, C::Unknown, None),
             RuntimeError::Image(ImageError::Network(_)) => (O::Download, C::Network, None),
+            RuntimeError::Image(ImageError::StillDamaged) => (O::Download, C::StillDamaged, None),
             RuntimeError::Infrastructure(_) => (O::Services, C::Services, None),
             RuntimeError::StopUnconfirmed(_) => (O::Stop, C::StopUnconfirmed, None),
             RuntimeError::ShutdownForced => (O::Stop, C::ForcedStop, None),
@@ -155,6 +158,7 @@ impl WorkspaceFailure {
                     ImageError::Storage(_) => C::Preparation,
                     // Acknowledged cancellation never reaches a failure snapshot.
                     ImageError::Cancelled | ImageError::Network(_) => C::Unknown,
+                    ImageError::StillDamaged => C::StillDamaged,
                 },
                 None,
             ),
@@ -328,24 +332,26 @@ mod workspace_failure_tests {
             C::Permission => 0,
             C::NoSpace => 1,
             C::Integrity => 2,
-            C::WorkspaceUpdateRequired => 3,
-            C::WorkspaceVersionUnsupported => 4,
-            C::InUse => 5,
-            C::Network => 6,
-            C::Preparation => 7,
-            C::GuestConnection => 8,
-            C::Services => 9,
-            C::StopUnconfirmed => 10,
-            C::ForcedStop => 11,
-            C::Exited => 12,
-            C::EngineMissing => 13,
-            C::Unknown => 14,
+            C::StillDamaged => 3,
+            C::WorkspaceUpdateRequired => 4,
+            C::WorkspaceVersionUnsupported => 5,
+            C::InUse => 6,
+            C::Network => 7,
+            C::Preparation => 8,
+            C::GuestConnection => 9,
+            C::Services => 10,
+            C::StopUnconfirmed => 11,
+            C::ForcedStop => 12,
+            C::Exited => 13,
+            C::EngineMissing => 14,
+            C::Unknown => 15,
         }
     }
-    const CAUSES: [C; 15] = [
+    const CAUSES: [C; 16] = [
         C::Permission,
         C::NoSpace,
         C::Integrity,
+        C::StillDamaged,
         C::WorkspaceUpdateRequired,
         C::WorkspaceVersionUnsupported,
         C::InUse,
@@ -458,6 +464,11 @@ mod workspace_failure_tests {
         assert_eq!(
             classify(RuntimeError::Image(ImageError::Network("x")), O::Begin),
             (O::Download, C::Network, vec![])
+        );
+        // A download still damaged after its one refetch belongs to the download, whatever ran last.
+        assert_eq!(
+            classify(RuntimeError::Image(ImageError::StillDamaged), O::Verify),
+            (O::Download, C::StillDamaged, vec![])
         );
         assert_eq!(
             classify(

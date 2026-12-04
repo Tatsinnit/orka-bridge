@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { canQueueModel, infraProgress, setupView, workspaceView } from './progress';
+import { canQueueModel, infraProgress, setupActivity, setupView, timeLeft, workspaceView } from './progress';
 import type { CheckStepState } from './Steps';
 import type { SetupStatus, WorkspaceProgress } from './state';
 
@@ -105,6 +105,37 @@ test('remaining time is native, singular and never invented', () => {
   expect(infraProgress(status('installing', { workspaceProgress: transfer(1, 2, 1001) }))!.remaining).toBe('2 seconds left');
   expect(infraProgress(status('installing', { workspaceProgress: transfer(1, 2, null) }))!.remaining).toBeUndefined();
   expect(infraProgress(status('installing', { workspaceProgress: transfer(1, 2, 0) }))!.remaining).toBeUndefined();
+});
+
+const download = (bytes: number | null, totalBytes: number | null, remainingMs: number | null = null, phase: 'downloading' | 'redownloading' = 'downloading'): WorkspaceProgress =>
+  ({ phase, bytes, totalBytes, elapsedMs: 1000, remainingMs });
+
+test('a download shows bytes of the whole download and the time left', () => {
+  const GiB = 1024 ** 3;
+  const half = infraProgress(status('preparing', { workspaceProgress: download(GiB, 2 * GiB, 4 * 60_000) }))!;
+  expect(half.value).toBeCloseTo(0.5);
+  expect(half.text).toBe('Downloading the workspace, 1.1 of 2.1 GB, about 4 min left');
+  expect(half.remaining).toBe('about 4 min left');
+  // No measured rate yet: bytes only, never an invented time.
+  expect(infraProgress(status('preparing', { workspaceProgress: download(GiB, 2 * GiB) }))).toEqual({ value: 0.5, remaining: undefined, text: 'Downloading the workspace, 1.1 of 2.1 GB' });
+  expect(infraProgress(status('preparing', { workspaceProgress: download(2 * GiB, 2 * GiB, 1000) }))).toEqual({ value: null, text: '2.1 GB downloaded. Bridge checks the files next.' });
+  expect(infraProgress(status('preparing', { workspaceProgress: download(null, null) }))).toEqual({ value: null, text: undefined });
+  expect(setupActivity(status('preparing', { workspaceProgress: download(1, 2) }))).toBe('Downloading the workspace');
+});
+
+test('a damaged saved download says it is being downloaded again', () => {
+  expect(infraProgress(status('preparing', { workspaceProgress: download(null, null, null, 'redownloading') }))).toEqual({ value: null, text: 'The saved download was damaged. Downloading the workspace again.' });
+  expect(infraProgress(status('preparing', { workspaceProgress: download(5e8, 2e9, 90_000, 'redownloading') }))!.text).toBe('The saved download was damaged. Downloading the workspace again, 0.5 of 2.0 GB, about 2 min left');
+  expect(setupActivity(status('preparing', { workspaceProgress: download(1, 2, null, 'redownloading') }))).toBe('The saved download was damaged. Downloading the workspace again');
+  expect(workspaceView(status('preparing', { workspaceProgress: download(1, 2, null, 'redownloading') })).detail).toBe('The saved download was damaged. Downloading the workspace again.');
+});
+
+test('download time left reads in minutes and is never invented', () => {
+  expect(timeLeft(null)).toBeUndefined();
+  expect(timeLeft(0)).toBeUndefined();
+  expect(timeLeft(59_999)).toBe('less than a minute left');
+  expect(timeLeft(60_000)).toBe('about 1 min left');
+  expect(timeLeft(150_000)).toBe('about 3 min left');
 });
 
 test('startup has no fabricated completion percentage or remaining estimate', () => {

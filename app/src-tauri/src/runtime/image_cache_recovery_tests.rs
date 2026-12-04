@@ -543,3 +543,100 @@ fn a_crash_before_manifest_publication_recovers_the_same_staging_directory() {
         .begin(&image)
         .expect("owned staging retry after transaction drop");
 }
+
+#[test]
+fn setting_a_damaged_cache_aside_moves_only_that_manifest_and_respects_its_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = ImageCache::open(&temp.path().join("cache")).unwrap();
+    let (image, data) = chunk_image();
+    let sha = image.identity.manifest_sha256.clone();
+    let versioned = temp.path().join("cache/images/v2");
+    let other = versioned.join("c".repeat(64));
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("ready.json"), b"kept").unwrap();
+    std::fs::write(temp.path().join("beside"), b"kept").unwrap();
+    let tx = cache.begin(&image).unwrap();
+    let mut f = tx.start_asset(0).unwrap().unwrap();
+    f.write_all(&data).unwrap();
+    drop(f);
+    // A live owner keeps it: nothing is moved.
+    assert_eq!(cache.set_aside(&sha), Err(ImageError::Busy));
+    assert!(versioned.join(&sha).is_dir());
+    drop(tx);
+    assert_eq!(
+        cache.set_aside("../outside"),
+        Err(ImageError::Invalid("cache pin"))
+    );
+    cache.set_aside(&sha).unwrap();
+    assert!(!versioned.join(&sha).exists());
+    // Absent is already set aside.
+    cache.set_aside(&sha).unwrap();
+    for _ in 0..100 {
+        if std::fs::read_dir(&versioned).unwrap().count() == 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let names: Vec<_> = std::fs::read_dir(&versioned)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, vec![std::ffi::OsString::from("c".repeat(64))]);
+    assert_eq!(std::fs::read(other.join("ready.json")).unwrap(), b"kept");
+    assert_eq!(std::fs::read(temp.path().join("beside")).unwrap(), b"kept");
+}
+
+#[test]
+fn a_set_aside_directory_left_by_a_crash_is_swept_when_the_cache_opens() {
+    let temp = tempfile::tempdir().unwrap();
+    let versioned = temp.path().join("cache/images/v2");
+    let left = versioned.join("discarded-0123");
+    std::fs::create_dir_all(left.join("generation-1")).unwrap();
+    std::fs::write(left.join("generation-1/asset-0"), b"old").unwrap();
+    let _cache = ImageCache::open(&temp.path().join("cache")).unwrap();
+    for _ in 0..100 {
+        if !left.exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("a discarded directory was not swept");
+}
+
+#[test]
+fn resuming_keeps_a_partial_prefix_and_hashes_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = ImageCache::open(&temp.path().join("cache")).unwrap();
+    let (image, data) = chunk_image();
+    let tx = cache.begin(&image).unwrap();
+    let half = data.len() / 2;
+    let mut f = tx.start_asset(0).unwrap().unwrap();
+    f.write_all(&data[..half]).unwrap();
+    drop(f);
+    let Partial {
+        mut file,
+        offset,
+        hash,
+    } = tx.resume_asset(0).unwrap().unwrap();
+    assert_eq!(offset, half as u64);
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        format!("{:x}", Sha256::digest(&data[..half]))
+    );
+    // Positioned after the prefix: the rest appends.
+    file.write_all(&data[half..]).unwrap();
+    drop(file);
+    tx.finish_asset(0).unwrap();
+    assert!(tx.resume_asset(0).unwrap().is_none());
+    // A full-length file that was never confirmed starts again from nothing.
+    let (image, data) = chunk_image();
+    let temp = tempfile::tempdir().unwrap();
+    let cache = ImageCache::open(&temp.path().join("cache")).unwrap();
+    let tx = cache.begin(&image).unwrap();
+    let mut f = tx.start_asset(0).unwrap().unwrap();
+    f.write_all(&data).unwrap();
+    drop(f);
+    let partial = tx.resume_asset(0).unwrap().unwrap();
+    assert_eq!(partial.offset, 0);
+    assert_eq!(partial.file.metadata().unwrap().len(), 0);
+}

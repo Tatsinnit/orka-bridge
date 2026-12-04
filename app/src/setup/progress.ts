@@ -1,10 +1,10 @@
 import type { Status } from '../components/DesignSystem';
 import type { ModelState } from './Model';
 import { preflightRecovery } from './preflight-state';
-import { workspaceRecovery } from './recovery-info';
+import { operationLabels, workspaceRecovery } from './recovery-info';
 import { formatRequirementGB } from './requirements';
 import type { CheckStepState } from './Steps';
-import type { SetupStatus } from './state';
+import type { SetupStatus, WorkspaceProgress } from './state';
 import { unavailableCopy } from './availability';
 
 // One derivation feeds the tab, footer and step list so their counters cannot disagree.
@@ -22,13 +22,15 @@ export const plural = (count: number, unit: string) => `${count} ${unit}${count 
 // Native support must be affirmed: an unsupported platform or an older snapshot never offers the early choice.
 export const canQueueModel = (status: SetupStatus | undefined) =>
   status?.modelSupported === true && status.selected === 'localVm' && ['preparing', 'installing', 'starting'].includes(status.localVm);
-// What setup is doing now, from the phase native reports. Native reports no download progress: the install copies files
-// already on this computer, and a full copy is then read back and checked before the workspace starts.
+// What setup is doing now, from the phase native reports: downloading the cluster files (again, when the saved download
+// was damaged), checking them, then copying them into the workspace, whose full copy is read back before it starts.
 export function setupActivity(status: SetupStatus): string | undefined {
   const progress = status.workspaceProgress;
   if (status.localVm === 'starting') return 'Starting the workspace';
   if (status.localVm !== 'preparing' && status.localVm !== 'installing') return undefined;
   if (progress?.phase === 'verifying') return 'Checking cluster files';
+  if (progress?.phase === 'downloading') return operationLabels.download;
+  if (progress?.phase === 'redownloading') return `The saved download was damaged. ${operationLabels.download} again`;
   if (progress?.phase === 'materializing') return progress.bytes !== null && progress.bytes === progress.totalBytes ? 'Checking the installed cluster files' : 'Installing the workspace';
   return 'Getting the cluster files ready';
 }
@@ -112,6 +114,7 @@ export function infraProgress(status: SetupStatus): Infra | null {
       : { value: null };
   }
   if (status.localVm !== 'preparing' && status.localVm !== 'installing') return null;
+  if (progress?.phase === 'downloading' || progress?.phase === 'redownloading') return downloadProgress(progress);
   const bytes = progress?.phase === 'materializing' ? progress.bytes : null;
   const total = progress?.phase === 'materializing' ? progress.totalBytes : null;
   const remaining = progress?.phase === 'materializing' ? progress.remainingMs : null;
@@ -122,5 +125,25 @@ export function infraProgress(status: SetupStatus): Infra | null {
   return {
     value: bytes / total, text: `Installing cluster files, ${formatRequirementGB(bytes).replace(' GB', '')} of ${formatRequirementGB(total)}`,
     remaining: remaining !== null && remaining > 0 ? `${plural(Math.ceil(remaining / 1000), 'second')} left` : undefined,
+  };
+}
+
+// Time left in the words a download uses: minutes once it is a minute or more.
+export function timeLeft(ms: number | null): string | undefined {
+  if (ms === null || ms <= 0) return undefined;
+  if (ms < 60_000) return 'less than a minute left';
+  return `about ${Math.round(ms / 60_000)} min left`;
+}
+// Bytes count every file of the download, including any kept from an earlier, interrupted one.
+function downloadProgress(progress: WorkspaceProgress): Infra {
+  const again = progress.phase === 'redownloading';
+  const lead = again ? `The saved download was damaged. ${operationLabels.download} again` : operationLabels.download;
+  const { bytes, totalBytes: total } = progress;
+  if (bytes === null || total === null) return { value: null, text: again ? `${lead}.` : undefined };
+  if (bytes >= total) return { value: null, text: `${formatRequirementGB(total)} downloaded. Bridge checks the files next.` };
+  const remaining = timeLeft(progress.remainingMs);
+  return {
+    value: bytes / total, remaining,
+    text: `${lead}, ${formatRequirementGB(bytes).replace(' GB', '')} of ${formatRequirementGB(total)}${remaining ? `, ${remaining}` : ''}`,
   };
 }

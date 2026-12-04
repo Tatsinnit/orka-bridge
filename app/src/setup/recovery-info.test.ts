@@ -84,6 +84,18 @@ test.each(causes.flatMap(cause => operations.map(operation => [cause, operation]
   expect(info.stage).toBe(operationLabels[operation]);
 });
 
+test('a download still damaged after its refetch says so, asks for one more try and offers no fresh workspace', () => {
+  const info = workspaceRecovery(failure('stillDamaged', 'download'));
+  expect(info.stage).toBe('Downloading the workspace');
+  expect(info.heading).toBe("The workspace couldn't be downloaded");
+  expect(info.summary).toBe('The saved download was damaged, and the fresh download Bridge fetched to replace it was damaged too.');
+  expect(info.action).toBe('Check your internet connection, then press Try again to download the cluster files once more. If it happens again, copy the details for help.');
+  expect(info.preservation).toBe('Your agent files are kept. Try again to continue setup.');
+  expect(info.retryBlocked).toBeUndefined();
+  expect(causeCatalogue.stillDamaged('download').fresh).toBe('never');
+  expect(freshCanHelp(failure('stillDamaged', 'download'), true)).toBe(false);
+});
+
 test('a failure before any stage claims no stage it never reached and offers no fresh workspace', () => {
   const early = failure('unknown', 'begin', [3]);
   expect(isWorkspaceFailure(early)).toBe(true);
@@ -107,7 +119,7 @@ test('a fresh workspace is offered only where replacing the workspace can addres
     expect(freshCanHelp(failure(cause, at), true)).toBe(true);
   }
   // Nothing a fresh workspace replaces is at fault, or Bridge can't tell.
-  for (const cause of ['permission', 'noSpace', 'inUse', 'network', 'stopUnconfirmed', 'forcedStop', 'engineMissing', 'unknown'] as const) {
+  for (const cause of ['permission', 'noSpace', 'stillDamaged', 'inUse', 'network', 'stopUnconfirmed', 'forcedStop', 'engineMissing', 'unknown'] as const) {
     expect(freshCanHelp(failure(cause, 'start'), true)).toBe(false);
     expect(freshCanHelp(failure(cause, 'verify'), true)).toBe(false);
   }

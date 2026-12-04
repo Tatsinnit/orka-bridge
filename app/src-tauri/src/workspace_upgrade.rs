@@ -165,7 +165,7 @@ pub(crate) fn classify_error(error: &RuntimeError) -> Option<&'static str> {
         RuntimeError::StopUnconfirmed(_) => "stopUnconfirmed",
         RuntimeError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => "noSpace",
         RuntimeError::Image(ImageError::NoSpace) => "noSpace",
-        RuntimeError::Image(ImageError::Integrity) => "integrity",
+        RuntimeError::Image(ImageError::Integrity | ImageError::StillDamaged) => "integrity",
         RuntimeError::Image(
             ImageError::WorkspaceUpdateRequired | ImageError::WorkspaceVersionUnsupported,
         ) => "unsupported",

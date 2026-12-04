@@ -3,7 +3,7 @@ export type RecoveryInfo = { summary: string; action: string; topic?: HelpTopic;
 // Mirrors native WorkspaceOperation and WorkspaceCause exactly. A Rust test reads these two lines and the catalogue
 // below, so a native cause without copy fails there; recovery-info.test.ts checks the copy itself.
 export const operations = ['begin', 'requirements', 'download', 'verify', 'prepare', 'start', 'services', 'stop', 'serve'] as const;
-export const causes = ['permission', 'noSpace', 'integrity', 'workspaceUpdateRequired', 'workspaceVersionUnsupported', 'inUse', 'network', 'preparation', 'guestConnection', 'services', 'stopUnconfirmed', 'forcedStop', 'exited', 'engineMissing', 'unknown'] as const;
+export const causes = ['permission', 'noSpace', 'integrity', 'stillDamaged', 'workspaceUpdateRequired', 'workspaceVersionUnsupported', 'inUse', 'network', 'preparation', 'guestConnection', 'services', 'stopUnconfirmed', 'forcedStop', 'exited', 'engineMissing', 'unknown'] as const;
 export type WorkspaceFailure = { operation: typeof operations[number]; cause: typeof causes[number]; codes: number[] };
 export const isOsCode = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
 export function isWorkspaceFailure(value: unknown): value is WorkspaceFailure {
@@ -30,6 +30,8 @@ export const causeCatalogue: Record<WorkspaceFailure['cause'], (operation: Works
   permission: operation => ({ summary: operation === 'prepare' || operation === 'verify' ? 'Bridge does not have permission to prepare the workspace.' : 'Bridge does not have permission to start the workspace.', action: 'Check Bridge file permissions, then press Try again.', topic: 'workspace', fresh: 'never' }),
   noSpace: () => ({ summary: "There isn't enough free space for the workspace.", action: 'Free some space on this computer, then press Try again.', topic: 'workspace', fresh: 'never' }),
   integrity: () => ({ summary: "The cluster download couldn't be verified.", action: 'Check that the cluster files match this Bridge build, then press Try again.', topic: 'workspace', fresh: 'afterRetry' }),
+  // Bridge already set the damaged download aside and fetched it again once; a fresh workspace would download the same files.
+  stillDamaged: () => ({ summary: 'The saved download was damaged, and the fresh download Bridge fetched to replace it was damaged too.', action: 'Check your internet connection, then press Try again to download the cluster files once more. If it happens again, copy the details for help.', fresh: 'never' }),
   workspaceUpdateRequired: () => ({ summary: 'This version of Bridge needs a new workspace.', action: 'Open the matching Bridge version.', retryBlocked: true, fresh: 'now' }),
   workspaceVersionUnsupported: () => ({ summary: 'This workspace uses different cluster files.', action: 'Open the matching Bridge version.', retryBlocked: true, fresh: 'now' }),
   inUse: () => ({ summary: 'The cluster files are still in use or need checking.', action: 'Close any other Bridge window, then press Try again.', topic: 'workspace', fresh: 'never' }),

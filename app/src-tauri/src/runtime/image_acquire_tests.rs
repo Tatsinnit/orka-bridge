@@ -238,23 +238,34 @@ async fn interruption_retains_complete_chunks_and_retry_fetches_only_missing_ass
     assert!(tx.start_asset(0).unwrap().is_none());
     drop(tx);
     let (_sender, closed) = watch::channel(false);
+    let before = server.requests.lock().unwrap().len();
     acquire_image(&image, &cache, &client, closed.clone(), |_| {})
         .await
         .unwrap();
-    assert_eq!(server.calls.load(Ordering::SeqCst), 4);
+    // Where in the second asset the stop landed depends on when a throttled progress event fired:
+    // it may be fetched again, continued or kept. The completed first chunk never is.
+    let retried: Vec<String> = server.requests.lock().unwrap()[before..]
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect();
+    let leaf = |i: usize| format!("/{}", image.assets[i].location.leaf);
+    assert!(!retried.contains(&leaf(0)), "{retried:?}");
+    assert!(retried.contains(&leaf(2)), "{retried:?}");
+    assert!(cache.verified(&image).unwrap().is_some());
+    let calls = server.calls.load(Ordering::SeqCst);
     let tx_cache = ImageCache::open(&temp.path().join("busy-cache")).unwrap();
     let _owner = tx_cache.begin(&image).unwrap();
     assert!(matches!(
         acquire_image(&image, &tx_cache, &client, closed.clone(), |_| {}).await,
         Err(ImageError::Busy)
     ));
-    assert_eq!(server.calls.load(Ordering::SeqCst), 4);
+    assert_eq!(server.calls.load(Ordering::SeqCst), calls);
     let (_sender, stopped) = watch::channel(true);
     assert!(matches!(
         acquire_image(&image, &cache, &client, stopped, |_| {}).await,
         Err(ImageError::Cancelled)
     ));
-    assert_eq!(server.calls.load(Ordering::SeqCst), 4);
+    assert_eq!(server.calls.load(Ordering::SeqCst), calls);
 }
 
 #[tokio::test]
@@ -342,11 +353,18 @@ async fn acquisition_streams_assets_reports_progress_and_reuses_without_http() {
         .join(&image.identity().manifest_sha256)
         .join("generation-1");
     std::fs::write(root.join("os.disk"), b"corrupt").unwrap();
-    assert!(matches!(
-        acquire_image(&image, &cache, &client, closed, |_| {}).await,
-        Err(ImageError::Integrity)
-    ));
-    assert_eq!(server.calls.load(Ordering::SeqCst), files.len());
+    // A damaged saved download is set aside and fetched again, once.
+    let healed = std::sync::Mutex::new(Vec::new());
+    acquire_image(&image, &cache, &client, closed, |event| {
+        healed.lock().unwrap().push(event)
+    })
+    .await
+    .unwrap();
+    assert!(healed
+        .into_inner()
+        .unwrap()
+        .contains(&ImageProgress::Refetching));
+    assert_eq!(server.calls.load(Ordering::SeqCst), 2 * files.len());
 }
 
 #[tokio::test]

@@ -30,6 +30,7 @@ test.each([
   ['permission', 'does not have permission', 'workspace'],
   ['noSpace', "isn't enough free space", 'workspace'],
   ['integrity', "couldn't be verified", 'workspace'],
+  ['stillDamaged', 'was damaged too', undefined],
   ['inUse', 'still in use', 'workspace'],
   ['network', "couldn't be downloaded", undefined],
   ['preparation', "couldn't be prepared", undefined],
@@ -37,7 +38,7 @@ test.each([
   ['services', "services couldn't start", undefined],
   ['unknown', "Your workspace didn't start. Bridge couldn't tell why.", undefined],
 ] as const)('finite %s cause offers recovery and a way out', async (cause, summary, topic) => {
-  const { ipc } = native({ cause, operation: cause === 'network' ? 'download' : 'start', codes: [] });
+  const { ipc } = native({ cause, operation: cause === 'network' || cause === 'stillDamaged' ? 'download' : 'start', codes: [] });
   const user = userEvent.setup(); render(<App />); await openLocalSetup();
   const alert = await screen.findByRole('alert');
   expect(alert.textContent).toContain(summary);

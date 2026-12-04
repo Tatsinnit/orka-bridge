@@ -6,7 +6,7 @@ import { Disclosure } from '../components/Disclosure';
 import { type AgentEntry, creationRoot, listDocuments } from '../designer/documents-api';
 import { infraProgress, workspaceExited, workspaceView } from './progress';
 import { readHelpFacts } from './help-facts';
-import { helpDetails, workspaceRecovery } from './recovery-info';
+import { helpDetails, operationLabels, workspaceRecovery } from './recovery-info';
 import { preflightRecovery } from './preflight-state';
 import type { SetupStatus } from './state';
 import { formatRequirementGB } from './requirements';
@@ -85,6 +85,7 @@ export default function Workspace({ status, busy, stopping, starting, error, act
   const infra = settingUp ? infraProgress(status) : null;
   const progress = status.workspaceProgress;
   const copying = status.localVm === 'installing' && progress?.phase === 'materializing';
+  const downloading = progress?.phase === 'downloading' || progress?.phase === 'redownloading';
   const statusShown = !upgrade || replacing || error || stopFailed || ordinaryRecovery && (failed || stopped);
   // A failure reads as a callout: what happened in the failed colour, then what to do.
   // A workspace that stopped by itself waits on the person (amber Stopped), so its line isn't a red failure callout.
@@ -105,7 +106,8 @@ export default function Workspace({ status, busy, stopping, starting, error, act
       {infra.text && <p className="muted">{infra.text}</p>}
       <Disclosure label={progressDetails ? 'Hide details' : 'Show details'} open={progressDetails} controls="returning-workspace-progress" onOpenChange={setProgressDetails}>
         {progressDetails && <div id="returning-workspace-progress" className="workspace-progress-details"><dl>
-          <div><dt>Checking cluster files</dt><dd>{status.localVm === 'preparing' || progress?.phase === 'verifying' ? 'In progress' : copying || status.localVm === 'starting' ? 'Checked' : 'Waiting'}</dd></div>
+          {downloading && <div><dt>{operationLabels.download}</dt><dd>In progress</dd></div>}
+          <div><dt>Checking cluster files</dt><dd>{downloading ? 'Waiting' : status.localVm === 'preparing' || progress?.phase === 'verifying' ? 'In progress' : copying || status.localVm === 'starting' ? 'Checked' : 'Waiting'}</dd></div>
           <div><dt>Installing cluster files</dt><dd>{status.localVm === 'starting' ? 'Installed' : copying ? 'In progress' : 'Waiting'}</dd></div>
           <div><dt>Starting the workspace</dt><dd>{status.localVm === 'starting' ? 'In progress' : 'Waiting'}</dd></div></dl></div>}
       </Disclosure>

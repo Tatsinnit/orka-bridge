@@ -5,6 +5,8 @@ mod acquisition;
 mod deadlines;
 #[path = "image_http_redirect_tests.rs"]
 mod redirects;
+#[path = "image_http_resume_tests.rs"]
+mod resume;
 use super::*;
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -28,11 +30,16 @@ use tokio_rustls::{
     TlsAcceptor,
 };
 
+/// A request's path and `Range` header.
+type Request = (String, Option<String>);
 struct Server {
     address: std::net::SocketAddr,
     root: Vec<u8>,
     calls: Arc<AtomicUsize>,
+    /// Keyed by path, or by `path|range` for a request that sends that `Range` header.
     routes: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    /// Each request's path and `Range` header, in order.
+    requests: Arc<std::sync::Mutex<Vec<Request>>>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Server {
@@ -86,6 +93,8 @@ impl Server {
             Vec<u8>,
         >::new()));
         let server_routes = routes.clone();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
         let task = tokio::spawn(async move {
@@ -127,17 +136,22 @@ impl Server {
                     }
                     std::future::pending::<()>().await;
                 } else {
-                    let path = String::from_utf8_lossy(&header)
-                        .split_whitespace()
-                        .nth(1)
-                        .unwrap()
-                        .to_owned();
-                    let mut response = server_routes
-                        .lock()
-                        .unwrap()
-                        .get(&path)
-                        .cloned()
-                        .unwrap_or_else(|| response.clone());
+                    let text = String::from_utf8_lossy(&header).into_owned();
+                    let path = text.split_whitespace().nth(1).unwrap().to_owned();
+                    let range = text.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("range")
+                            .then(|| value.trim().to_owned())
+                    });
+                    seen.lock().unwrap().push((path.clone(), range.clone()));
+                    let mut response = {
+                        let routes = server_routes.lock().unwrap();
+                        range
+                            .and_then(|range| routes.get(&format!("{path}|{range}")))
+                            .or_else(|| routes.get(&path))
+                            .cloned()
+                            .unwrap_or_else(|| response.clone())
+                    };
                     // This fixture serves one request per connection. Advertise
                     // that before replying so native clients cannot pool a
                     // connection that is already being closed.
@@ -153,6 +167,7 @@ impl Server {
             root,
             calls,
             routes,
+            requests,
             task,
         }
     }

@@ -32,7 +32,7 @@ assert.equal(selection('chat-agent-clusters').output, resolve('captures'), 'scop
 function roster(name, chosen) {
   const expression = source.match(new RegExp(`const ${name} = ([\\s\\S]*?);\\n`))?.[1];
   assert.ok(expression, `missing ${name}`);
-  return Function('runCore', 'runUi', 'transfer', 'startup', `return (${expression});`)(chosen.runCore, chosen.runUi, {}, () => ({}));
+  return Function('runCore', 'runUi', 'transfer', 'startup', 'download', `return (${expression});`)(chosen.runCore, chosen.runUi, {}, () => ({}), {});
 }
 function actions(chosen) {
   const names = roster('actionFixtures', chosen);

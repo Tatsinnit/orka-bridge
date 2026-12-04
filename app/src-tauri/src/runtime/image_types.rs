@@ -52,6 +52,9 @@ pub enum ImageError {
     RetainedImage,
     WorkspaceUpdateRequired,
     WorkspaceVersionUnsupported,
+    /// The saved download was damaged, was set aside and fetched again, and the fresh copy
+    /// still failed verification. Acquisition does not fetch it a third time on its own.
+    StillDamaged,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchMode {
@@ -68,10 +71,19 @@ pub struct ImageIdentity {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageProgress {
+    /// Bytes downloaded across every asset, of the image's total.
     Download {
         bytes: u64,
         total: u64,
     },
+    /// Bytes already on this computer (kept assets or a kept partial asset): a baseline, not
+    /// fresh movement for transfer-rate estimates.
+    DownloadRetained {
+        bytes: u64,
+        total: u64,
+    },
+    /// The saved download failed verification and was set aside; it is being fetched again.
+    Refetching,
     Verifying,
     Verified,
     Materializing {
