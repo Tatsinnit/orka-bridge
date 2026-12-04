@@ -4,7 +4,7 @@ import { createPortal } from 'react-dom';
 import { Button } from '../components/Button';
 import { StatusPill } from '../components/DesignSystem';
 import { Disclosure } from '../components/Disclosure';
-import { checkCopilot, companies, connectKey, connectModel, type CopilotCatalog, isPreflightCategory, type KeyVendor, keyFailure, type ModelConnection, type ModelFailure, type ModelRecovery, removeModel, resetModel, validKey } from './modelState';
+import { checkCopilot, companies, connectKey, connectModel, type CopilotCatalog, type GithubCli, isPreflightCategory, type KeyVendor, keyFailure, type ModelConnection, type ModelFailure, type ModelRecovery, removeModel, resetModel, validKey } from './modelState';
 import type { HelpTopic } from './recovery-info';
 import type { FreshRefusal } from './fresh';
 
@@ -31,8 +31,9 @@ function preflightStep(error: ModelFailure, hasSignIn: boolean): { summary: stri
 // `helpLines` are further finite lines for help, such as a fresh workspace's outcome.
 // `onFreshWorkspace` asks for Start a fresh workspace, the way out when the workspace refuses cleanup;
 // `freshBlocked` is native's reason it can't start, and then the card keeps its own retry instead.
-export default function Model({ title = 'Connect the AI', enabled, queueable = false, paused = false, away = false, primary = true, changeRequest = 0, sharedConnection = false, recoveryTarget, choiceTarget, inline = false, onPlaceCard = false, setupCard = false, connectStep = 3, diagnostic, helpLines, onState, onSettled, onConnectRequest, onFreshWorkspace, freshBlocked }: {
-  sharedConnection?: boolean; title?: string; choiceTarget?: HTMLElement | null; inline?: boolean; setupCard?: boolean; connectStep?: number; diagnostic?: string | null; helpLines?: string[]; onFreshWorkspace?: () => void; freshBlocked?: FreshRefusal;
+// `githubCli` is what GitHub CLI's configuration says on this computer: without a usable CLI the setup card offers the key first.
+export default function Model({ title = 'Connect the AI', enabled, queueable = false, paused = false, away = false, primary = true, changeRequest = 0, sharedConnection = false, recoveryTarget, choiceTarget, inline = false, onPlaceCard = false, setupCard = false, connectStep = 3, diagnostic, helpLines, onState, onSettled, onConnectRequest, onFreshWorkspace, freshBlocked, githubCli }: {
+  sharedConnection?: boolean; githubCli?: GithubCli; title?: string; choiceTarget?: HTMLElement | null; inline?: boolean; setupCard?: boolean; connectStep?: number; diagnostic?: string | null; helpLines?: string[]; onFreshWorkspace?: () => void; freshBlocked?: FreshRefusal;
   enabled: boolean; queueable?: boolean; paused?: boolean; away?: boolean; primary?: boolean; changeRequest?: number; recoveryTarget?: HTMLElement | null; onPlaceCard?: boolean; onState?: (state: ModelState) => void; onSettled?: () => void; onConnectRequest?: () => void;
 }) {
   // In-memory consent only. It never carries a credential and is consumed once.
@@ -93,6 +94,13 @@ export default function Model({ title = 'Connect the AI', enabled, queueable = f
   const [attempted, setAttempted] = useState(false);
   const ready = enabled && connected;
   const hasSignIn = !removed && attempted;
+  // Before the person chooses or tries anything, offer first the route that can work on this computer.
+  // When Bridge can't tell, Copilot stays first.
+  const routeChosen = useRef(false);
+  const noCli = githubCli === 'missing' || githubCli === 'signedOut';
+  useEffect(() => {
+    if (noCli && !routeChosen.current && !attempted && !connection && !queued) setChoice('key');
+  }, [noCli, attempted, connection, queued]);
   const [error, setError] = useState<ModelFailure>();
   const [notice, setNotice] = useState('');
   const [failedAction, setFailedAction] = useState<'connect' | 'remove' | 'reset'>('connect');
@@ -279,7 +287,7 @@ export default function Model({ title = 'Connect the AI', enabled, queueable = f
   // Bridge couldn't read a sign-in, so nothing was saved or sent.
   const nothingRead = !!cliUnavailable || !!signInCheck;
   // A route's own error and help notice belong to that route: changing route clears them.
-  function chooseKind(kind: 'copilot' | 'key') { clearKey(); setQueued(false); setChoice(kind); setError(undefined); setNotice(''); setAnotherChoice(false); setPicking(false); }
+  function chooseKind(kind: 'copilot' | 'key') { routeChosen.current = true; clearKey(); setQueued(false); setChoice(kind); setError(undefined); setNotice(''); setAnotherChoice(false); setPicking(false); }
   const keyMode = choice === 'key';
   const keyProblem = keyMode && error && !removalFailed;
   // A key the company refused, or one that isn't whole, is an error on the field itself.
@@ -376,6 +384,7 @@ export default function Model({ title = 'Connect the AI', enabled, queueable = f
     {keyMode && keysUnsupported && !error && <p className="muted">The workspace on this computer can't use your own API key yet. Choose GitHub Copilot instead.</p>}
     {keyMode ? keyForm : !connecting && <p className="muted">Use GitHub Copilot. GitHub CLI must be installed and signed in to github.com.</p>}
     {keyMode ? <p>Model <code>{company.model}</code>, a good default.</p> : copilotModelLine}
+    {keyMode && noCli && !ready && !hasSignIn && <p className="muted">{githubCli === 'missing' ? "GitHub Copilot isn't offered first because GitHub CLI isn't installed on this computer. To use it, install GitHub CLI and sign in to github.com." : "GitHub Copilot isn't offered first because GitHub CLI isn't signed in to github.com on this computer. To use it, sign in with GitHub CLI in your terminal."}</p>}
     {!enabled && keyMode ? <p className="muted">Bridge can't queue a key. Enter it once the workspace is ready.</p>
       : !enabled && (queueable || queued) ? (!compact || expanded) && <p className="muted">Choose now to connect automatically when the workspace is ready.</p>
       : !enabled ? <p className="muted">Start the workspace before connecting the AI.</p>

@@ -17,6 +17,7 @@ macro_rules! with_app_commands {
             setup_example,
             setup_connect_model,
             setup_check_model,
+            setup_github_cli,
             setup_connect_key,
             setup_remove_model,
             setup_reset_model,

@@ -12,6 +12,49 @@ fn run_cancel_guest(build: &str) -> bool {
 }
 #[path = "local_vm_image.rs"]
 pub(crate) mod image;
+/// Whether the release image this build installs for `target` was built from a guest that
+/// `accepts` lists as handling API keys.
+#[cfg_attr(
+    not(any(
+        test,
+        all(windows, target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
+fn release_accepts_keys(
+    target: crate::runtime::image_types::ImageTarget,
+    accepts: impl Fn(&str) -> bool,
+) -> bool {
+    image::shipping_image(target)
+        .and_then(|image| image.build_source_commit())
+        .is_some_and(|build| accepts(&build))
+}
+/// Whether the image this build installs on this computer accepts an API key. Until one does,
+/// a key would be refused, so setup keeps offering Copilot first.
+pub fn installs_key_image() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        release_accepts_keys(
+            crate::runtime::image_types::ImageTarget::WindowsAmd64,
+            crate::runtime::client::model_key_guest,
+        )
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        release_accepts_keys(
+            crate::runtime::image_types::ImageTarget::MacosArm64,
+            crate::runtime::client::model_key_guest,
+        )
+    }
+    #[cfg(not(any(
+        all(windows, target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )))]
+    {
+        false
+    }
+}
 #[cfg(any(
     test,
     all(windows, target_arch = "x86_64"),

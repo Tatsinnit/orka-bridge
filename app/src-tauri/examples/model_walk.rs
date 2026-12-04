@@ -915,6 +915,8 @@ fn main() {
                     }
                 }
                 // A fixed Copilot catalog: the walk never asks GitHub or reads GitHub CLI.
+                // GitHub CLI signed in: Copilot stays the first route in the walk.
+                "setup_github_cli" => json!("signedIn"),
                 "setup_check_model" => json!({"account":"synthetic-user", "models":[{"id":"gpt-5.6-terra"}, {"id":"gpt-6.1-terra"}], "preselected":"gpt-5.6-terra"}),
                 "setup_connect_key" => {
                     let tauri::ipc::InvokeBody::Json(args) = invoke.message.payload() else { return false; };

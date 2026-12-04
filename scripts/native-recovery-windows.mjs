@@ -816,6 +816,8 @@ try {
           if (outcome === 'record') throw { kind: 'modelUnavailable', recovery: { ...recovery, resetStage: 'recordRemovalUnconfirmed' } };
           window.__bridgeMismatch = false; return { ready: false };
         }
+        // GitHub CLI signed in, so Copilot stays the first route; the key-first card has its own unit tests.
+        if (command === 'setup_github_cli') return 'signedIn';
         // A fixed Copilot catalog: walks never ask GitHub. No model yet means a saved choice of the first one.
         if (command === 'setup_check_model') {
           if (name === 'ai-cli-missing') throw { kind: 'modelCaptureUnavailable' };

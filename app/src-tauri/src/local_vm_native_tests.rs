@@ -2701,3 +2701,21 @@ fn factory_configuration_without_native_paths_cannot_activate_a_session() {
         LocalVmStatus::NotIntegrated
     );
 }
+
+#[test]
+fn key_route_follows_the_guest_of_the_image_this_build_installs() {
+    use crate::runtime::image_types::ImageTarget;
+    for target in [ImageTarget::MacosArm64, ImageTarget::WindowsAmd64] {
+        let build = image::shipping_image(target)
+            .and_then(|image| image.build_source_commit())
+            .expect("pinned image names its guest");
+        assert!(build.len() == 40 && build.bytes().all(|b| b.is_ascii_hexdigit()));
+        // Listed as handling keys: setup may offer the key first. Not listed: it never does.
+        assert!(release_accepts_keys(target, |guest| guest == build));
+        assert!(!release_accepts_keys(target, |guest| guest != build));
+        assert_eq!(
+            release_accepts_keys(target, crate::runtime::client::model_key_guest),
+            crate::runtime::client::model_key_guest(&build)
+        );
+    }
+}

@@ -16,7 +16,7 @@ use std::{
 use tokio::sync::{watch, Mutex as AsyncMutex};
 #[path = "local_vm_native.rs"]
 pub(crate) mod native;
-pub use native::{configured, upgrade_target};
+pub use native::{configured, installs_key_image, upgrade_target};
 /// Opaque Rust-owned target. No serde constructor or renderer-selected paths.
 pub struct UpgradeTarget {
     pub(crate) source: native::image::ImageSource,

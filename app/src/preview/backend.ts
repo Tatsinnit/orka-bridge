@@ -876,6 +876,8 @@ async function commandReply(command: string, args?: Record<string, unknown>): Pr
     case 'setup_example': return { agent: agentSource, tests: testSource };
     case 'setup_open_help': return null;
     case 'setup_help_facts': return { appVersion: '0.1.0', buildCommit: null, os: 'windows', osVersion: '10.0.26100', bundle: scenario === 'wsBeforeStart' ? 'incomplete' : 'complete' };
+    // The toolbar's GitHub CLI choice, as native reads it from the CLI's configuration.
+    case 'setup_github_cli': return gh;
     case 'setup_check_model':
       await wait(1);
       copilotRefusal();

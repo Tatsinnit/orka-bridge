@@ -131,6 +131,16 @@ export async function checkCopilot(): Promise<{ ok: true; catalog: CopilotCatalo
   }
   return { ok: false, category: 'unknown', codes: [], message: 'The GitHub sign-in could not be checked.' };
 }
+// What GitHub CLI's own configuration says on this computer, read with no token or network. Only chooses
+// which route the setup card offers first; 'unknown' (also in the preview and on any failure) keeps Copilot first.
+export type GithubCli = 'missing' | 'signedOut' | 'signedIn' | 'unknown';
+export async function githubCli(): Promise<GithubCli> {
+  if (!isTauri()) return 'unknown';
+  try {
+    const value = await invoke<unknown>('setup_github_cli');
+    return value === 'missing' || value === 'signedOut' || value === 'signedIn' ? value : 'unknown';
+  } catch { return 'unknown'; }
+}
 export const resetModel = () => call('setup_reset_model', false, 'Bridge could not confirm the AI connection was reset.');
 export const removeModel = () => call('setup_remove_model', false, 'Bridge could not confirm sign-in removal. Try Remove sign-in again.');
 export const connectKey = (vendor: KeyVendor, key: string) => call('setup_connect_key', true, 'The AI connection could not be completed.', { vendor, key });

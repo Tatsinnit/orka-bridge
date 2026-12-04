@@ -16,6 +16,7 @@ fn main() {
         match name {
             "valid" => return print!("fixture-login\r\n"),
             "account-fail" => std::process::exit(1),
+            "account-empty" => return,
             "account-invalid" => return print!("two words\n"),
             "account-hang" => std::thread::sleep(Duration::from_secs(60)),
             "account-switch" => {

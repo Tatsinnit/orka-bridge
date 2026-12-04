@@ -19,6 +19,11 @@ pub(crate) struct Predecessor {
     pub target_manifests: Vec<String>,
 }
 impl ReleaseImage {
+    /// The guest commit this image was built from, as its reviewed manifest names it.
+    pub(crate) fn build_source_commit(&self) -> Option<String> {
+        let value: serde_json::Value = serde_json::from_slice(&self.manifest).ok()?;
+        value["buildSourceCommit"].as_str().map(str::to_owned)
+    }
     fn validate_installed(
         &self,
         image: &crate::runtime::image_install::InstalledImageSet,

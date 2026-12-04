@@ -163,7 +163,7 @@ test.each([null, 'attempted'])('a lost selection reply preserves durable intent 
   else await screen.findByText('Your workspace is ready on this computer.');
   expect(localStorage.getItem('bridge.firstTest.v1')).toBe(previous ?? 'pending');
   expect(ipc.mock.calls.filter(([command]) => command === 'setup_select_local')).toHaveLength(1);
-  expect(ipc.mock.calls.every(([command]) => ['setup_status', 'workspace_upgrade_status', 'setup_requirements', 'setup_example', 'setup_select_local', 'cluster_places', 'overview_files', 'agents_list', 'agent_creation_root'].includes(command))).toBe(true);
+  expect(ipc.mock.calls.every(([command]) => ['setup_status', 'workspace_upgrade_status', 'setup_requirements', 'setup_example', 'setup_select_local', 'setup_github_cli', 'cluster_places', 'overview_files', 'agents_list', 'agent_creation_root'].includes(command))).toBe(true);
 });
 
 test('browser preview never pretends that native persistence or integration works', async () => {
@@ -232,7 +232,7 @@ test('Continue shows real startup states and a ready session can open the owned 
   await user.click(screen.getByRole('button', { name: 'File' }));
   await user.click(within(screen.getByRole('region', { name: 'This computer' })).getByText('Details'));
   expect(screen.getByText('exact test source')).toBeTruthy();
-  expect(ipc.mock.calls.every(([name]) => ['setup_status', 'workspace_upgrade_status', 'setup_requirements', 'setup_select_local', 'setup_example', 'agent_open', 'agent_select', 'agents_list', 'agent_run_status', 'agent_chat_status', 'send_status', 'send_history', 'engine_call', 'cluster_places', 'overview_files'].includes(name))).toBe(true);
+  expect(ipc.mock.calls.every(([name]) => ['setup_status', 'workspace_upgrade_status', 'setup_requirements', 'setup_select_local', 'setup_github_cli', 'setup_example', 'agent_open', 'agent_select', 'agents_list', 'agent_run_status', 'agent_chat_status', 'send_status', 'send_history', 'engine_call', 'cluster_places', 'overview_files'].includes(name))).toBe(true);
 });
 
 test.each([
@@ -359,4 +359,24 @@ test('cluster configuration survives tab navigation without automatically using 
   expect((screen.getByRole('textbox', { name: 'ServiceAccount name' }) as HTMLInputElement).value).toBe('remembered-account');
   expect(ipc.mock.calls.filter(([c]) => c === 'cluster_use')).toHaveLength(1);
   expect(ipc.mock.calls.filter(([c]) => c === 'cluster_contexts')).toHaveLength(1);
+});
+
+test('without a usable GitHub CLI the setup AI card offers the key first, reading the CLI state once', async () => {
+  for (const localVm of ['installing', 'ready'] as const) {
+    vi.stubGlobal('isTauri', true);
+    const ipc = vi.fn((command: string) => {
+      if (command === 'workspace_upgrade_status') return noUpgrade;
+      if (command === 'setup_status') return { selected: 'localVm', localVm, model: localVm === 'ready' ? 'available' : 'locked', modelSupported: true };
+      if (command === 'setup_requirements') return null;
+      if (command === 'setup_github_cli') return 'missing';
+      throw { kind: 'unavailable' };
+    });
+    mockIPC(ipc); render(<App />); await openLocalSetup();
+    const key = await screen.findByRole('radio', { name: /^Your own API key/ }) as HTMLInputElement;
+    await waitFor(() => expect(key.checked).toBe(true));
+    expect(screen.getByText(/GitHub Copilot isn't offered first because GitHub CLI isn't installed on this computer/)).toBeTruthy();
+    expect(ipc.mock.calls.filter(([command]) => command === 'setup_github_cli')).toEqual([['setup_github_cli', {}]]);
+    expect(ipc.mock.calls.some(([command]) => ['setup_check_model', 'setup_connect_model', 'setup_connect_key'].includes(command))).toBe(false);
+    cleanup(); clearMocks(); vi.unstubAllGlobals();
+  }
 });

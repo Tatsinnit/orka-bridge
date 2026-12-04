@@ -358,3 +358,75 @@ async fn unsupported_host_does_not_capture_an_ambient_account() {
         CaptureError::Unavailable
     );
 }
+
+#[tokio::test]
+async fn cli_state_reads_only_the_configured_login() {
+    for (mode, expected) in [
+        ("valid", GithubCliState::SignedIn),
+        ("account-empty", GithubCliState::SignedOut),
+        ("account-fail", GithubCliState::SignedOut),
+        ("account-invalid", GithubCliState::Unknown),
+    ] {
+        let (_dir, exe) = executable(mode);
+        assert_eq!(cli_state(&exe, ACCOUNT_TIMEOUT).await, expected, "{mode}");
+        // The fixture asserts it was asked only for the account; the token was never read.
+        assert!(exe.with_extension("account-pid").exists(), "{mode}");
+        assert!(!exe.with_extension("pid").exists(), "{mode}");
+    }
+}
+
+#[tokio::test]
+async fn cli_state_is_missing_without_the_executable_and_unknown_when_slow() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        cli_state(&dir.path().join("not-a-command"), ACCOUNT_TIMEOUT).await,
+        GithubCliState::Missing
+    );
+    let (_dir, exe) = executable("account-hang");
+    let state = tokio::time::timeout(
+        Duration::from_secs(5),
+        cli_state(&exe, Duration::from_millis(200)),
+    )
+    .await
+    .expect("CLI state outlived its deadline");
+    assert_eq!(state, GithubCliState::Unknown);
+}
+
+#[tokio::test]
+async fn cli_state_chooses_the_route_only_when_the_image_accepts_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("not-a-command");
+    // An image that accepts keys: without a usable CLI, setup offers the key first.
+    assert_eq!(
+        key_route(true, cli_state(&missing, ACCOUNT_TIMEOUT)).await,
+        GithubCliState::Missing
+    );
+    let (_dir, exe) = executable("account-empty");
+    assert_eq!(
+        key_route(true, cli_state(&exe, ACCOUNT_TIMEOUT)).await,
+        GithubCliState::SignedOut
+    );
+    // One that refuses keys: Copilot stays first, and GitHub CLI is never asked.
+    assert_eq!(
+        key_route(false, cli_state(&missing, ACCOUNT_TIMEOUT)).await,
+        GithubCliState::Unknown
+    );
+    let (_dir, exe) = executable("account-empty");
+    assert_eq!(
+        key_route(false, cli_state(&exe, ACCOUNT_TIMEOUT)).await,
+        GithubCliState::Unknown
+    );
+    assert!(!exe.with_extension("account-pid").exists());
+}
+
+#[test]
+fn cli_state_serializes_as_the_renderer_reads_it() {
+    for (state, text) in [
+        (GithubCliState::Missing, "\"missing\""),
+        (GithubCliState::SignedOut, "\"signedOut\""),
+        (GithubCliState::SignedIn, "\"signedIn\""),
+        (GithubCliState::Unknown, "\"unknown\""),
+    ] {
+        assert_eq!(serde_json::to_string(&state).unwrap(), text);
+    }
+}
