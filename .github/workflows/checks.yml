@@ -156,6 +156,12 @@ jobs:
             ${{ matrix.rust-cache }}-shared-v2-
             ${{ matrix.rust-cache-legacy || matrix.rust-cache }}-shared-v2-
             ${{ matrix.rust-cache-restore || matrix.rust-cache }}-shared-v2-
+      # A Cargo/package version change misses the exact cache key and restores
+      # older target output. Tauri leaves versioned installers and bundles in
+      # place, which can both exhaust the runner and make "one installer" fail.
+      - name: Remove stale Tauri bundles after cache fallback
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: rm -rf src-tauri/target/debug/bundle src-tauri/target/release/bundle
       - run: npm ci
       - run: npm run build
       - name: Clean Intel Mac shell resource check
