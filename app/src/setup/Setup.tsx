@@ -23,7 +23,7 @@ import './welcome.css';
 import type { RunSnapshot } from '../designer/run-api';
 import FirstPass from './FirstPass';
 import JobRun from './JobRun';
-import { workspaceRecovery } from './recovery-info';
+import { freshCanHelp, workspaceRecovery } from './recovery-info';
 import SetUpLater from '../firstrun/SetUpLater';
 import FreshWorkspace from './FreshWorkspace';
 import { type FreshShown, freshDetails, freshKey, startFresh } from './fresh';
@@ -459,8 +459,8 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   const freshUnfinished = freshStatus?.state === 'interrupted' || freshStatus?.state === 'conflict';
   // Offered beside a failure the ordinary recovery can't get past: different cluster files, or the same failure after a retry.
   const failure = status?.localVm === 'failed' && !status.preflightFailure ? status.workspaceFailure : undefined;
-  const freshOffered = !!failure && !['stopUnconfirmed', 'forcedStop', 'network', 'engineMissing'].includes(failure.cause) && !['download', 'requirements', 'stop'].includes(failure.operation)
-    && (['workspaceVersionUnsupported', 'workspaceUpdateRequired'].includes(failure.cause) || retriedFailure === failureKey(status)) && !freshBlocked;
+  // Only where replacing the workspace can address the cause (recovery-info.ts's catalogue says which).
+  const freshOffered = !!failure && freshCanHelp(failure, retriedFailure === failureKey(status)) && !freshBlocked;
   function askFresh() {
     if (changing || !status || status.selected !== 'localVm' || freshBlocked) return;
     setFreshAsk(true); setFreshDismissed(undefined); setPanel('local');

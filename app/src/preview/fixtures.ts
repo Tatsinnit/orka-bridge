@@ -10,6 +10,11 @@ export const workspaceFailures = {
     workspaceFailure: { operation: 'start', cause: 'guestConnection', codes: [] },
     localVmError: 'Starting the local VM failed: Runtime operation failed: Protocol(ConnectionReset)',
   },
+  // Starting failed before any stage began, with an OS error Bridge has no cause for (a missing folder).
+  wsBeforeStart: {
+    workspaceFailure: { operation: 'begin', cause: 'unknown', codes: [3] },
+    localVmError: 'Starting the local VM failed: The system cannot find the path specified. (os error 3)',
+  },
   wsForced: {
     workspaceFailure: { operation: 'stop', cause: 'forcedStop', codes: [] },
     localVmError: 'Starting the local VM failed: Runtime operation failed: ShutdownForced',

@@ -5,6 +5,7 @@ import { StatusPill } from '../components/DesignSystem';
 import { Disclosure } from '../components/Disclosure';
 import { type AgentEntry, creationRoot, listDocuments } from '../designer/documents-api';
 import { infraProgress, workspaceExited, workspaceView } from './progress';
+import { readHelpFacts } from './help-facts';
 import { helpDetails, workspaceRecovery } from './recovery-info';
 import { preflightRecovery } from './preflight-state';
 import type { SetupStatus } from './state';
@@ -64,6 +65,7 @@ export default function Workspace({ status, busy, stopping, starting, error, act
   const stopFailed = failed && status.workspaceFailure?.operation === 'stop';
   const forcedStop = stopFailed && status.workspaceFailure?.cause === 'forcedStop';
   const recovery = status.preflightFailure ? preflightRecovery(status.preflightFailure) : workspaceRecovery(status.workspaceFailure);
+  const freshFirst = failed && !error && !stopFailed && !!onFresh && freshOffered && !!recovery.retryBlocked && !recovery.topic;
   useEffect(() => {
     helpGeneration.current += 1;
     setHelpError(false); setNotice('');
@@ -75,7 +77,7 @@ export default function Workspace({ status, busy, stopping, starting, error, act
   }
   async function copy() {
     const info = status.preflightFailure ? { ...recovery, category: status.preflightFailure } : recovery;
-    try { await navigator.clipboard.writeText(helpDetails(info, status.workspaceFailure?.codes, helpLines)); setNotice('Details copied. Private diagnostic text is not included.'); }
+    try { await navigator.clipboard.writeText(helpDetails(info, status.workspaceFailure?.codes, helpLines, await readHelpFacts())); setNotice('Details copied. Private diagnostic text is not included.'); }
     catch { setNotice("Couldn't copy. Open Show details to read the error."); }
   }
   // Starting shows the same bar, elapsed time and phases as first setup, and Cancel pauses it.
@@ -114,9 +116,12 @@ export default function Workspace({ status, busy, stopping, starting, error, act
       {stopFailed && ordinaryRecovery && <><Button type="button" kind="secondary" disabled title={recovery.action}>Restart workspace</Button>
         <Button type="button" kind="quiet" onClick={() => { void copy(); }}>Copy details for help</Button></>}</div>}
     {!statusCallout && actionLine}
-    {ordinaryRecovery && (failed || stopped) && !stopFailed && <div className="workspace-step-actions"><Button type="button" kind="primary" size={stopped ? 'large' : 'default'} disabled={busy || !!error || failed && recovery.retryBlocked} title={failed && recovery.retryBlocked ? recovery.action : undefined} onClick={onStart}>Restart workspace</Button>
+    {ordinaryRecovery && (failed || stopped) && !stopFailed && <div className="workspace-step-actions">
+      {/* One primary: where a restart can't fix the cause (different cluster files), the fresh workspace is the way on. */}
+      {freshFirst && <Button type="button" kind="primary" disabled={busy} onClick={onFresh}>Start a fresh workspace</Button>}
+      <Button type="button" kind={freshFirst ? 'secondary' : 'primary'} size={stopped ? 'large' : 'default'} disabled={busy || !!error || failed && recovery.retryBlocked} title={failed && recovery.retryBlocked ? recovery.action : undefined} onClick={onStart}>Restart workspace</Button>
       {failed && recovery.topic && <Button type="button" kind="secondary" onClick={() => { void help(); }}>Show me how</Button>}
-      {failed && !error && onFresh && freshOffered && <Button type="button" kind="secondary" disabled={busy} onClick={onFresh}>Start a fresh workspace</Button>}
+      {failed && !error && onFresh && freshOffered && !freshFirst && <Button type="button" kind="secondary" disabled={busy} onClick={onFresh}>Start a fresh workspace</Button>}
       {failed && !error && <Button type="button" kind="secondary" onClick={() => { void copy(); }}>Copy details for help</Button>}
       {failed && !error && onCluster && <Button type="button" kind="quiet" disabled={busy} onClick={onCluster}>Use a cluster you already have instead</Button>}</div>}
     {failed && helpError && <p role="alert">Couldn't open help. Open Show details to read the error.</p>}

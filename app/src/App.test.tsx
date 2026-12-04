@@ -309,7 +309,7 @@ test.each([
   ['installing', 'localVm', 'Getting your workspace ready, step 2 of 4', 'Setting up, step 2 of 4'],
   ['starting', 'localVm', 'Getting your workspace ready, step 2 of 4', 'Setting up, step 2 of 4'],
   ['ready', 'localVm', 'AI not connected', 'AI not connected'],
-  ['failed', 'localVm', "Your workspace didn't start. Your agents are safe.", 'Setup failed'],
+  ['failed', 'localVm', "Your workspace didn't start. Bridge couldn't tell why.", 'Setup failed'],
   ['closed', 'localVm', 'Workspace stopped', 'Workspace stopped'],
   ['notIntegrated', null, 'Not available on this build', 'Not available on this build'],
   // An earlier choice of this computer chooses nothing on a build that can't run it.
@@ -348,7 +348,7 @@ test('setup refreshes while another page is open', async () => {
   localVm = 'failed';
   expect(await within(screen.getByRole('navigation')).findByText('Setup failed', {}, { timeout: 2000 })).toBeTruthy();
   const footer = within(screen.getByRole('contentinfo'));
-  expect(footer.getByText("Your workspace didn't start. Your agents are safe.")).toBeTruthy();
+  expect(footer.getByText("Your workspace didn't start. Bridge couldn't tell why.")).toBeTruthy();
   expect(footer.queryByText('Setup failed')).toBeNull();
   expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
 });

@@ -27,6 +27,9 @@ pub enum PreflightFailure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WorkspaceOperation {
+    /// Before any stage has begun: admission, the bundled engine check and reopening saved
+    /// state. A failure here never claims a later stage it did not reach.
+    Begin,
     Requirements,
     Download,
     Verify,
@@ -101,8 +104,9 @@ impl WorkspaceFailure {
             RuntimeError::Infrastructure(_) => (O::Services, C::Services, None),
             RuntimeError::StopUnconfirmed(_) => (O::Stop, C::StopUnconfirmed, None),
             RuntimeError::ShutdownForced => (O::Stop, C::ForcedStop, None),
+            // The engine check runs before any stage has begun: it claims none.
             RuntimeError::EngineIncomplete(error) => (
-                O::Verify,
+                O::Begin,
                 C::EngineMissing,
                 error
                     .as_ref()
@@ -114,6 +118,8 @@ impl WorkspaceFailure {
                 match error.kind() {
                     std::io::ErrorKind::PermissionDenied => C::Permission,
                     std::io::ErrorKind::StorageFull => C::NoSpace,
+                    // A missing or incomplete bundled engine is EngineIncomplete above, not an Io
+                    // error; anything else Bridge can't name stays Unknown (no fresh workspace).
                     _ => C::Unknown,
                 },
                 error
@@ -124,8 +130,14 @@ impl WorkspaceFailure {
             RuntimeError::RetainedState => (operation, C::Preparation, None),
             RuntimeError::Protocol(_) => (operation, C::GuestConnection, None),
             RuntimeError::Unavailable | RuntimeError::Closed => (operation, C::Unknown, None),
+            // Checking the workspace's image is checking its cluster files, even before the
+            // verify progress has been published.
             RuntimeError::Image(error) => (
-                operation,
+                if operation == O::Begin {
+                    O::Verify
+                } else {
+                    operation
+                },
                 match error {
                     ImageError::Invalid(_)
                     | ImageError::Unsupported
@@ -308,6 +320,157 @@ mod workspace_failure_tests {
         let f = WorkspaceFailure::from_error(&error, op);
         (f.operation, f.cause, f.codes)
     }
+    /// Every native cause and operation, by exhaustive matches with no wildcard: a new variant
+    /// fails to compile here until it has the next index and a place in the list below, and
+    /// then fails the test until recovery-info.ts has its copy.
+    fn cause_index(cause: C) -> usize {
+        match cause {
+            C::Permission => 0,
+            C::NoSpace => 1,
+            C::Integrity => 2,
+            C::WorkspaceUpdateRequired => 3,
+            C::WorkspaceVersionUnsupported => 4,
+            C::InUse => 5,
+            C::Network => 6,
+            C::Preparation => 7,
+            C::GuestConnection => 8,
+            C::Services => 9,
+            C::StopUnconfirmed => 10,
+            C::ForcedStop => 11,
+            C::Exited => 12,
+            C::EngineMissing => 13,
+            C::Unknown => 14,
+        }
+    }
+    const CAUSES: [C; 15] = [
+        C::Permission,
+        C::NoSpace,
+        C::Integrity,
+        C::WorkspaceUpdateRequired,
+        C::WorkspaceVersionUnsupported,
+        C::InUse,
+        C::Network,
+        C::Preparation,
+        C::GuestConnection,
+        C::Services,
+        C::StopUnconfirmed,
+        C::ForcedStop,
+        C::Exited,
+        C::EngineMissing,
+        C::Unknown,
+    ];
+    fn operation_index(operation: O) -> usize {
+        match operation {
+            O::Begin => 0,
+            O::Requirements => 1,
+            O::Download => 2,
+            O::Verify => 3,
+            O::Prepare => 4,
+            O::Start => 5,
+            O::Services => 6,
+            O::Stop => 7,
+            O::Serve => 8,
+        }
+    }
+    const OPERATIONS: [O; 9] = [
+        O::Begin,
+        O::Requirements,
+        O::Download,
+        O::Verify,
+        O::Prepare,
+        O::Start,
+        O::Services,
+        O::Stop,
+        O::Serve,
+    ];
+    fn renderer_names(source: &str, list: &str) -> Vec<String> {
+        let prefix = format!("export const {list} = [");
+        let line = source
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("recovery-info.ts must declare {list} on one line"));
+        line[prefix.len()..line.find(']').unwrap()]
+            .split(',')
+            .map(|name| name.trim().trim_matches('\'').to_owned())
+            .collect()
+    }
+    fn name<T: Serialize>(value: T) -> String {
+        serde_json::to_value(value)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+    #[test]
+    fn every_native_cause_and_operation_has_renderer_copy() {
+        let source = include_str!("../../../src/setup/recovery-info.ts").replace("\r\n", "\n");
+        let causes = renderer_names(&source, "causes");
+        let operations = renderer_names(&source, "operations");
+        assert_eq!(causes.len(), CAUSES.len(), "renderer causes match native");
+        assert_eq!(
+            operations.len(),
+            OPERATIONS.len(),
+            "renderer operations match native"
+        );
+        for (index, cause) in CAUSES.into_iter().enumerate() {
+            assert_eq!(cause_index(cause), index);
+            let key = name(cause);
+            assert!(
+                causes.contains(&key),
+                "{key}: missing from the renderer's causes"
+            );
+            assert!(
+                source.contains(&format!("\n  {key}: ")),
+                "{key}: missing from the renderer's cause catalogue"
+            );
+        }
+        for (index, operation) in OPERATIONS.into_iter().enumerate() {
+            assert_eq!(operation_index(operation), index);
+            let key = name(operation);
+            assert!(
+                operations.contains(&key),
+                "{key}: missing from the renderer's operations"
+            );
+            assert!(
+                source.contains(&format!("{key}: '")),
+                "{key}: missing a stage label"
+            );
+        }
+    }
+    #[test]
+    fn a_failure_before_any_stage_claims_none_except_for_typed_origins() {
+        let missing = || Error::from_raw_os_error(if cfg!(windows) { 3 } else { 2 });
+        let (operation, cause, codes) = classify(RuntimeError::Io(missing()), O::Begin);
+        assert_eq!((operation, cause), (O::Begin, C::Unknown));
+        assert_eq!(codes.len(), 1, "the OS code is kept for Copy details");
+        assert_eq!(
+            classify(RuntimeError::Busy, O::Begin),
+            (O::Begin, C::InUse, vec![])
+        );
+        // Checking the installed image is checking its cluster files.
+        assert_eq!(
+            classify(
+                RuntimeError::Image(ImageError::WorkspaceUpdateRequired),
+                O::Begin
+            ),
+            (O::Verify, C::WorkspaceUpdateRequired, vec![])
+        );
+        assert_eq!(
+            classify(RuntimeError::Image(ImageError::Network("x")), O::Begin),
+            (O::Download, C::Network, vec![])
+        );
+        assert_eq!(
+            classify(
+                RuntimeError::Preflight(PreflightFailure::InsufficientMemory),
+                O::Begin
+            ),
+            (O::Requirements, C::Unknown, vec![])
+        );
+        assert_eq!(
+            serde_json::to_value(WorkspaceFailure::new(O::Begin, C::Unknown, [3])).unwrap(),
+            serde_json::json!({"operation": "begin", "cause": "unknown", "codes": [3]})
+        );
+    }
     #[test]
     fn confirmed_forced_stop_is_not_classified_as_an_unobserved_writer() {
         assert_eq!(
@@ -403,11 +566,11 @@ mod workspace_failure_tests {
                 RuntimeError::EngineIncomplete(Some(Error::from_raw_os_error(3))),
                 O::Start
             ),
-            (O::Verify, C::EngineMissing, vec![3])
+            (O::Begin, C::EngineMissing, vec![3])
         );
         assert_eq!(
             classify(RuntimeError::EngineIncomplete(None), O::Start),
-            (O::Verify, C::EngineMissing, vec![])
+            (O::Begin, C::EngineMissing, vec![])
         );
         let detail = RuntimeError::EngineIncomplete(Some(Error::from_raw_os_error(2))).to_string();
         assert!(detail.starts_with("The VM engine beside Bridge is missing or incomplete: "));

@@ -878,6 +878,8 @@ fn main() {
                     state.status()
                 }
                 "setup_example" => json!({"agent":original, "tests":tests}),
+                // Finite facts in the native shape; the fixture has no bundled engine to check.
+                "setup_help_facts" => serde_json::to_value(bridge_engine::setup::help::help_facts(None)).unwrap(),
                 // Sizing is synthetic, distinct from transfer progress above. The renderer
                 // must show decimal GB without treating materialized image bytes as a download.
                 "setup_requirements" => json!({"memoryBytes":4294967296_u64, "stateDiskBytes":21474836480_u64, "downloadBytes":2800000000_u64, "setupDiskBytes":null, "freeDiskBytes":null, "readySeconds":null}),

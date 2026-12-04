@@ -117,3 +117,92 @@ mod tests {
         }
     }
 }
+
+/// Finite facts for Copy details for help: this build, this computer's system and whether
+/// the engine bundled with the app is all there. No paths, user names, tokens or file contents.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelpFacts {
+    pub app_version: &'static str,
+    /// The first 12 hex digits of the commit a CI build came from; local builds record none.
+    pub build_commit: Option<&'static str>,
+    pub os: HelpOs,
+    /// The product version, such as 10.0.26100 or 15.3; None when it couldn't be read.
+    pub os_version: Option<String>,
+    pub bundle: BundledFiles,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HelpOs {
+    Windows,
+    Macos,
+    Other,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BundledFiles {
+    Complete,
+    Incomplete,
+    /// This build has no bundled engine to check, or its resource folder is unknown.
+    NotChecked,
+}
+/// Only a full 40-digit lowercase hex commit is recorded, shortened to 12.
+fn short_commit(value: Option<&'static str>) -> Option<&'static str> {
+    value
+        .filter(|commit| {
+            commit.len() == 40
+                && commit
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+        .map(|commit| &commit[..12])
+}
+pub fn help_facts(resources: Option<&std::path::Path>) -> HelpFacts {
+    HelpFacts {
+        app_version: env!("CARGO_PKG_VERSION"),
+        build_commit: short_commit(option_env!("GITHUB_SHA")),
+        os: if cfg!(windows) {
+            HelpOs::Windows
+        } else if cfg!(target_os = "macos") {
+            HelpOs::Macos
+        } else {
+            HelpOs::Other
+        },
+        os_version: crate::local_vm::native::host_version(),
+        bundle: match crate::local_vm::native::bundled_files_complete(resources) {
+            Some(true) => BundledFiles::Complete,
+            Some(false) => BundledFiles::Incomplete,
+            None => BundledFiles::NotChecked,
+        },
+    }
+}
+#[cfg(test)]
+mod help_facts_tests {
+    use super::*;
+    #[test]
+    fn only_a_full_hex_commit_is_recorded_and_shortened() {
+        let full = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(short_commit(Some(full)), Some("0123456789ab"));
+        for value in [
+            None,
+            Some(""),
+            Some("0123456789ab"),
+            Some("ZZ23456789abcdef0123456789abcdef01234567"),
+        ] {
+            assert_eq!(short_commit(value), None);
+        }
+    }
+    #[test]
+    fn facts_serialize_as_the_renderer_validates_them() {
+        let value = serde_json::to_value(help_facts(None)).unwrap();
+        let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["appVersion", "buildCommit", "bundle", "os", "osVersion"]
+        );
+        assert_eq!(value["appVersion"], env!("CARGO_PKG_VERSION"));
+        // With no resource folder nothing can be checked, on every platform.
+        assert_eq!(value["bundle"], "notChecked");
+    }
+}

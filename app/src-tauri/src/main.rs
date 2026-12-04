@@ -149,6 +149,18 @@ async fn setup_open_help(topic: bridge_engine::setup::help::HelpTopic) -> Result
         .await
         .map_err(|_| "Could not open setup help.")?
 }
+/// Finite build and system facts for Copy details for help; the renderer supplies nothing.
+#[tauri::command]
+async fn setup_help_facts<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+) -> Result<bridge_engine::setup::help::HelpFacts, &'static str> {
+    let resources = app.path().resource_dir().ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        bridge_engine::setup::help::help_facts(resources.as_deref())
+    })
+    .await
+    .map_err(|_| "Help details could not be read.")
+}
 #[tauri::command]
 async fn setup_example(
     prepare: Option<bool>,

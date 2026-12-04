@@ -212,8 +212,11 @@ test('a workspace with different cluster files offers a fresh workspace beside O
   expect(within(card).getByText('Open the matching Bridge version.', { selector: 'p' })).toBeTruthy();
   expect(within(card).getByText('Or start a fresh workspace on this computer. Your agent files are kept.')).toBeTruthy();
   const offer = within(card).getByRole('button', { name: 'Start a fresh workspace' });
-  expect(offer.classList.contains('button-secondary')).toBe(true);
-  expect((within(card).getByRole('button', { name: 'Restart workspace' }) as HTMLButtonElement).disabled).toBe(true);
+  // Restart can't fix different cluster files, so the fresh workspace is the one primary action.
+  expect(offer.classList.contains('button-primary')).toBe(true);
+  const restart = within(card).getByRole('button', { name: 'Restart workspace' }) as HTMLButtonElement;
+  expect(restart.disabled).toBe(true);
+  expect(restart.classList.contains('button-secondary')).toBe(true);
   await user.click(offer);
   expect(await screen.findByRole('region', { name: 'Start a fresh workspace?' })).toBeTruthy();
 });
@@ -236,7 +239,7 @@ test('an ordinary start failure offers a fresh workspace only after the same fai
 });
 
 test('a missing or incomplete VM engine never offers a fresh workspace, even after the same failure follows a retry', async () => {
-  const failed: SetupStatus = { selected: 'localVm', localVm: 'failed', model: 'locked', localVmError: 'Starting the local VM failed: The VM engine beside Bridge is missing or incomplete: The system cannot find the path specified. (os error 3)', workspaceFailure: { operation: 'verify', cause: 'engineMissing', codes: [3] }, workspaceFreshPlan: { image: { kind: 'cached' } } };
+  const failed: SetupStatus = { selected: 'localVm', localVm: 'failed', model: 'locked', localVmError: 'Starting the local VM failed: The VM engine beside Bridge is missing or incomplete: The system cannot find the path specified. (os error 3)', workspaceFailure: { operation: 'begin', cause: 'engineMissing', codes: [3] }, workspaceFreshPlan: { image: { kind: 'cached' } } };
   status = failed;
   const user = userEvent.setup();
   render(<App />);
@@ -249,6 +252,31 @@ test('a missing or incomplete VM engine never offers a fresh workspace, even aft
   expect(within(card).queryByRole('button', { name: /fresh workspace/i })).toBeNull();
   expect(within(card).queryByText(/start a fresh workspace/i)).toBeNull();
   expect(calls('workspace_fresh_start')).toHaveLength(0);
+});
+
+// A fresh workspace can't help a cause Bridge can't name, nor one before any stage began (a folder missing beside the
+// app): it isn't offered even after the same failure follows a retry. Try again and Copy details stay.
+test.each([
+  [{ operation: 'begin', cause: 'unknown', codes: [3] }, 'Getting ready to start'],
+  [{ operation: 'start', cause: 'unknown', codes: [] }, 'Starting the workspace'],
+  [{ operation: 'start', cause: 'permission', codes: [5] }, 'Starting the workspace'],
+  [{ operation: 'prepare', cause: 'noSpace', codes: [112] }, 'Preparing the workspace'],
+] as const)('a repeated %o failure never offers a fresh workspace', async (failure, stage) => {
+  const failed: SetupStatus = { selected: 'localVm', localVm: 'failed', model: 'locked', localVmError: 'Starting the local VM failed: The system cannot find the path specified. (os error 3)', workspaceFailure: { ...failure, codes: [...failure.codes] } };
+  status = failed;
+  const user = userEvent.setup();
+  render(<App />);
+  await openLocalSetup(user);
+  const card = await screen.findByRole('region', { name: 'Workspace' });
+  await user.click(within(card).getByRole('button', { name: 'Restart workspace' }));
+  await observe(failed);
+  await waitFor(() => expect(within(card).getByText(`Stage: ${stage}`)).toBeTruthy());
+  expect(within(card).queryByRole('button', { name: 'Start a fresh workspace' })).toBeNull();
+  expect(card.textContent).not.toContain('start a fresh workspace');
+  expect(within(card).getByRole('button', { name: 'Copy details for help' })).toBeTruthy();
+  // The raw OS error is only under details, never the headline or the body.
+  expect(within(card).getByRole('heading', { level: 2 }).textContent).not.toContain('os error');
+  expect(card.querySelector('.alert')?.textContent).not.toContain('os error');
 });
 
 test('Manage keeps a quiet Start a fresh workspace in the workspace details, and reports space left to reclaim', async () => {

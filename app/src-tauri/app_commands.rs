@@ -13,6 +13,7 @@ macro_rules! with_app_commands {
             setup_requirements,
             setup_preflight,
             setup_open_help,
+            setup_help_facts,
             setup_example,
             setup_connect_model,
             setup_check_model,

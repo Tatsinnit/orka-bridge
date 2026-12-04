@@ -29,6 +29,7 @@ export const scenarios = {
   checkAtStart: 'Computer checks run when the workspace starts',
   wsStopped: 'Workspace stopped',
   wsCouldntStart: "Workspace couldn't start",
+  wsBeforeStart: "Workspace couldn't start before setup began",
   wsForced: 'Workspace forcibly stopped',
   wsExited: 'Workspace stopped unexpectedly',
   wsUpdate: 'Workspace update needed',
@@ -691,7 +692,7 @@ async function scenarioReply(command: string, args?: Record<string, unknown>): P
       break;
     case 'setup_select_local':
       // Restart after a stop or a failed start reopens the installed workspace.
-      if (scenario !== 'wsStopped' && scenario !== 'wsCouldntStart' && scenario !== 'wsExited') break;
+      if (scenario !== 'wsStopped' && scenario !== 'wsCouldntStart' && scenario !== 'wsBeforeStart' && scenario !== 'wsExited') break;
       await wait(0.3);
       failed = null; stopped = null; startedAt = now(); reopened = true;
       return status();
@@ -868,6 +869,7 @@ async function commandReply(command: string, args?: Record<string, unknown>): Pr
     case 'setup_change_local': await wait(1); selected = null; stopped = null; startedAt = null; modelConnected = false; return status();
     case 'setup_example': return { agent: agentSource, tests: testSource };
     case 'setup_open_help': return null;
+    case 'setup_help_facts': return { appVersion: '0.1.0', buildCommit: null, os: 'windows', osVersion: '10.0.26100', bundle: scenario === 'wsBeforeStart' ? 'incomplete' : 'complete' };
     case 'setup_check_model':
       await wait(1);
       copilotRefusal();

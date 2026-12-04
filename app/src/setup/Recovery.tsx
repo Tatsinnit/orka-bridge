@@ -2,6 +2,7 @@ import { Disclosure } from '../components/Disclosure';
 import { Button } from '../components/Button';
 import { useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { readHelpFacts } from './help-facts';
 import { helpDetails, workspaceRecovery, type WorkspaceFailure } from './recovery-info';
 import { preflightRecovery, type PreflightFailure } from './preflight-state';
 import SetUpLater from '../firstrun/SetUpLater';
@@ -13,6 +14,7 @@ export default function Recovery({ detail, preflightFailure, failure, disabled, 
   const [quitting, setQuitting] = useState(false);
   const info = preflightFailure ? { ...preflightRecovery(preflightFailure), category: preflightFailure } : workspaceRecovery(failure);
   const forcedStop = info.category === 'forcedStop';
+  const freshFirst = !!onFresh && !!info.retryBlocked && !info.topic;
   async function quit() {
     setQuitting(true); setNotice('');
     try { await invoke('quit_bridge'); }
@@ -23,7 +25,7 @@ export default function Recovery({ detail, preflightFailure, failure, disabled, 
     catch { setNotice("Couldn't open help. Open Show details and ask for help with this error."); }
   }
   async function copy() {
-    try { await navigator.clipboard.writeText(helpDetails(info, failure?.codes, helpLines)); setNotice('Details copied. Private diagnostic text is not included.'); }
+    try { await navigator.clipboard.writeText(helpDetails(info, failure?.codes, helpLines, await readHelpFacts())); setNotice('Details copied. Private diagnostic text is not included.'); }
     catch { setNotice("Couldn't copy. Open Show details to read the error."); }
   }
   return <div className="workspace-failure" role="alert">
@@ -31,11 +33,13 @@ export default function Recovery({ detail, preflightFailure, failure, disabled, 
     {info.action && <p>{info.action}</p>}{(preflightFailure || info.preservation) && <p>{preflightFailure ? 'This check made no changes.' : info.preservation}</p>}
     {onFresh && <p>{info.retryBlocked ? 'Or start a fresh workspace on this computer. Your agent files are kept.' : 'If it keeps failing, start a fresh workspace on this computer. Your agent files are kept.'}</p>}
     <div className="workspace-step-actions">
+      {/* One primary: the action that can fix this cause. Where Try again can't (different cluster files), that is the fresh workspace. */}
+      {freshFirst && <Button type="button" kind="primary" disabled={disabled} onClick={onFresh}>Start a fresh workspace</Button>}
       {forcedStop && <Button type="button" kind="primary" disabled={disabled || quitting} onClick={() => { void quit(); }}>{quitting ? 'Quitting Bridge…' : 'Quit Bridge'}</Button>}
       {info.topic && <Button type="button" kind={forcedStop ? 'secondary' : 'primary'} onClick={() => { void help(); }}>Show me how</Button>}
-      {!forcedStop && <Button type="button" kind={info.topic ? 'secondary' : 'primary'} disabled={disabled || info.retryBlocked}
+      {!forcedStop && <Button type="button" kind={info.topic || freshFirst ? 'secondary' : 'primary'} disabled={disabled || info.retryBlocked}
         title={info.retryBlocked ? info.category === 'stopUnconfirmed' ? 'Quit Bridge and reopen it before trying again' : info.action : undefined} onClick={onRetry}>Try again</Button>}
-      {onFresh && <Button type="button" kind="secondary" disabled={disabled} onClick={onFresh}>Start a fresh workspace</Button>}
+      {onFresh && !freshFirst && <Button type="button" kind="secondary" disabled={disabled} onClick={onFresh}>Start a fresh workspace</Button>}
       <Button type="button" kind="secondary" onClick={() => { void copy(); }}>Copy details for help</Button>
     </div>
     <Disclosure label={expanded ? 'Hide details' : 'Show details'} open={expanded} controls="workspace-failure-details" onOpenChange={setExpanded}>

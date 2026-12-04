@@ -380,6 +380,51 @@ fn verified_engine(
             error => error,
         })
 }
+/// This computer's OS product version for Copy details for help, as the image policy reads it.
+pub(crate) fn host_version() -> Option<String> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let target = crate::runtime::image_types::ImageTarget::WindowsAmd64;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let target = crate::runtime::image_types::ImageTarget::MacosArm64;
+    #[cfg(any(
+        all(windows, target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    return image::native_host_target(target)
+        .ok()
+        .map(|host| host.host_version);
+    #[cfg(not(any(
+        all(windows, target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )))]
+    None
+}
+/// Whether the engine bundled beside the app is complete, for Copy details for help. On
+/// Windows this is the same check a start makes (`verified_engine`), so it agrees with the
+/// EngineMissing cause; on a Mac, the VM helper. None where this build bundles no engine or
+/// the check failed for another reason, such as denied access.
+pub(crate) fn bundled_files_complete(resources: Option<&Path>) -> Option<bool> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    return engine_complete(resources?.join("native/qemu"), &runtime_manifest_pin());
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    return Some(crate::runtime::apple_input::helper_path(resources?).is_ok());
+    #[cfg(not(any(
+        all(windows, target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )))]
+    {
+        let _ = resources;
+        None
+    }
+}
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn engine_complete(root: PathBuf, pin: &FilePin) -> Option<bool> {
+    match verified_engine(root, pin) {
+        Ok(_) => Some(true),
+        Err(RuntimeError::EngineIncomplete(_)) => Some(false),
+        Err(_) => None,
+    }
+}
 fn reopen(
     root: &Path,
     source: &mut image::ImageSource,

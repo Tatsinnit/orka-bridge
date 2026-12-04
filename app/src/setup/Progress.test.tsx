@@ -262,7 +262,7 @@ test('an established Designer stays editable when a running workspace later fail
   await screen.findByRole('heading', { name: 'web-reader', level: 1 });
   await user.click(screen.getByRole('button', { name: 'File' }));
   const editor = screen.getByRole('textbox', { name: 'Agent file' }); fail();
-  await within(screen.getByRole('contentinfo')).findByText("Your workspace didn't start. Your agents are safe.", {}, { timeout: 2000 });
+  await within(screen.getByRole('contentinfo')).findByText("Your workspace didn't start. Bridge couldn't tell why.", {}, { timeout: 2000 });
   expect(screen.getByRole('textbox', { name: 'Agent file' })).toBe(editor);
   expect((editor as HTMLTextAreaElement).readOnly).toBe(false);
   expect(ipc.mock.calls.filter(([c]) => c === 'agent_open')).toHaveLength(1);
@@ -271,7 +271,7 @@ test('an established Designer stays editable when a running workspace later fail
 test('failure is one plain red step, native details stay behind disclosure', async () => {
   native('failed'); const user = userEvent.setup(); render(<App />); await openLocalSetup();
   const alert = await screen.findByRole('alert');
-  expect(alert.textContent).toContain("Your workspace didn't start. Your agents are safe.");
+  expect(alert.textContent).toContain("Your workspace didn't start. Bridge couldn't tell why.");
   expect(alert.closest('li')?.classList.contains('step-failed')).toBe(true);
   expect(screen.queryByText('PRIVATE_NATIVE_DETAIL')).toBeNull();
   await user.click(screen.getByRole('button', { name: 'Show details' }));
@@ -351,7 +351,7 @@ test('the AI step resets after a connected workspace leaves ready', async () => 
   const { fail } = native('ready'); const user = userEvent.setup(); render(<App />); await openLocalSetup();
   await user.click(await screen.findByRole('button', { name: 'Connect the AI' }));
   await screen.findByText('Connected', { selector: '.steps-head .pill' }); fail();
-  await within(screen.getByRole('contentinfo')).findByText("Your workspace didn't start. Your agents are safe.", {}, { timeout: 2000 });
+  await within(screen.getByRole('contentinfo')).findByText("Your workspace didn't start. Bridge couldn't tell why.", {}, { timeout: 2000 });
   expect(screen.queryByText('Connected', { selector: 'li span' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Remove sign-in' })).toBeNull();
 });

@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { helpDetails, isWorkspaceFailure, workspaceRecovery, type WorkspaceFailure } from './recovery-info';
+import { causeCatalogue, causes, freshCanHelp, helpDetails, isWorkspaceFailure, operationLabels, operations, workspaceRecovery, type WorkspaceFailure } from './recovery-info';
 
 const failure = (cause: WorkspaceFailure['cause'], operation: WorkspaceFailure['operation'] = 'start', codes: number[] = []): WorkspaceFailure => ({ cause, operation, codes });
 
@@ -56,17 +56,67 @@ test('copied help is fixed labels and accepted codes, not a free-form summary or
 });
 
 test('a missing or incomplete VM engine says what is missing and how to fix it, without the OS error', () => {
-  const metadata = failure('engineMissing', 'verify', [3]);
+  const metadata = failure('engineMissing', 'begin', [3]);
   expect(isWorkspaceFailure(metadata)).toBe(true);
   const info = workspaceRecovery(metadata);
   expect(info.heading).toBe('Part of Bridge is missing');
   expect(info.summary).toBe('Some files Bridge needs to run the local cluster are missing or incomplete in the folder Bridge was opened from.');
   expect(info.action).toBe('Extract the whole download again, then open Bridge from the extracted folder.');
   expect(info.preservation).toBe('Nothing on this computer was changed. Your agent files are kept.');
-  expect(info.stage).toBe('Checking cluster files');
+  expect(info.stage).toBe('Getting ready to start');
   expect(info.topic).toBeUndefined();
   expect(`${info.summary} ${info.action}`).not.toMatch(/os error|QEMU|engine|fresh|delete|remove/i);
   const copied = helpDetails(info, metadata.codes);
   expect(copied).toContain('Category: engineMissing');
   expect(copied).toContain('OS code: 3');
+});
+
+// The native side checks every cause has an entry; this checks what each entry says.
+test.each(causes.flatMap(cause => operations.map(operation => [cause, operation] as const)))('%s at %s has plain copy, what is kept and one action', (cause, operation) => {
+  expect(Object.keys(causeCatalogue)).toContain(cause);
+  const info = workspaceRecovery(failure(cause, operation, [3]));
+  for (const text of [info.heading, info.summary, info.action, info.preservation, info.stage]) {
+    expect(text).toBeTruthy();
+    // Raw OS errors and Rust Debug text stay under Show details.
+    expect(text).not.toMatch(/os error|Runtime operation failed|Image\(|Io\(|Protocol\(|\{|::/);
+  }
+  expect(info.summary.trim().endsWith('.')).toBe(true);
+  expect(info.stage).toBe(operationLabels[operation]);
+});
+
+test('a failure before any stage claims no stage it never reached and offers no fresh workspace', () => {
+  const early = failure('unknown', 'begin', [3]);
+  expect(isWorkspaceFailure(early)).toBe(true);
+  const info = workspaceRecovery(early);
+  expect(info.stage).toBe('Getting ready to start');
+  expect(info.heading).toBe("The workspace couldn't start");
+  expect(info.summary).toBe("Your workspace didn't start. Bridge couldn't tell why.");
+  expect(info.action).toContain('Try again');
+  expect(info.preservation).toContain('agent files');
+  expect(freshCanHelp(early, true)).toBe(false);
+  expect(helpDetails(info, [3])).toContain('Operation: Getting ready to start');
+});
+
+test('a fresh workspace is offered only where replacing the workspace can address the cause', () => {
+  // Different cluster files: at once. A broken workspace: once Try again failed the same way.
+  expect(freshCanHelp(failure('workspaceUpdateRequired', 'verify'), false)).toBe(true);
+  expect(freshCanHelp(failure('workspaceVersionUnsupported', 'verify'), false)).toBe(true);
+  for (const cause of ['integrity', 'preparation', 'guestConnection', 'services', 'exited'] as const) {
+    const at = cause === 'exited' ? 'serve' : 'start';
+    expect(freshCanHelp(failure(cause, at), false)).toBe(false);
+    expect(freshCanHelp(failure(cause, at), true)).toBe(true);
+  }
+  // Nothing a fresh workspace replaces is at fault, or Bridge can't tell.
+  for (const cause of ['permission', 'noSpace', 'inUse', 'network', 'stopUnconfirmed', 'forcedStop', 'engineMissing', 'unknown'] as const) {
+    expect(freshCanHelp(failure(cause, 'start'), true)).toBe(false);
+    expect(freshCanHelp(failure(cause, 'verify'), true)).toBe(false);
+  }
+  for (const operation of ['begin', 'download', 'requirements', 'stop'] as const) expect(freshCanHelp(failure('preparation', operation), true)).toBe(false);
+});
+
+test('copied help adds the build and system facts before any further lines', () => {
+  const info = workspaceRecovery(failure('unknown', 'begin', [3]));
+  const copied = helpDetails(info, [3], ['Fresh workspace: none'], ['Bridge version: 0.1.0', 'Bundled files: incomplete']).split('\n');
+  expect(copied).toEqual(['Bridge workspace setup', 'Operation: Getting ready to start', 'Category: unknown', 'OS code: 3',
+    'Bridge version: 0.1.0', 'Bundled files: incomplete', 'Fresh workspace: none', 'Private diagnostic text is not included.']);
 });

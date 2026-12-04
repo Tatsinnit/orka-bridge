@@ -124,8 +124,10 @@ try {
     ['preflight', null, 'Virtualization is turned off or unavailable on this PC.'],
     ['prepare', { operation: 'prepare', cause: 'preparation', codes: [] }, 'existing cluster and agent files are kept'],
     ['download-reserved', { operation: 'download', cause: 'network', codes: [] }, 'Your agent files are kept'],
-    ['engine-missing', { operation: 'verify', cause: 'engineMissing', codes: [3] }, 'Extract the whole download again'],
+    ['engine-missing', { operation: 'begin', cause: 'engineMissing', codes: [3] }, 'Extract the whole download again'],
     ['unknown', { operation: 'start', cause: 'unknown', codes: [] }, "Your workspace didn't start."],
+    // A failure before any stage began (as a missing folder beside the app) names no stage it never reached.
+    ['before-start', { operation: 'begin', cause: 'unknown', codes: [3] }, "Your workspace didn't start. Bridge couldn't tell why."],
     ['cli', 'modelCaptureUnavailable', 'gh auth login --hostname github.com --web'],
     ['sign-in', 'modelCaptureFailed', 'Sign in to github.com with GitHub CLI in your terminal'],
     ['model-store', 'modelStore', 'could not save or load your sign-in'],

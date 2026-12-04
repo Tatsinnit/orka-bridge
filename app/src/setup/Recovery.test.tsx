@@ -35,7 +35,7 @@ test.each([
   ['preparation', "couldn't be prepared", undefined],
   ['guestConnection', "didn't finish starting", undefined],
   ['services', "services couldn't start", undefined],
-  ['unknown', "Your workspace didn't start. Your agents are safe.", undefined],
+  ['unknown', "Your workspace didn't start. Bridge couldn't tell why.", undefined],
 ] as const)('finite %s cause offers recovery and a way out', async (cause, summary, topic) => {
   const { ipc } = native({ cause, operation: cause === 'network' ? 'download' : 'start', codes: [] });
   const user = userEvent.setup(); render(<App />); await openLocalSetup();
@@ -79,10 +79,27 @@ test('copy includes only native finite metadata, ignoring misleading raw diagnos
   expect(copy.mock.calls[0][0]).not.toMatch(/NoSpace|4294967296|Bearer|PRIVATE|private|Users/);
 });
 
+test('copy adds the build, system and bundled-file facts native reports, and the true stage', async () => {
+  const { ipc } = native({ cause: 'unknown', operation: 'begin', codes: [3] }, 'Starting the local VM failed: The system cannot find the path specified. (os error 3)');
+  const original = ipc.getMockImplementation()!;
+  const facts = { appVersion: '0.4.2', buildCommit: '0123456789ab', os: 'windows', osVersion: '10.0.26100', bundle: 'incomplete' };
+  ipc.mockImplementation(command => (command === 'setup_help_facts' ? facts : original(command)) as ReturnType<typeof original>);
+  const user = userEvent.setup(); const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(); render(<App />); await openLocalSetup();
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).not.toContain('os error');
+  expect(alert.textContent).not.toContain('Start a fresh workspace');
+  await user.click(within(alert).getByRole('button', { name: 'Copy details for help' }));
+  expect(copy.mock.calls[0][0].split('\n')).toEqual(['Bridge workspace setup', 'Operation: Getting ready to start', 'Category: unknown', 'OS code: 3',
+    'Bridge version: 0.4.2 (build 0123456789ab)', 'System: Windows 10.0.26100', 'Bundled files: incomplete', 'Private diagnostic text is not included.']);
+  await user.click(within(alert).getByRole('button', { name: 'Show details' }));
+  expect(within(alert).getByText('Stage: Getting ready to start')).toBeTruthy();
+  expect(within(alert).getByText(/os error 3/).tagName).toBe('PRE');
+});
+
 test('raw text can neither classify the error nor supply copied OS codes', async () => {
   native(undefined, 'virtualizationDisabled NoSpace code: 5 startupStopFailed');
   const user = userEvent.setup(); const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(); render(<App />); await openLocalSetup();
-  expect((await screen.findByRole('alert')).textContent).toContain("Your workspace didn't start. Your agents are safe.");
+  expect((await screen.findByRole('alert')).textContent).toContain("Your workspace didn't start. Bridge couldn't tell why.");
   await user.click(screen.getByRole('button', { name: 'Copy details for help' }));
   expect(copy.mock.calls[0][0]).not.toContain('code: 5');
 });
@@ -182,7 +199,7 @@ test('AI failure marks its setup step and every shell status without losing the 
 });
 
 test('a missing or incomplete VM engine names the fix, keeps the OS text in details and offers nothing destructive', async () => {
-  native({ cause: 'engineMissing', operation: 'verify', codes: [3] }, 'Starting the local VM failed: The VM engine beside Bridge is missing or incomplete: The system cannot find the path specified. (os error 3)');
+  native({ cause: 'engineMissing', operation: 'begin', codes: [3] }, 'Starting the local VM failed: The VM engine beside Bridge is missing or incomplete: The system cannot find the path specified. (os error 3)');
   const user = userEvent.setup(); render(<App />); await openLocalSetup();
   const alert = await screen.findByRole('alert');
   expect(alert.textContent).toContain('missing or incomplete in the folder Bridge was opened from.');

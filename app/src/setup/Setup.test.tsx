@@ -242,7 +242,7 @@ test.each([
   native(); mockIPC(command => command === 'setup_status'
     ? { ...status('localVm'), localVm: 'failed', localVmError } : Promise.reject({ kind: 'unavailable' }));
   const user = userEvent.setup(); render(<App />); await openLocalSetup();
-  expect((await screen.findByRole('alert')).textContent).toContain('Your agents are safe.');
+  expect((await screen.findByRole('alert')).textContent).toContain("Bridge couldn't tell why.");
   expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
   expect(screen.queryByText(localVmError)).toBeNull();
   await user.click(screen.getByRole('button', { name: 'Show details' }));

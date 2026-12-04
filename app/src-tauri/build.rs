@@ -8,6 +8,8 @@ macro_rules! command_names {
 
 fn main() {
     println!("cargo:rerun-if-changed=app_commands.rs");
+    // Copy details for help names the commit a CI build came from.
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
     println!("cargo:rerun-if-changed=native/macos");
     println!("cargo:rerun-if-changed=../../scripts/build-vm-helper-macos.sh");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {

@@ -655,7 +655,7 @@ impl LocalVm {
                     failure: None,
                     preflight_failure: None,
                     workspace_failure: None,
-                    operation: WorkspaceOperation::Verify,
+                    operation: WorkspaceOperation::Begin,
                     closing: false,
                     close_started: false,
                     stopped: None,
@@ -1836,7 +1836,8 @@ impl LocalVm {
         state.preflight_failure = None;
         state.workspace_failure = None;
         state.upgrade_startup_failed = false;
-        state.operation = WorkspaceOperation::Verify;
+        // No stage has begun: image progress and phase changes name the real one as it starts.
+        state.operation = WorkspaceOperation::Begin;
         state.close_started = false;
         state.stopped = None;
         state.progress = None;
