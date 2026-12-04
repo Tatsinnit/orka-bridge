@@ -280,11 +280,48 @@ class BuildTests(unittest.TestCase):
         self.assertIn("--removable --no-nvram", joined)
         self.assertNotIn("kind create", joined)
 
+    def test_unused_base_packages_are_purged_before_the_initramfs_is_built(self):
+        purged = self.api.UNUSED_PACKAGES
+        self.assertEqual(sorted(set(purged)), list(purged))
+        for kept in ("docker.io", "containerd", "runc", "tini", "jq", "python3", "python3-minimal", "python3.11",
+                     "systemd", "udev", "iptables", "apparmor", "kmod", "util-linux", "e2fsprogs", "initramfs-tools",
+                     "grub-common", "grub-efi-amd64-bin", "grub-efi-arm64-bin", "dpkg", "apt", "ca-certificates"):
+            self.assertNotIn(kept, purged)
+        for architecture in ("amd64", "arm64"):
+            with self.subTest(architecture=architecture):
+                commands = self.api.customize_commands([self.root / "docker.deb"], architecture)
+                purge = commands.index("run-command DEBIAN_FRONTEND=noninteractive SUDO_FORCE_REMOVE=yes dpkg --purge " + " ".join(purged))
+                install = next(i for i, c in enumerate(commands) if "dpkg --force-confold -i" in c)
+                # Purged under the same policy-rc.d as the install, so no maintainer script starts or stops a service.
+                self.assertLess(install, purge)
+                self.assertLess(purge, next(i for i, c in enumerate(commands) if "rm /usr/sbin/policy-rc.d" in c))
+                self.assertLess(purge, next(i for i, c in enumerate(commands) if "update-initramfs" in c))
+                self.assertNotIn(" --force", commands[purge])
+
+    def test_free_space_is_discarded_on_the_root_filesystem(self):
+        with patch.object(self.api, "run") as run:
+            self.api.trim_free_space(Path("/build/os.raw"), "/dev/sda3")
+        argv = [str(a) for a in run.call_args.args[0]]
+        self.assertEqual(["guestfish", "--", "add-drive", "/build/os.raw", "format:raw", "discard:enable"], argv[:6])
+        self.assertEqual(["mount", "/dev/sda3", "/", ":", "fstrim", "/"], argv[-6:])
+        self.assertNotIn("--ro", argv)
+
+    def test_only_unrun_container_tools_are_excluded(self):
+        excludes = (Path(self.api.__file__).with_name("rootfs") / "dpkg-excludes").read_text()
+        rules = [line for line in excludes.splitlines() if line and not line.startswith("#")]
+        self.assertEqual(["path-exclude=/usr/bin/dnet", "path-exclude=/usr/sbin/ovrouter", "path-exclude=/usr/bin/ctr",
+                          "path-exclude=/usr/bin/containerd-shim", "path-exclude=/usr/bin/containerd-shim-runc-v1"], rules[3:])
+        # What Docker and the lifecycle run stays: the daemons, the CLI, runc and the v2 shim.
+        excluded = {rule.removeprefix("path-exclude=") for rule in rules}
+        for kept in ("/usr/sbin/dockerd", "/usr/bin/docker", "/usr/bin/containerd", "/usr/sbin/runc", "/usr/bin/runc",
+                     "/usr/bin/containerd-shim-runc-v2", "/usr/sbin/docker-proxy"):
+            self.assertNotIn(kept, excluded)
+
     def test_unread_documentation_is_excluded_and_removed_but_copyright_kept(self):
         excludes = (Path(self.api.__file__).with_name("rootfs") / "dpkg-excludes").read_text()
         rules = [line for line in excludes.splitlines() if line and not line.startswith("#")]
         self.assertEqual(["path-exclude=/usr/share/man/*", "path-exclude=/usr/share/info/*",
-                          "path-exclude=/usr/share/locale/*/LC_MESSAGES/*.mo"], rules)
+                          "path-exclude=/usr/share/locale/*/LC_MESSAGES/*.mo"], rules[:3])
         self.assertNotIn("/usr/share/doc", excludes)
         self.assertEqual("dpkg-excludes", self.api.ROOTFS_FILES["/etc/dpkg/dpkg.cfg.d/bridge-excludes"])
         commands = self.api.customize_commands([self.root / "docker.deb"], "amd64")

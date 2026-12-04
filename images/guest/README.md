@@ -186,6 +186,9 @@ not a pre-created cluster. AMD64 output is standalone GPT QCOW2; ARM64 output is
 GPT raw. The OS has 16 GiB virtual capacity. A separate descriptor requests a new
 32 GiB state disk, not a distributed initialized filesystem. Actual file and
 allocated sizes are recorded in `build.json` and differ from virtual capacity.
+Before conversion, assembly runs `fstrim` on the root filesystem through guestfish
+with discard enabled, so the blocks of files it wrote and deleted (uploaded packages,
+removed documentation, replaced initrds) become holes rather than shipped bytes.
 
 Nothing in the guest reads manual pages, info pages or message translations: it
 has no login or SSH, the lifecycle runs its commands with `LANG=C.UTF-8`, and a
@@ -193,8 +196,21 @@ missing translation only falls back to the untranslated message. The
 staged `/etc/dpkg/dpkg.cfg.d/bridge-excludes` keeps `/usr/share/man`,
 `/usr/share/info` and `/usr/share/locale/*/LC_MESSAGES/*.mo` out of the selected
 packages, and assembly removes the base's copies of the same paths before
-regenerating the initramfs. `/usr/share/doc`, including every copyright file, and
-`locale.alias` stay.
+regenerating the initramfs. `/usr/share/doc`, including every copyright file, stays.
+
+Assembly also purges the base image's packages that nothing in the guest runs
+(`UNUSED_PACKAGES` in `build.py`): editors, manual tooling, `locales` (C.UTF-8
+comes with libc), cloud-init with its Python libraries, netplan and `dhclient`
+(systemd-networkd configures the link), SSH, `sudo`, fetchers, and debugging and
+bug-reporting tools. The guest's Python lifecycle uses only the standard library.
+The purge runs under the install's `policy-rc.d`, before the initramfs is rebuilt,
+and without `--force`, so dpkg refuses it if any remaining package depends on one.
+
+The same file keeps out the selected packages' executables that nothing in the guest
+runs: libnetwork's `dnet` and `ovrouter` test tools from `docker.io`, and the host
+`ctr`, the legacy `containerd-shim` and `containerd-shim-runc-v1` from `containerd`.
+Docker 20.10 starts containers through `containerd-shim-runc-v2`, and the lifecycle
+runs `ctr` only inside the kind node, which has its own.
 
 The initramfs hook selects state by `bridge-state` serial, validates its ext4 UUID
 and persistent journal, binds machine identity before systemd, and mounts private
@@ -332,8 +348,11 @@ Missing tools or references fail rather than download.
 
 Assembly normalizes the five application OCI archive references with the existing
 collector, retaining original manifest/config/layer bytes. The node ships once, as
-`node.docker.tar`: a Docker-save archive with the original config and verified
-uncompressed layer diffIDs, for Docker's classic outer store. Assembly verifies the
+`node.docker.tar`: a Docker-save archive with the original config, for Docker's
+classic outer store. Assembly decompresses each layer, checks its diffID against the
+config and stores it xz-compressed (single-threaded preset 9, so the bytes repeat).
+`docker load` decompresses the layers with the guest's `xz` and checks the same
+diffIDs before it accepts the image. Assembly verifies the
 node's selected OCI archive and converts it, but does not copy it into the factory.
 Nothing at boot would read that copy: lifecycle loads `node.docker.tar` into Docker,
 and kmx reads only the node's index, manifest and config files from the bundle and

@@ -50,6 +50,11 @@ REUSE_SECONDS = 180
 REUSE_READ = '--request-timeout=5s'
 # CoreDNS and the only Orka workloads kmx's offline profile renders.
 WORKLOADS = (('kube-system', 'coredns'), ('orka-system', 'orka-api-controller'), ('orka-system', 'orka-api-workspace-publisher'), ('orka-system', 'orka-api-scm-egress-proxy'))
+# The node's runtime gets this long to answer after kmx reports the cluster up, and each image
+# this many imports, the next one after a pause this many seconds longer than the last.
+RUNTIME_SECONDS = 60
+IMPORT_ATTEMPTS = 3
+IMPORT_BACKOFF_SECONDS = 3
 ORKA_READYZ = '/api/v1/namespaces/orka-system/services/http:orka-api:api/proxy/readyz'
 
 
@@ -67,14 +72,18 @@ def refusal(stderr):
     return ' | '.join(lines[:40])[:6144] + ' | ... | ' + ' | '.join(lines[-3:])[-2039:]
 
 
-def execute(argv, *, env=None, stdin=None, timeout=600):
+def execute(argv, *, env=None, stdin=None, timeout=600, explain=False):
     with open(stdin, 'rb') if stdin is not None else open(os.devnull, 'rb') as stream:
         result = subprocess.run(argv, env=env, stdin=stream, capture_output=True, timeout=timeout, check=False)
     if result.returncode != 0:
         name = Path(argv[0]).name
-        # kmx states why it refused; other children's raw output stays out of the journal.
-        reason = refusal(result.stderr) if name == 'kmx' else ''
-        raise ValueError('command failed: ' + name + (': ' + reason if reason else ''))
+        # kmx states why it refused, and so do the node's image tools when asked to explain;
+        # other children's raw output stays out of the journal.
+        if name == 'kmx':
+            raise ValueError('command failed: kmx' + (': ' + reason if (reason := refusal(result.stderr)) else ''))
+        if explain:
+            raise ValueError('command failed: ' + name + ' exited ' + str(result.returncode) + (': ' + reason if (reason := refusal(result.stderr)) else ''))
+        raise ValueError('command failed: ' + name)
     require(len(result.stdout) <= 1024 * 1024, 'command output exceeds bound')
     return result.stdout.decode()
 
@@ -190,11 +199,51 @@ def wait_serving(kubectl, env, since):
         time.sleep(2)
 
 
-def exact_image(env, node, row, *, timeout=600):
+def exact_image(env, node, row, *, timeout=600, explain=False):
     reference = row['repository'] + '@' + row['manifestDigest']
     # The normalized archive must supply this exact reference; no fallback tag.
-    status = json.loads(execute(['docker', 'exec', node, 'crictl', 'inspecti', '-o', 'json', reference], env=env, timeout=timeout))['status']
+    status = json.loads(execute(['docker', 'exec', node, 'crictl', 'inspecti', '-o', 'json', reference], env=env, timeout=timeout, explain=explain))['status']
     require(status['id'] == row['configDigest'] and reference in status['repoDigests'], 'exact CRI image unavailable')
+
+
+def runtime_answers(env, node):
+    """Wait, within bound, until the node's containerd and its CRI image service answer.
+
+    kmx reports the cluster up once the API server serves, but the node's runtime can still be
+    starting or restarting then. Returns why it never answered, or None once it does."""
+    deadline = time.monotonic() + RUNTIME_SECONDS
+    while True:
+        try:
+            execute(['docker', 'exec', node, 'ctr', '--namespace', 'k8s.io', 'version'], env=env, timeout=30, explain=True)
+            execute(['docker', 'exec', node, 'crictl', 'info'], env=env, timeout=30, explain=True)
+            return None
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            reason = str(error) if type(error) is ValueError else type(error).__name__
+        if time.monotonic() >= deadline:
+            return reason
+        time.sleep(1)
+
+
+def import_image(env, node, name, archive, row):
+    """Import one archive into the node and prove the exact image, trying again a bounded number of times.
+
+    Importing the same archive again is harmless; it replaces nothing that is already exact. A
+    failure that outlasts every attempt is raised with the node's own explanation."""
+    for attempt in range(1, IMPORT_ATTEMPTS + 1):
+        try:
+            # The runtime answered before the first image; after a failure, wait for it again.
+            if attempt > 1 and (reason := runtime_answers(env, node)) is not None:
+                raise ValueError('node runtime not answering: ' + reason)
+            execute(['docker', 'exec', '-i', node, 'ctr', '--namespace', 'k8s.io', 'images', 'import', '--all-platforms', '--digests', '-'],
+                    env=env, stdin=archive, explain=True)
+            exact_image(env, node, row, explain=True)
+            return
+        except (ValueError, LookupError, TypeError, OSError, subprocess.SubprocessError) as error:
+            reason = str(error) if type(error) is ValueError else type(error).__name__
+            if attempt == IMPORT_ATTEMPTS:
+                raise ValueError('importing ' + name + ' failed ' + str(IMPORT_ATTEMPTS) + ' times: ' + reason) from error
+            print('guest infrastructure: importing ' + name + ' again: ' + reason, file=sys.stderr, flush=True)
+            time.sleep(IMPORT_BACKOFF_SECONDS * attempt)
 
 
 def not_reusable(kubectl, env, since, node, images):
@@ -355,11 +404,12 @@ def initialize(lock, state, *, require_existing):
     journal.update(nodeIds=[nodes[0]['Id']], phase='cluster-ready')
     save(state, journal)
     (state / 'cluster-create.intent').unlink(missing_ok=True)
+    if (reason := runtime_answers(env, journal['nodeIds'][0])) is not None:
+        raise ValueError('node runtime not answering: ' + reason)
     for name, row in images:
         node = journal['nodeIds'][0]
         component = components[name]
-        execute(['docker', 'exec', '-i', node, 'ctr', '--namespace', 'k8s.io', 'images', 'import', '--all-platforms', '--digests', '-'], env=env, stdin=BUNDLE / component['archive'])
-        exact_image(env, node, row)
+        import_image(env, node, name, BUNDLE / component['archive'], row)
     journal['phase'] = 'cache-verified'
     save(state, journal)
     execute([*kmx, 'orka', 'install', '--provider', '-', '--offline-bundle', str(BUNDLE)], env=env)

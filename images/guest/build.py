@@ -52,6 +52,25 @@ ROOTFS_FILES = {
 # The same paths dpkg-excludes keeps out of selected packages, removed from the base too.
 UNREAD_PATHS = ("for d in /usr/share/man /usr/share/info; do if [ -d $d ]; then find $d -mindepth 1 -delete; fi; done; "
                 "if [ -d /usr/share/locale ]; then find /usr/share/locale -path '*/LC_MESSAGES/*.mo' -delete; fi")
+# Base-image packages nothing in the guest runs: editors, manuals, locales, cloud-init and its Python
+# libraries, netplan and dhclient (networkd owns the link), remote login, sudo, fetchers, debugging
+# and reporting tools. Nothing left depends on them; dpkg refuses the purge rather than break one.
+UNUSED_PACKAGES = (
+    "apt-listchanges", "bash-completion", "bind9-host", "bind9-libs", "cloud-guest-utils", "cloud-image-utils",
+    "cloud-init", "cloud-initramfs-growroot", "cloud-utils", "eject", "file", "genisoimage", "groff-base",
+    "isc-dhcp-client", "libicu72", "libmagic-mgc", "libmagic1", "libnetplan0", "libpci3", "libxml2", "locales",
+    "man-db", "manpages", "nano", "netplan.io", "openssh-client", "openssh-server", "openssh-sftp-server",
+    "pci.ids", "pciutils", "python3-apt", "python3-attr", "python3-blinker", "python3-certifi",
+    "python3-cffi-backend", "python3-chardet", "python3-charset-normalizer", "python3-configobj",
+    "python3-cryptography", "python3-dbus", "python3-debconf", "python3-debian", "python3-debianbts",
+    "python3-distro", "python3-distro-info", "python3-httplib2", "python3-idna", "python3-jinja2",
+    "python3-json-pointer", "python3-jsonpatch", "python3-jsonschema", "python3-jwt", "python3-markdown-it",
+    "python3-markupsafe", "python3-mdurl", "python3-netifaces", "python3-oauthlib", "python3-pkg-resources",
+    "python3-pycurl", "python3-pygments", "python3-pyparsing", "python3-pyrsistent", "python3-pysimplesoap",
+    "python3-reportbug", "python3-requests", "python3-rich", "python3-serial", "python3-six", "python3-urllib3",
+    "python3-yaml", "qemu-utils", "reportbug", "screen", "ssh-import-id", "sudo", "tcpdump", "traceroute",
+    "unattended-upgrades", "vim", "vim-common", "vim-runtime", "vim-tiny", "wget",
+)
 
 
 def encoded(value):
@@ -209,6 +228,8 @@ def customize_commands(packages, architecture):
     commands += [
         "run-command printf '#!/bin/sh\\nexit 101\\n' > /usr/sbin/policy-rc.d; chmod 755 /usr/sbin/policy-rc.d",
         "run-command DEBIAN_FRONTEND=noninteractive dpkg --force-confold -i /var/cache/bridge-packages/*.deb",
+        # sudo's pre-removal script refuses when root has no password unless told the removal is intended.
+        "run-command DEBIAN_FRONTEND=noninteractive SUDO_FORCE_REMOVE=yes dpkg --purge " + " ".join(UNUSED_PACKAGES),
         "run-command rm /usr/sbin/policy-rc.d; rm -rf /var/cache/bridge-packages",
         "run-command " + UNREAD_PATHS,
         "run-command systemctl mask cloud-init-main.service cloud-init-network.service cloud-init.service cloud-init-local.service cloud-config.service cloud-final.service ssh.service ssh.socket serial-getty@.service getty@.service swap.target systemd-hibernate.service systemd-hybrid-sleep.service systemd-coredump.socket systemd-machine-id-commit.service systemd-suspend-then-hibernate.service",
@@ -219,6 +240,15 @@ def customize_commands(packages, architecture):
         "run-command update-grub",
     ]
     return commands
+
+
+def trim_free_space(raw, root):
+    """Discard the root filesystem's free blocks so deleted package files and old initrds do not ship.
+
+    Assembly writes and deletes files (the uploaded packages, the base's documentation, replaced
+    initrds); their blocks stay in the raw disk until discarded. fstrim punches them out of the raw
+    file, so qemu-img and the package's compressor see holes instead of stale bytes."""
+    run(["guestfish", "--", "add-drive", raw, "format:raw", "discard:enable", ":", "run", ":", "mount", root, "/", ":", "fstrim", "/"])
 
 
 def build(lock, out, *, source):
@@ -280,6 +310,7 @@ def build(lock, out, *, source):
         run(["virt-customize", "--no-network", "--format", "raw", "-a", raw, "--commands-from-file", commands])
     efi = "BOOTAA64.EFI" if lock["architecture"] == "arm64" else "BOOTX64.EFI"
     require(run(["guestfish", "--ro", "-a", raw, "-i", "is-file", "/boot/efi/EFI/BOOT/" + efi]) == "true", "missing removable EFI loader")
+    trim_free_space(raw, new_root)
     payload = raw
     if lock["architecture"] == "amd64":
         payload = out / "os.qcow2"

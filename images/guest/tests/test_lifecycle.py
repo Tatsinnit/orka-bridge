@@ -58,6 +58,10 @@ class LifecycleTests(unittest.TestCase):
         self.reuse_api_down = False
         self.journal_at = {}
         self.missing_images = set()
+        # Failures the node's image tools give, in order: one per import, and per runtime probe.
+        self.import_failures = []
+        self.runtime_failures = 0
+        self.explained = []
         self.replicas: dict[tuple[str, str], int | None] = {('kube-system', 'coredns'): 2, ('orka-system', 'orka-api-controller'): 1,
                          ('orka-system', 'orka-api-workspace-publisher'): 1, ('orka-system', 'orka-api-scm-egress-proxy'): 1}
         try:
@@ -102,8 +106,15 @@ class LifecycleTests(unittest.TestCase):
         pods = [self.pod(selector, **(self.pod_overrides.get(name, {}) if i == 0 else {})) for i in range(self.replicas[(namespace, name)] or 1)]
         return json.dumps({'kind': 'List', 'items': pods})
 
-    def execute(self, argv, *, env=None, stdin=None, timeout=None):
+    def execute(self, argv, *, env=None, stdin=None, timeout=None, explain=False):
         self.calls.append((argv, env))
+        if explain:
+            self.explained.append(argv)
+        if 'version' in argv and 'ctr' in argv and self.runtime_failures:
+            self.runtime_failures -= 1
+            raise ValueError('command failed: docker exited 1: ctr: failed to dial "/run/containerd/containerd.sock": connection refused')
+        if 'import' in argv and self.import_failures:
+            raise self.import_failures.pop(0)
         if (self.state / 'bootstrap.json').exists():
             self.journal_at.setdefault(argv[1] if argv[0] == 'docker' else argv[-1], json.loads((self.state / 'bootstrap.json').read_bytes())['phase'])
         if argv[:2] == ['docker', 'load']:
@@ -529,6 +540,82 @@ class LifecycleTests(unittest.TestCase):
             self.on_sleep = lambda _: setattr(self, 'pod_time', '2026-11-05T00:40:20Z' if self.journal()['phase'] != 'infrastructure-ready' else self.pod_time)
             self.status_overrides = {}
         self.doubt(change)
+
+    def imports(self):
+        return [a for a, _ in self.calls if 'import' in a]
+
+    def test_the_full_path_waits_for_the_node_runtime_before_importing(self):
+        self.runtime_failures = 4
+        self.assertEqual('infrastructure-ready', self.api.bootstrap(self.lock, self.state)['phase'])
+        # One-second polls while containerd starts, all at cluster-ready, then every image imported once.
+        self.assertEqual(['cluster-ready'] * 4, self.sleeps)
+        self.assertEqual(len(self.manifest['images']), len(self.imports()))
+        probes = [a for a, _ in self.calls if 'version' in a or 'info' in a]
+        self.assertIn(['docker', 'exec', self.node_id, 'ctr', '--namespace', 'k8s.io', 'version'], probes)
+        self.assertIn(['docker', 'exec', self.node_id, 'crictl', 'info'], probes)
+        # Only the node's image tools explain a failure; nothing else's output reaches the journal.
+        self.assertEqual(sorted(map(tuple, probes + self.imports() + [a for a, _ in self.calls if 'inspecti' in a])), sorted(map(tuple, self.explained)))
+
+    def test_a_failed_import_is_tried_again_and_then_serves(self):
+        for error in (ValueError('command failed: docker exited 1: ctr: unexpected EOF'), subprocess.TimeoutExpired('docker', 600), OSError('gone')):
+            with self.subTest(type(error).__name__):
+                self.setUp()
+                self.import_failures = [error]
+                with patch('sys.stderr') as stderr:
+                    self.assertEqual('infrastructure-ready', self.api.bootstrap(self.lock, self.state)['phase'])
+                self.assertEqual(len(self.manifest['images']) + 1, len(self.imports()))
+                self.assertEqual(['cluster-ready'], self.sleeps)
+                self.assertEqual(3, self.now)
+                said = ''.join(c.args[0] for c in stderr.write.call_args_list)
+                self.assertIn('guest infrastructure: importing ', said)
+                self.assertIn(' again: ', said)
+
+    def test_an_image_that_never_imports_is_refused_with_the_nodes_reason(self):
+        reason = 'command failed: docker exited 1: ctr: content digest sha256:abc: not found'
+        self.import_failures = [ValueError(reason)] * 3
+        with patch('sys.stderr'), self.assertRaisesRegex(ValueError, r'^importing \S+ failed 3 times: ' + re.escape(reason) + '$'):
+            self.api.bootstrap(self.lock, self.state)
+        self.assertEqual(3, len(self.imports()))
+        # Two pauses, each longer than the last, and the claim stays withdrawn for Try again.
+        self.assertEqual(3 + 6, self.now)
+        self.assertEqual('cluster-ready', self.journal()['phase'])
+
+    def test_a_runtime_that_never_answers_is_bounded_and_named(self):
+        self.runtime_failures = 10 ** 6
+        with self.assertRaisesRegex(ValueError, '^node runtime not answering: .*containerd.sock'):
+            self.api.bootstrap(self.lock, self.state)
+        self.assertEqual([], self.imports())
+        self.assertEqual(self.api.RUNTIME_SECONDS, self.now)
+        self.assertEqual('cluster-ready', self.journal()['phase'])
+
+    def test_a_runtime_lost_after_a_failed_import_is_waited_for_again(self):
+        original = self.execute
+        def lost(argv, **kwargs):
+            if 'import' in argv and not self.imports():
+                self.runtime_failures = 2
+                self.calls.append((argv, None))
+                raise ValueError('command failed: docker exited 1: ctr: connection reset')
+            return original(argv, **kwargs)
+        patch.object(self.api, 'execute', lost).start()
+        with patch('sys.stderr'):
+            self.assertEqual('infrastructure-ready', self.api.bootstrap(self.lock, self.state)['phase'])
+        # The pause after the failure, then two polls until containerd answers again.
+        self.assertEqual(3 + 2, self.now)
+        self.assertEqual(len(self.manifest['images']) + 1, len(self.imports()))
+
+    def test_a_retried_import_still_proves_the_exact_image(self):
+        row = next(r for r in self.manifest['images'] if r['component'] == 'ai-worker')
+        self.missing_images.add(row['repository'] + '@' + row['manifestDigest'])
+        with patch('sys.stderr'), self.assertRaisesRegex(ValueError, 'importing ai-worker failed 3 times: command failed: docker'):
+            self.api.bootstrap(self.lock, self.state)
+
+    def test_only_kmx_and_explained_image_commands_carry_child_output(self):
+        patch.stopall()
+        script = ['sh', '-c', 'printf "\\033[31mno such image\\033[0m\\nsecond line\\n" >&2; exit 3']
+        with self.assertRaisesRegex(ValueError, r'^command failed: sh exited 3: no such image \| second line$'):
+            self.api.execute(script, explain=True)
+        with self.assertRaisesRegex(ValueError, r'^command failed: sh$'):
+            self.api.execute(script)
 
     def test_image_missing_from_the_node_falls_back_at_once_and_is_imported_again(self):
         row = next(r for r in self.manifest['images'] if r['component'] == 'ai-worker')

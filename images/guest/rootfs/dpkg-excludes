@@ -4,3 +4,10 @@
 path-exclude=/usr/share/man/*
 path-exclude=/usr/share/info/*
 path-exclude=/usr/share/locale/*/LC_MESSAGES/*.mo
+# Executables nothing in the guest runs. Docker 20.10 starts containers through
+# containerd-shim-runc-v2; the lifecycle runs ctr only inside the kind node.
+path-exclude=/usr/bin/dnet
+path-exclude=/usr/sbin/ovrouter
+path-exclude=/usr/bin/ctr
+path-exclude=/usr/bin/containerd-shim
+path-exclude=/usr/bin/containerd-shim-runc-v1

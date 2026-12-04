@@ -1,5 +1,6 @@
 import importlib
 import json
+import lzma
 import tarfile
 import tempfile
 import unittest
@@ -91,7 +92,9 @@ class OfflineTests(unittest.TestCase):
             with tarfile.open(out / 'node.docker.tar') as archive:
                 loaded = json.load(member(archive, 'manifest.json'))
                 self.assertEqual([value['nodeLocalRef']], loaded[0]['RepoTags'])
-                self.assertEqual('synthetic non-bootable layer', member(archive, loaded[0]['Layers'][0]).read().decode())
+                # Layers are stored xz-compressed; docker load decompresses them and checks the diffIDs.
+                self.assertTrue(loaded[0]['Layers'][0].endswith('.tar.xz'))
+                self.assertEqual(b'synthetic non-bootable layer', lzma.decompress(member(archive, loaded[0]['Layers'][0]).read()))
             runtime_lock = json.loads((out / 'inputs.json').read_bytes())
             node = next(t for t in runtime_lock['tools'] if t['name'] == 'kind-node-docker')
             self.assertEqual(node['sha256'], sha((out / node['path']).read_bytes()))
