@@ -20,6 +20,7 @@ Most of the setup time is the download: 2.4 GB on a Mac, 2.0 GB on Windows. On a
 
 **New in this release**
 
-- Setup uses much less disk on a Mac: about 7 GB before the workspace first starts, down from about 38 GB.
-- Setup is faster on a Mac: Bridge prepares the VM while it downloads, so its own work after the download takes about 30 seconds, down from almost 4 minutes.
-- Welcome and the setup choice say how big the download is, how long setup takes and how much disk it needs.
+- A rebuilt Home puts Navigator conversations and a clear next step in one place.
+- A guided first run takes you from setup to a ready workspace, then lets you try a short task.
+- During setup, you can choose the Copilot model your account offers instead of using a fixed model.
+- If a workspace image download is interrupted, Bridge can continue it instead of starting over.
