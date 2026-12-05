@@ -253,7 +253,7 @@ export default function JobRun({ job, onDiscard, onKept = () => {}, onManageConn
   const visibleError = message ?? discardError;
   const uncertainTask = snapshot?.error === 'observe' || snapshot?.error === 'submit' || snapshot?.error === 'session';
   // When nothing needs fixing, moving on is the main action and Run again comes second. Any recovery action stays first.
-  const keepAvailable = !kept && !!outcome?.keepToken && review?.verdict === 'done' && !running;
+  const keepAvailable = !kept && !!outcome?.keepToken && review?.verdict === 'done' && !running && !awaitingRelease;
   const runAgain = !kept && !!snapshot?.canRun && !recheckStart && !unconfirmed && !uncertainTask && snapshot.modelConnected !== false;
   const leaveShown = !running && !unconfirmed && !awaitingRelease;
   const forward = runAgain && leaveShown && !keepAvailable;

@@ -102,13 +102,16 @@ describe('preview backend replies', () => {
     const checked = await jobCall('agent_run_status', ready.status.firstJob.id);
     expect(checked).toMatchObject({ ok: true, snapshot: { job: { review: { verdict: 'done' } } } });
     if (!checked.ok || !checked.snapshot.job?.keepToken) throw Error('expected a keep token');
-    const kept = await invoke('job_keep', {
+    const keepArgs = {
       id: ready.status.firstJob.id,
       prompt: ready.status.firstJob.prompt,
       resultToken: checked.snapshot.job.keepToken,
       name: 'saved-job',
-    });
+    };
+    const kept = await invoke('job_keep', keepArgs);
     expect(kept).toBe(ready.status.firstJob.id);
+    await expect(invoke('job_keep', { ...keepArgs, name: 'different-name' })).rejects.toBe('This job result can no longer be kept. Run the job again.');
+    await expect(invoke('job_keep', keepArgs)).resolves.toBe(kept);
     expect(await jobCall('agent_run_status', ready.status.firstJob.id)).toMatchObject({
       ok: true,
       snapshot: {

@@ -983,8 +983,10 @@ async function commandReply(command: string, args?: Record<string, unknown>): Pr
       const { keepToken, review, finishedAt } = jobSnapshot(id, job).job;
       if (keepToken !== args?.resultToken || review?.verdict !== 'done' || finishedAt === null) throw 'The checked result is no longer available.';
       const name = String(args?.name ?? '');
-      if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(name) || /^(web-reader|con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(name) || [...docs.values()].some(doc => doc.name === name) && !docs.has(id)) throw 'That name is not available.';
-      if (!docs.has(id)) {
+      const existing = docs.get(id);
+      if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(name) || /^(web-reader|con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(name) || !existing && [...docs.values()].some(doc => doc.name === name)) throw 'That name is not available.';
+      if (existing && existing.name !== name) throw 'This job result can no longer be kept. Run the job again.';
+      if (!existing) {
         const work = jobWork(job.prompt);
         const quote = (value: string) => JSON.stringify(value);
         const agent = `---\nname: ${quote(name)}\nmodel: ${quote(runModel)}\nkmx:\n  schemaVersion: 1\n  runtime: orka\n  tools:\n    - kind: builtin\n      name: "web_fetch"\n---\n\n${work.instructions}\n`;

@@ -91,6 +91,30 @@ test('a checked job can be kept with the editable default and opens the new agen
   expect(screen.getByText(outcome.answer)).toBeTruthy();
 });
 
+test('Keep waits for the checked job to release the workspace', async () => {
+  vi.stubGlobal('isTauri', true);
+  const checked = { ...outcome, stage: 'review', review: { verdict: 'done', summary: 'Done.', gaps: [] }, keepToken: job.id };
+  let release!: (value: unknown) => void;
+  const released = new Promise(resolve => { release = resolve; });
+  const onKept = vi.fn();
+  const ipc = vi.fn(command => {
+    if (command === 'agent_run_status') return ipc.mock.calls.length === 1
+      ? { ...running, canCancel: false, job: checked }
+      : released;
+    if (command === 'job_keep') return job.id;
+    throw Error(`Unexpected ${command}`);
+  });
+  mockIPC(ipc);
+
+  const user = userEvent.setup();
+  render(<JobRun job={job} onDiscard={() => {}} onKept={onKept} />);
+  expect(await screen.findByRole('heading', { level: 1, name: 'Done.' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Keep as an agent' })).toBeNull();
+  release({ ...base, job: checked });
+  await user.click(await screen.findByRole('button', { name: 'Keep as an agent' }));
+  await waitFor(() => expect(onKept).toHaveBeenCalledExactlyOnceWith(job.id));
+});
+
 test('a late Keep reply preserves the result without leaving the page the user chose', async () => {
   vi.stubGlobal('isTauri', true);
   const onKept = vi.fn();
