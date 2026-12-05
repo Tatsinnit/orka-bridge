@@ -91,7 +91,62 @@ describe('preview backend replies', () => {
     expect(ready).toMatchObject({ ok: true, status: { selected: 'localVm', localVm: 'ready', firstJob: { phase: 'setup' } } });
     if (!ready.ok || !ready.status.firstJob) return;
     expect(await jobCall('job_run_start', '12345678-1234-4abc-8def-123456789abc', ready.status.firstJob.prompt)).toEqual({ ok: false, message: 'The job is invalid.' });
-    expect(await jobCall('job_run_start', ready.status.firstJob.id, ready.status.firstJob.prompt)).toMatchObject({ ok: true });
+    const started = await jobCall('job_run_start', ready.status.firstJob.id, ready.status.firstJob.prompt);
+    if (!started.ok || !started.snapshot.job) throw Error('expected the started job');
+    // Read the job (not the drafter or reviewer) receipt from the run stage.
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(started.snapshot.job.startedAt + 50);
+    const duringRun = await jobCall('agent_run_status', ready.status.firstJob.id).finally(() => clock.mockRestore());
+    if (!duringRun.ok || duringRun.snapshot.job?.stage !== 'run') throw Error('expected the job run stage');
+    const [jobAgent] = duringRun.snapshot.acknowledged;
+    await new Promise(resolve => setTimeout(resolve, 150));
+    const checked = await jobCall('agent_run_status', ready.status.firstJob.id);
+    expect(checked).toMatchObject({ ok: true, snapshot: { job: { review: { verdict: 'done' } } } });
+    if (!checked.ok || !checked.snapshot.job?.keepToken) throw Error('expected a keep token');
+    const kept = await invoke('job_keep', {
+      id: ready.status.firstJob.id,
+      prompt: ready.status.firstJob.prompt,
+      resultToken: checked.snapshot.job.keepToken,
+      name: 'saved-job',
+    });
+    expect(kept).toBe(ready.status.firstJob.id);
+    expect(await jobCall('agent_run_status', ready.status.firstJob.id)).toMatchObject({
+      ok: true,
+      snapshot: {
+        state: 'complete',
+        report: { verdict: 'passed' },
+        source: { agent: expect.any(String), tests: expect.any(String) },
+      },
+    });
+    expect(await invoke('agent_open', { documentId: kept })).toMatchObject({
+      documentId: ready.status.firstJob.id,
+      name: 'saved-job',
+      agent: expect.stringContaining('name: "saved-job"'),
+      tests: expect.stringContaining(`input: ${JSON.stringify(ready.status.firstJob.prompt)}`),
+    });
+    const beforeEdit = await agentCall('agent_open', undefined, ready.status.firstJob.id);
+    const savedResult = (await readFiles()).files.find(file => file.documentId === kept)?.localResult;
+    expect.soft(savedResult).toMatchObject({
+      source: beforeEdit.source, documentId: kept, state: 'complete',
+      agentName: jobAgent.name, agentUid: jobAgent.uid, observedAt: checked.snapshot.job.finishedAt,
+      report: { verdict: 'passed', passed: 1, total: 1 },
+    });
+    const edited = await agentCall('agent_save', `${beforeEdit.agent}\nAn edit.`, ready.status.firstJob.id);
+    expect(edited.source?.agent).not.toBe(beforeEdit.source?.agent);
+    expect((await readFiles()).files.find(file => file.documentId === kept)).toMatchObject({ source: edited.source, localResult: savedResult });
+    expect.soft(await runCall('agent_run_status', ready.status.firstJob.id)).toMatchObject({ ok: true, snapshot: {
+      state: 'complete', report: { verdict: 'passed' }, source: beforeEdit.source,
+    } });
+    expect.soft(await runCall('agent_run', ready.status.firstJob.id)).toMatchObject({ ok: true, snapshot: {
+      state: 'running', report: null, source: edited.source,
+    } });
+    expect((await readFiles()).files.find(file => file.documentId === kept)?.localResult).toBeNull();
+    await vi.waitFor(async () => {
+      expect(await runCall('agent_run_status', ready.status.firstJob!.id)).toMatchObject({ ok: true, snapshot: {
+        state: 'complete', report: { verdict: 'passed', cases: [{ id: 'published-checksum' }] }, source: edited.source,
+      } });
+    });
+    expect((await readFiles()).files.find(file => file.documentId === kept)?.localResult).toMatchObject({ source: edited.source, report: { verdict: 'passed' } });
+
     await preview('scenario=jobUnreadable&speed=100');
     const unreadable = await setupStatus();
     expect(unreadable).toMatchObject({ ok: true, status: { selected: null } });

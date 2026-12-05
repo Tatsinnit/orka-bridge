@@ -173,8 +173,16 @@ pub fn draft_pair(model: &str, prompt: &str) -> Result<ParsedPair, ErrorKind> {
 }
 /// The saved agent's files: the drafted check becomes its first test (#289).
 pub fn job_files(model: &str, prompt: &str, draft: &Draft) -> Result<(String, String), ErrorKind> {
+    job_files_for_name(model, prompt, draft, "job")
+}
+pub fn job_files_for_name(
+    model: &str,
+    prompt: &str,
+    draft: &Draft,
+    name: &str,
+) -> Result<(String, String), ErrorKind> {
     Ok((
-        agent_file("job", model, &draft.tools, &draft.instructions)?,
+        agent_file(name, model, &draft.tools, &draft.instructions)?,
         tests_file(prompt, &draft.check)?,
     ))
 }

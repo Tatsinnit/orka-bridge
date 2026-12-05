@@ -280,6 +280,9 @@ impl AgentFolder {
     }
     pub(crate) fn seed_created(&self, root: &Dir, model: Option<&str>) -> io::Result<()> {
         let (agent, tests) = created_seed(&self.name, model)?;
+        self.seed_created_pair(root, &agent, &tests)
+    }
+    pub(crate) fn seed_created_pair(&self, root: &Dir, agent: &str, tests: &str) -> io::Result<()> {
         if self.repo.is_none() {
             replace(root, MARKER, &self.owner)?;
         }

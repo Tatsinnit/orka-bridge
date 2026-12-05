@@ -34,6 +34,11 @@
 .job-run-main, .job-run-side { display: grid; gap: var(--space-4); align-content: start; min-width: 0; }
 .job-run-card { display: grid; gap: var(--space-3); padding: var(--space-4) var(--space-5); }
 .job-run-card > * { margin: 0; }
+.job-run-keep { max-width: 520px; }
+.job-run-keep h2 { font: var(--type-card); letter-spacing: var(--tracking-card); }
+.job-run-keep label { font: var(--type-body); font-weight: 500; }
+.job-run-keep input { width: min(100%, 360px); font-family: var(--font-mono); }
+.job-run-keep .workspace-step-actions { margin-top: var(--space-1); }
 .job-run-status { font: var(--type-card); letter-spacing: var(--tracking-card); }
 .job-answer, .job-gaps { display: grid; gap: var(--space-2); padding-top: var(--space-3); border-top: 1px solid var(--color-border-strong); }
 .job-answer > *, .job-gaps > * { margin: 0; }

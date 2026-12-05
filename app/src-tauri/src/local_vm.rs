@@ -188,7 +188,17 @@ pub type FreshCheck<'a> = std::pin::Pin<
             + 'a,
     >,
 >;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkspaceIdentity {
+    pub installation: bridge_runtime_protocol::Uuid,
+    pub generation: u64,
+}
+
 pub trait LocalSession: Send {
+    /// From the installation journal, never renderer input or a probing guest request.
+    fn workspace_identity(&self) -> Option<WorkspaceIdentity> {
+        None
+    }
     /// From the installed guest build metadata, never a probing guest request.
     fn run_cancel_supported(&self) -> bool {
         false
@@ -1748,7 +1758,7 @@ impl LocalVm {
         }
         Ok(UpgradeCancelOutcome::Completed)
     }
-    /// Atomic Run/Chat admission, separate from each bounded VM request.
+    /// Atomic Run/Chat/Keep admission, separate from each bounded VM request.
     pub fn try_authoring(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         let state = self.inner.state.lock().unwrap();
         if state.stopped == Some(false)
@@ -2034,6 +2044,77 @@ impl LocalVm {
             let lost = live.lost();
             let result = used.and_then(|()| {
                 if !inner.ready() {
+                    return Err(RuntimeError::Closed);
+                }
+                result.ok_or(RuntimeError::Unavailable)
+            });
+            (result, lost)
+        })
+        .await
+        .map_err(|_| RuntimeError::Unavailable)?;
+        if lost {
+            self.retire_lost(boot);
+        }
+        result
+    }
+    /// Hold the current workspace's identity for a local authoring operation.
+    pub async fn with_authoring_identity<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(WorkspaceIdentity) -> T + Send + 'static,
+    ) -> Result<T, RuntimeError> {
+        let lease = self.try_authoring().ok_or(RuntimeError::Busy)?;
+        self.with_client_identity(Arc::new(lease), move |workspace, _| work(workspace))
+            .await
+    }
+    /// Hold live session custody under a previously acquired authoring lease.
+    pub async fn with_client_identity<T: Send + 'static>(
+        self: &Arc<Self>,
+        admission: Arc<tokio::sync::OwnedMutexGuard<()>>,
+        work: impl FnOnce(WorkspaceIdentity, &mut VmClient) -> T + Send + 'static,
+    ) -> Result<T, RuntimeError> {
+        let Some(boot) = self.inner.ready_boot() else {
+            return Err(RuntimeError::Unavailable);
+        };
+        let session = self
+            .inner
+            .session
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| RuntimeError::Busy)?;
+        let vm = self.clone();
+        let (result, lost) = tokio::task::spawn_blocking(move || {
+            // Release the session before admitting more authoring work, even if
+            // the caller drops its future while the blocking work is in progress.
+            let lease = admission;
+            let mut session = session;
+            if !vm.inner.ready() {
+                return (Err(RuntimeError::Closed), false);
+            }
+            let mut work = Some(work);
+            let mut result = None;
+            let Some(live) = session.as_mut() else {
+                return (Err(RuntimeError::Unavailable), false);
+            };
+            let Some(identity) = live.workspace_identity() else {
+                return (Err(RuntimeError::Unavailable), false);
+            };
+            if identity.installation.is_nil() || identity.generation == 0 {
+                return (Err(RuntimeError::Unavailable), false);
+            }
+            let used = live.with_client(&mut |installation, client| {
+                if !vm.authoring_current(&lease) {
+                    return Err(RuntimeError::Closed);
+                }
+                if installation != identity.installation {
+                    return Err(RuntimeError::RetainedState);
+                }
+                let work = work.take().ok_or(RuntimeError::Unavailable)?;
+                result = Some(work(identity, client));
+                Ok(())
+            });
+            let lost = live.lost();
+            let result = used.and_then(|()| {
+                if !vm.inner.ready() {
                     return Err(RuntimeError::Closed);
                 }
                 result.ok_or(RuntimeError::Unavailable)

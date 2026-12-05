@@ -26,6 +26,7 @@ macro_rules! with_app_commands {
             agent_run_cancel,
             agent_run_check_cancellation,
             job_run_start,
+            job_keep,
             agent_chat_status,
             agent_chat_send,
             agent_chat_reconnect,

@@ -5,7 +5,7 @@ use crate::{
         ErrorKind, NativeRunner, ParsedPair, RunCheckpoint, RunFuture, RunHandle, RunLimits,
         RunReport, RunTransport,
     },
-    local_vm::{LocalVm, LocalVmStatus},
+    local_vm::{LocalVm, LocalVmStatus, WorkspaceIdentity},
     overview::{LocalRunObservation, ReportSummary},
     pair_source::CapturedPair,
     runtime::client::VmClient,
@@ -83,6 +83,10 @@ pub struct JobOutcome {
     pub review: Option<crate::job_run::Review>,
     pub started_at: u64,
     pub finished_at: Option<u64>,
+    /// Opaque admission for preserving this exact completed result.
+    pub keep_token: Option<Uuid>,
+    /// The registered document after a successful Keep in this process.
+    pub kept_document_id: Option<DocumentId>,
 }
 /// A job to run: its id from the saved job and the sentence, checked by `valid_prompt`.
 #[derive(Clone)]
@@ -183,10 +187,159 @@ mod terminal_claim_tests {
         }
     }
 }
+#[cfg(test)]
+mod keep_tests {
+    use super::*;
+    use crate::{
+        engine::run::{CaseReport, Verdict},
+        job_run::{self, Check, Draft},
+    };
+
+    #[tokio::test]
+    async fn keep_promotes_the_original_job_result_for_designer_and_overview() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let agents = crate::agents::Agents::new(Some(home.path().into()), Some(data.path().into()));
+        let run = ExampleRun::with_history_root(
+            tokio::runtime::Handle::current(),
+            true,
+            Arc::new(AgentFolder::new(None)),
+            Some(data.path().into()),
+        );
+        let id = DocumentId(Uuid::new_v4());
+        let workspace = WorkspaceIdentity {
+            installation: Uuid::new_v4(),
+            generation: 1,
+        };
+        let token = Uuid::new_v4();
+        let model = "gpt-5.6-terra";
+        let prompt = "Summarize the release notes";
+        let draft = Draft {
+            instructions: "Summarize the notes.".into(),
+            tools: vec![],
+            check: Check::Contains {
+                value: "release".into(),
+            },
+        };
+        let (agent, tests) = job_run::job_files(model, prompt, &draft).unwrap();
+        let report = RunReport {
+            verdict: Verdict::Passed,
+            cases: vec![CaseReport {
+                id: "job".into(),
+                title: None,
+                question: prompt.into(),
+                phase: "Succeeded".into(),
+                answer: Some("The release is ready.".into()),
+                completed_tools: vec![],
+                assertions: vec![],
+                verdict: Verdict::Passed,
+            }],
+        };
+        let original = LocalRunObservation {
+            installation: workspace.installation,
+            document_id: id,
+            source: SnapshotId::of(agent.as_bytes(), tests.as_bytes()),
+            namespace: "orka-system".into(),
+            agent_name: "original-job".into(),
+            agent_uid: "original-uid".into(),
+            observed_at: 123,
+            state: RunState::Complete,
+            report: Some(summary(&report, true)),
+        };
+        run.4.record(original.clone()).unwrap();
+        {
+            let mut state = run.0.lock().unwrap();
+            state.observation = Some(original.clone());
+            let mut snapshot = RunSnapshot::idle(id);
+            snapshot.state = RunState::Complete;
+            snapshot.job = Some(JobOutcome {
+                keep_token: Some(token),
+                ..JobOutcome::default()
+            });
+            state.snapshots.insert(id, snapshot);
+            state.completed_jobs.insert(
+                id,
+                CompletedJob {
+                    prompt: prompt.into(),
+                    token,
+                    model: model.into(),
+                    draft,
+                    tests: tests.clone(),
+                    report,
+                    workspace,
+                    observation: original.clone(),
+                    kept_source: None,
+                },
+            );
+        }
+
+        assert_eq!(
+            run.keep_job(&agents, workspace, id, prompt, token, "saved-job"),
+            Ok(id)
+        );
+        let read_file = || {
+            crate::overview::saved_files_with_history(&agents, &run)
+                .files
+                .into_iter()
+                .find(|file| file.document_id == id)
+                .unwrap()
+        };
+        let saved = read_file();
+        let source = saved.source.unwrap();
+        assert_ne!(source, original.source);
+        assert_eq!(source.tests, original.source.tests);
+        let snapshot = run.0.lock().unwrap().snapshots[&id].clone();
+        assert_eq!(snapshot.source.as_ref(), Some(&source));
+        assert_eq!(snapshot.report.unwrap().verdict, Verdict::Passed);
+        let check_result = |row: LocalRunObservation| {
+            assert_eq!(row.source, source);
+            assert_eq!(row.document_id, id);
+            assert_eq!(row.installation, original.installation);
+            assert_eq!(row.namespace, original.namespace);
+            assert_eq!(row.agent_name, original.agent_name);
+            assert_eq!(row.agent_uid, original.agent_uid);
+            assert_eq!(row.observed_at, original.observed_at);
+            assert_eq!(row.state, RunState::Complete);
+            let report = row.report.unwrap();
+            assert_eq!(
+                (report.verdict, report.passed, report.total),
+                (Verdict::Passed, 1, 1)
+            );
+        };
+        check_result(saved.local_result.unwrap());
+        check_result(run.overview_observation().unwrap());
+        let history = run.local_results().unwrap();
+        assert_eq!(history.results.len(), 1);
+        assert_eq!(history.run_agents.len(), 1);
+
+        let folder = agents.get(id).unwrap();
+        let pair = folder.open().unwrap();
+        assert_eq!(pair.tests, tests);
+        folder.save(format!("{}\nAn edit.", pair.agent)).unwrap();
+        let edited = read_file();
+        let snapshot = &run.0.lock().unwrap().snapshots[&id];
+        assert_eq!(snapshot.source.as_ref(), Some(&source));
+        assert_ne!(edited.source.as_ref(), snapshot.source.as_ref());
+        check_result(edited.local_result.unwrap());
+    }
+}
+#[derive(Clone)]
+struct CompletedJob {
+    prompt: String,
+    token: Uuid,
+    model: String,
+    draft: crate::job_run::Draft,
+    tests: String,
+    report: RunReport,
+    workspace: WorkspaceIdentity,
+    observation: LocalRunObservation,
+    kept_source: Option<SnapshotId>,
+}
 #[derive(Default)]
 struct State {
     retired: bool,
     snapshots: HashMap<DocumentId, RunSnapshot>,
+    completed_jobs: HashMap<DocumentId, CompletedJob>,
     active: Option<DocumentRef>,
     observation: Option<LocalRunObservation>,
     recorded_current: bool,
@@ -249,6 +402,7 @@ impl ExampleRun {
         // installation-scoped history), but suppress all of its live projections.
         if state.active.is_none() {
             state.snapshots.clear();
+            state.completed_jobs.clear();
             state.recovery.clear();
             state.observation = None;
             state.recorded_current = false;
@@ -499,7 +653,13 @@ impl ExampleRun {
             // Acquire admission under the retirement lock, never carry an old
             // workspace's lease into a newly unretired live snapshot.
             let admission = vm.try_authoring();
-            if state.active.is_some()
+            let already_kept = matches!(source, Source::Job(_))
+                && state
+                    .completed_jobs
+                    .get(&id)
+                    .is_some_and(|completed| completed.kept_source.is_some());
+            if already_kept
+                || state.active.is_some()
                 || vm.status() != LocalVmStatus::Ready
                 || admission
                     .as_ref()
@@ -510,6 +670,7 @@ impl ExampleRun {
             }
             if state.retired {
                 state.snapshots.clear();
+                state.completed_jobs.clear();
                 state.recovery.clear();
                 state.observation = None;
                 state.recorded_current = false;
@@ -519,6 +680,10 @@ impl ExampleRun {
             state.recorded_current = false;
             state.stop = Some(sender);
             state.recovery.remove(&id);
+            let is_job = matches!(source, Source::Job(_));
+            if is_job {
+                state.completed_jobs.remove(&id);
+            }
             let snapshot = state
                 .snapshots
                 .entry(id)
@@ -533,7 +698,7 @@ impl ExampleRun {
             snapshot.stage = Some("capture");
             snapshot.model = None;
             snapshot.vendor = None;
-            snapshot.job = matches!(source, Source::Job(_)).then(|| JobOutcome {
+            snapshot.job = is_job.then(|| JobOutcome {
                 stage: "draft",
                 started_at: crate::overview::now(),
                 ..JobOutcome::default()
@@ -698,12 +863,8 @@ impl ExampleRun {
         let worker = self.clone();
         let observing = target.clone();
         if target
-            .with_client(move |installation, client| {
-                if !observing.authoring_current(&admission) {
-                    worker.fail(id, "session");
-                    return;
-                }
-                runtime.block_on(worker.execute_job(installation, client, observing, job, stop));
+            .with_client_identity(admission, move |workspace, client| {
+                runtime.block_on(worker.execute_job(workspace, client, observing, job, stop));
                 if let Some(outcome) = worker
                     .0
                     .lock()
@@ -715,7 +876,7 @@ impl ExampleRun {
                     outcome.finished_at.get_or_insert_with(crate::overview::now);
                 }
                 // Every stage's Agent was recorded; only the job's run stays referenced.
-                worker.cleanup(installation, client);
+                worker.cleanup(workspace.installation, client);
             })
             .await
             .is_err()
@@ -807,13 +968,14 @@ impl ExampleRun {
     /// Drafts (unless a draft for this sentence is saved), runs, then reviews.
     async fn execute_job(
         &self,
-        installation: Uuid,
+        workspace: WorkspaceIdentity,
         client: &mut VmClient,
         vm: Arc<LocalVm>,
         job: JobInput,
         stop: watch::Receiver<bool>,
     ) {
         use crate::job_run;
+        let installation = workspace.installation;
         let id = job.id;
         if *stop.borrow() {
             self.cancelled_before_start(id);
@@ -903,12 +1065,13 @@ impl ExampleRun {
                 .map(|case| case.completed_tools.clone())
                 .unwrap_or_default();
         });
+        let observe_job = || job_observation(id, installation, &job_handle, &job_report);
         let Some(answer) = answer else {
-            self.finish_job(id, installation, &job_handle, job_report, None, &stop);
+            self.finish_job(id, observe_job(), None, None, &stop);
             return;
         };
         let Ok(pair) = job_run::review_pair(&model, &job.prompt, &answer) else {
-            self.finish_job(id, installation, &job_handle, job_report, Some(None), &stop);
+            self.finish_job(id, observe_job(), Some(None), None, &stop);
             return;
         };
         self.update_job(id, |outcome| outcome.stage = "review");
@@ -917,18 +1080,34 @@ impl ExampleRun {
             .await;
         let Some((_, review_report)) = end else {
             // The job itself finished: history keeps its run, so cleanup removes the reviewer.
-            self.keep_job_history(id, installation, &job_handle, &job_report);
+            self.keep_job_history(observe_job());
             return;
         };
+        let observation = observe_job();
         let review = first_answer(&review_report).and_then(job_run::parse_review);
-        self.finish_job(
-            id,
-            installation,
-            &job_handle,
-            job_report,
-            Some(review),
-            &stop,
-        );
+        let completed = if job_report.verdict == crate::engine::run::Verdict::Passed
+            && review
+                .as_ref()
+                .is_some_and(|review| review.verdict == crate::job_run::ReviewVerdict::Done)
+        {
+            job_run::job_files(&model, &job.prompt, &draft)
+                .ok()
+                .zip(observation.clone())
+                .map(|((_, tests), observation)| CompletedJob {
+                    prompt: job.prompt.clone(),
+                    token: Uuid::new_v4(),
+                    model: model.clone(),
+                    draft,
+                    tests,
+                    report: job_report.clone(),
+                    workspace,
+                    observation,
+                    kept_source: None,
+                })
+        } else {
+            None
+        };
+        self.finish_job(id, observation, Some(review), completed, &stop);
     }
     fn update_job(&self, id: DocumentId, change: impl FnOnce(&mut JobOutcome)) {
         let mut state = self.0.lock().unwrap();
@@ -941,26 +1120,9 @@ impl ExampleRun {
     }
     /// The job's own run in history, as not tested: the drafted check graded it, not a
     /// test the person wrote. Leaves the snapshot alone; aux stages become unreferenced.
-    fn keep_job_history(
-        &self,
-        id: DocumentId,
-        installation: Uuid,
-        handle: &RunHandle,
-        report: &RunReport,
-    ) {
-        let Some(agent) = handle.agent() else {
+    fn keep_job_history(&self, observation: Option<LocalRunObservation>) {
+        let Some(observation) = observation else {
             return;
-        };
-        let observation = LocalRunObservation {
-            installation,
-            document_id: id,
-            source: handle.snapshot().clone(),
-            namespace: agent.namespace.clone(),
-            agent_name: agent.name.clone(),
-            agent_uid: agent.uid.clone(),
-            observed_at: crate::overview::now(),
-            state: RunState::Complete,
-            report: Some(summary(report, true)),
         };
         {
             let mut state = self.0.lock().unwrap();
@@ -997,15 +1159,14 @@ impl ExampleRun {
     fn finish_job(
         &self,
         id: DocumentId,
-        installation: Uuid,
-        handle: &RunHandle,
-        report: RunReport,
+        observation: Option<LocalRunObservation>,
         review: Option<Option<crate::job_run::Review>>,
+        completed: Option<CompletedJob>,
         stop: &watch::Receiver<bool>,
     ) {
         // Claim the end before any history I/O, so Stop can't be accepted after the work is done.
         let stopped = self.stopped_between(id, stop, RunState::Complete);
-        self.keep_job_history(id, installation, handle, &report);
+        self.keep_job_history(observation);
         let error = match &review {
             None => Some("answer"),
             Some(None) => Some("review"),
@@ -1024,11 +1185,104 @@ impl ExampleRun {
             if let Some(outcome) = &mut snapshot.job {
                 outcome.review = review.flatten();
                 outcome.finished_at = Some(crate::overview::now());
+                outcome.keep_token = completed.as_ref().map(|completed| completed.token);
+            }
+            if !state.retired {
+                if let Some(completed) = completed {
+                    state.completed_jobs.insert(id, completed);
+                }
             }
         }
         if let Some(error) = error {
             self.fail(id, error);
         }
+    }
+    pub fn keep_job(
+        &self,
+        agents: &crate::agents::Agents,
+        workspace: WorkspaceIdentity,
+        id: DocumentId,
+        prompt: &str,
+        token: Uuid,
+        name: &str,
+    ) -> Result<DocumentId, &'static str> {
+        let mut state = self
+            .0
+            .lock()
+            .map_err(|_| "The job result is unavailable.")?;
+        let completed = state
+            .completed_jobs
+            .get(&id)
+            .filter(|completed| {
+                !state.retired
+                    && completed.token == token
+                    && completed.prompt == prompt
+                    && completed.workspace == workspace
+            })
+            .cloned()
+            .ok_or("This job result can no longer be kept. Run the job again.")?;
+        let (agent, tests) = crate::job_run::job_files_for_name(
+            &completed.model,
+            &completed.prompt,
+            &completed.draft,
+            name,
+        )
+        .map_err(|_| "The generated agent files are invalid.")?;
+        if tests != completed.tests {
+            return Err("The checked job files no longer match. Run the job again.");
+        }
+        let source = SnapshotId::of(agent.as_bytes(), tests.as_bytes());
+        if completed.kept_source.as_ref() == Some(&source) {
+            return Ok(id);
+        }
+        state
+            .snapshots
+            .get(&id)
+            .filter(|snapshot| {
+                snapshot.state == RunState::Complete
+                    && snapshot.error.is_none()
+                    && snapshot
+                        .job
+                        .as_ref()
+                        .is_some_and(|outcome| outcome.keep_token == Some(token))
+            })
+            .ok_or("This job result can no longer be kept. Run the job again.")?;
+        let kept = agents.create_from_pair(id, name, &agent, &tests)?;
+        let snapshot = state
+            .snapshots
+            .get_mut(&id)
+            .ok_or("The job result is unavailable.")?;
+        snapshot.document_id = kept;
+        snapshot.state = RunState::Complete;
+        snapshot.busy = None;
+        let mut observation = completed.observation;
+        observation.source = source.clone();
+        observation.report = Some(ReportSummary::from(&completed.report));
+        snapshot.source = Some(source.clone());
+        snapshot.report = Some(completed.report);
+        snapshot.job = None;
+        snapshot.acknowledged.clear();
+        snapshot.pending = None;
+        snapshot.error = None;
+        snapshot.stage = Some("done");
+        if let Some(record) = state.completed_jobs.get_mut(&id) {
+            record.kept_source = Some(source);
+        }
+        // Promote only this run's live observation; a later run may already own it.
+        if let Some(live) = &mut state.observation {
+            if live.document_id == id
+                && live.installation == observation.installation
+                && live.namespace == observation.namespace
+                && live.agent_uid == observation.agent_uid
+            {
+                *live = observation.clone();
+            }
+        }
+        drop(state);
+        // The caller still holds VM session custody. As with other run history,
+        // a storage failure affects history availability, not the saved agent.
+        let _ = self.4.record(observation);
+        Ok(kept)
     }
     /// One pair, submitted and observed. Only the last stage claims the run's end;
     /// earlier stages hand back their report unless Stop or a failure ended the run.
@@ -1216,7 +1470,26 @@ impl ExampleRun {
         }
     }
 }
-/// A job's run is recorded as not tested: no stage report is the job's own pass.
+fn job_observation(
+    id: DocumentId,
+    installation: Uuid,
+    handle: &RunHandle,
+    report: &RunReport,
+) -> Option<LocalRunObservation> {
+    let agent = handle.agent()?;
+    Some(LocalRunObservation {
+        installation,
+        document_id: id,
+        source: handle.snapshot().clone(),
+        namespace: agent.namespace.clone(),
+        agent_name: agent.name.clone(),
+        agent_uid: agent.uid.clone(),
+        observed_at: crate::overview::now(),
+        state: RunState::Complete,
+        report: Some(summary(report, true)),
+    })
+}
+/// Until Keep, a job's run is recorded as not tested: no stage report is the job's own pass.
 fn summary(report: &RunReport, job: bool) -> ReportSummary {
     if !job {
         return ReportSummary::from(report);

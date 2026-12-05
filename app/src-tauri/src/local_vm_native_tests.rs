@@ -308,6 +308,12 @@ mod infrastructure_tests {
         }
     }
     impl LocalSession for TestSession {
+        fn workspace_identity(&self) -> Option<WorkspaceIdentity> {
+            Some(WorkspaceIdentity {
+                installation: Uuid::from_u128(42),
+                generation: 1,
+            })
+        }
         fn with_client(
             &mut self,
             work: &mut dyn FnMut(Uuid, &mut VmClient) -> Result<(), RuntimeError>,
@@ -396,6 +402,44 @@ mod infrastructure_tests {
         })
         .await
         .unwrap();
+    }
+    #[tokio::test]
+    async fn identity_bound_keep_blocks_run_admission_while_it_holds_the_session() {
+        let probe = Arc::new(Probe {
+            state: AtomicU8::new(1),
+            ..Probe::default()
+        });
+        let vm = LocalVm::new(Arc::new(Factory(probe)));
+        vm.start();
+        phase(&vm, LocalVmStatus::Ready).await;
+
+        let competing = vm.clone();
+        let (identity, session_held, can_admit) = vm
+            .with_authoring_identity(move |identity| {
+                // Stand in for Keep's local save while it holds the live VM session.
+                (
+                    identity,
+                    competing.inner.session.try_lock().is_err(),
+                    competing.try_authoring().is_some(),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(identity.installation, Uuid::from_u128(42));
+        assert!(session_held);
+        assert!(
+            !can_admit,
+            "Run could be admitted while Keep holds the session"
+        );
+        let run_lease = vm.try_authoring().expect("Keep must release its lease");
+        assert!(matches!(
+            vm.with_authoring_identity(|_| panic!("Keep must not enter during Run"))
+                .await,
+            Err(RuntimeError::Busy)
+        ));
+        assert!(vm.authoring_current(&run_lease));
+        drop(run_lease);
+        vm.shutdown().await.unwrap();
     }
     #[tokio::test]
     async fn starting_infrastructure_locks_credentials_and_connect_until_ready() {

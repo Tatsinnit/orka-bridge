@@ -574,6 +574,32 @@ async fn job_run_start(
     .map_err(|_| "The job could not be started.")?
 }
 
+/// Keeps one exact checked first-job result as a Bridge-owned agent pair.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn job_keep(
+    id: DocumentId,
+    prompt: String,
+    result_token: bridge_runtime_protocol::Uuid,
+    name: String,
+    agents: tauri::State<'_, Arc<Agents>>,
+    jobs: tauri::State<'_, Arc<FirstJobStore>>,
+    state: tauri::State<'_, Arc<bridge_engine::example_run::ExampleRun>>,
+    vm: tauri::State<'_, Arc<LocalVm>>,
+) -> Result<DocumentId, &'static str> {
+    let agents = agents.inner().clone();
+    let jobs = jobs.inner().clone();
+    let state = state.inner().clone();
+    vm.with_authoring_identity(move |workspace| {
+        jobs.with_saved_job(id, &prompt, |job| {
+            state.keep_job(&agents, workspace, id, &job.prompt, result_token, &name)
+        })
+        .map_err(|_| "The saved job is no longer available.")?
+    })
+    .await
+    .map_err(|_| "The job cannot be kept while the workspace is changing. Try again.")?
+}
+
 type Clusters<'a> = tauri::State<'a, bridge_engine::clusters::commands::ClusterSession>;
 /// The selected place for one command: the local workspace, or the cluster named by the
 /// renderer's opaque ids for a target and AI connection already confirmed in this run.

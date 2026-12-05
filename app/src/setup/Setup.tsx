@@ -38,7 +38,7 @@ const failureKey = (status?: SetupStatus) => status?.workspaceFailure ? `${statu
 export type UpgradeNotice = 'recovery' | 'required' | 'error' | 'unknown' | 'checking' | 'busy';
 // showCluster opens a remembered cluster's card, or Add a cluster without one, as the Clusters list does; showLocal opens This computer.
 export type LocalClusterControl = { showPlaces: () => void; showLocal: () => void; showCluster: (place?: Place, selected?: boolean) => void };
-export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onModelState, onWelcome, onLaunch, onExampleName, firstCheck, firstPass, modelUnavailable, firstTestResult, initialAutomatic, onCheckFirstTest, onStarting, onWorkspaceAction, onPlace, placeChoice, place, accessLost = false, onLocalView, onWorkspaceMode, guided = false, onSetUpLater, onJobDone, onJobResult, active = true, onView }: {
+export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onModelState, onWelcome, onLaunch, onExampleName, firstCheck, firstPass, modelUnavailable, firstTestResult, initialAutomatic, onCheckFirstTest, onStarting, onWorkspaceAction, onPlace, placeChoice, place, accessLost = false, onLocalView, onWorkspaceMode, guided = false, onSetUpLater, onJobDone, onJobKept, onJobResult, active = true, onView }: {
   ref?: Ref<LocalClusterControl>;
   onOpenExample: () => void; onOpenAgent?: () => void; active?: boolean;
   onStatus?: (status: SetupStatus | undefined) => void;
@@ -67,6 +67,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   guided?: boolean; onSetUpLater?: () => void;
   // Leaving a saved job's run screen for its workspace: during the guided first run, that ends guidance.
   onJobDone?: () => void;
+  onJobKept?: (documentId: string) => void;
   // Whether a saved job's run screen is showing its result, for the title bar's steps.
   onJobResult?: (shown: boolean) => void;
 }) {
@@ -547,7 +548,7 @@ export default function Setup({ ref, onOpenExample, onOpenAgent, onStatus, onMod
   const downloaded = status?.workspaceFreshPlan?.image.kind === 'cached';
   // On a build without the local cluster the cluster route is the way on: the Clusters list, with This computer's reason beside Add a cluster.
   if (welcome && status) return <Welcome titleId={titleId} onStart={startJob} onExample={start} onCluster={localOff ? start : () => chooseCluster()} unavailable={localOff} requirements={requirements} downloaded={downloaded} />;
-  if (jobRunMode && firstJob) return <JobRun key={firstJob.id} job={firstJob} active={active} guided={guided} discarding={discardingJob} discardError={jobError} onDiscard={() => { void discardJob(); }} onResultAvailable={recordJobResult} onResultInvalidated={clearJobResult} resultSeen={jobResultReady} onManageConnection={() => { focusJobResult.current = true; setLeaveJobRun(true); setPanel('local'); }} onBack={() => { focusJobResult.current = !onJobDone; setLeaveJobRun(true); setPanel('local'); onJobDone?.(); }} />;
+  if (jobRunMode && firstJob) return <JobRun key={firstJob.id} job={firstJob} active={active} guided={guided} discarding={discardingJob} discardError={jobError} onDiscard={() => { void discardJob(); }} onKept={onJobKept} onResultAvailable={recordJobResult} onResultInvalidated={clearJobResult} resultSeen={jobResultReady} onManageConnection={() => { focusJobResult.current = true; setLeaveJobRun(true); setPanel('local'); }} onBack={() => { focusJobResult.current = !onJobDone; setLeaveJobRun(true); setPanel('local'); onJobDone?.(); }} />;
   if (firstJobUnreadable) return <div className="places-workspace">
     <div className="workspace-heading places-heading"><h1 ref={heading} tabIndex={-1} id={titleId}>Saved job needs attention</h1></div>
     <section className="card first-job-unreadable" aria-label="Unreadable saved job">

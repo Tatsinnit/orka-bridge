@@ -6,7 +6,7 @@ type Assertion = { id: string; kind: 'contains' | 'toolCalled'; expected: string
 type Case = { id: string; title?: string; question: string; phase: string; answer: string | null; completedTools: string[]; assertions: Assertion[]; verdict: Verdict };
 type Receipt = { kind: 'Agent' | 'Task'; name: string; uid: string };
 export type JobReview = { verdict: 'done' | 'partly' | 'notDone'; summary: string; gaps: string[] };
-export type JobOutcome = { stage: 'draft' | 'run' | 'review'; instructions: string | null; tools: string[]; answer: string | null; used: string[]; review: JobReview | null; startedAt: number; finishedAt: number | null };
+export type JobOutcome = { stage: 'draft' | 'run' | 'review'; instructions: string | null; tools: string[]; answer: string | null; used: string[]; review: JobReview | null; startedAt: number; finishedAt: number | null; keepToken?: string | null; keptDocumentId?: string | null };
 export const errors = {
   session: 'The running local VM is not available for Run.',
   unsupportedTool: unsupportedToolMessage,
@@ -34,15 +34,22 @@ const byteLength = (value: string) => new TextEncoder().encode(value).length;
 const meaningful = (value: string) => value.replace(/[\p{Cc}\p{Cf}\p{Mn}]/gu, '').trim().length > 0;
 const plain = (value: unknown, max: number): value is string => typeof value === 'string' && value.trim().length > 0 && byteLength(value) <= max && ![...value].some(character => /\p{Cc}/u.test(character));
 function isJobOutcome(value: unknown): value is JobOutcome {
-  if (!record(value, ['stage', 'instructions', 'tools', 'answer', 'used', 'review', 'startedAt', 'finishedAt'])
+  const keys = ['stage', 'instructions', 'tools', 'answer', 'used', 'review', 'startedAt', 'finishedAt'];
+  if (typeof value === 'object' && value !== null) {
+    if ('keepToken' in value) keys.push('keepToken');
+    if ('keptDocumentId' in value) keys.push('keptDocumentId');
+  }
+  if (!record(value, keys)
     || !['draft', 'run', 'review'].includes(value.stage as string)
     || !(value.instructions === null || typeof value.instructions === 'string' && meaningful(value.instructions) && byteLength(value.instructions) <= 4096 && !value.instructions.includes('\0'))
     || !(value.answer === null || typeof value.answer === 'string' && meaningful(value.answer) && byteLength(value.answer) <= 1048576 && !value.answer.includes('\0'))
     || !Array.isArray(value.tools) || value.tools.length > 1 || !value.tools.every(tool => tool === 'web_fetch')
     || !Array.isArray(value.used) || value.used.length > 6000 || !value.used.every(tool => text(tool))
     || value.stage !== 'draft' && value.instructions === null
-    || !safeTime(value.startedAt) || !(value.finishedAt === null || safeTime(value.finishedAt))) return false;
-  if (value.review === null) return true;
+    || !safeTime(value.startedAt) || !(value.finishedAt === null || safeTime(value.finishedAt))
+    || !(!('keepToken' in value) || value.keepToken === null || isDocumentId(value.keepToken))
+    || !(!('keptDocumentId' in value) || value.keptDocumentId === null || isDocumentId(value.keptDocumentId))) return false;
+  if (value.review === null) return !value.keepToken && !value.keptDocumentId;
   return record(value.review, ['verdict', 'summary', 'gaps'])
     && ['done', 'partly', 'notDone'].includes(value.review.verdict as string)
     && plain(value.review.summary, 500)
@@ -101,6 +108,15 @@ export async function runCall(command: 'agent_run_status' | 'agent_run' | 'agent
   if (!isTauri()) return { ok: false, message: 'Run is available only in the native app.' };
   try { const value = await invoke<unknown>(command, { documentId, ...(bundledExample ? { bundledExample: true, ...(attemptId ? { attemptId } : {}) } : {}) }); if (isRunSnapshot(value) && value.documentId === documentId && 'busy' in value) return { ok: true, snapshot: value }; } catch { /* Never expose native errors or diagnostics. */ }
   return { ok: false, message: 'Run information is not supported by this build.' };
+}
+
+export async function jobKeep(id: string, prompt: string, resultToken: string, name: string): Promise<{ ok: true; documentId: string } | { ok: false; message: string }> {
+  if (!isTauri() || !isDocumentId(id) || !isDocumentId(resultToken)) return { ok: false, message: 'The job could not be kept.' };
+  try {
+    const value = await invoke<unknown>('job_keep', { id, prompt, resultToken, name });
+    if (isDocumentId(value) && value === id) return { ok: true, documentId: value };
+  } catch { /* Keep the reviewed result on screen; native diagnostics stay private. */ }
+  return { ok: false, message: 'The agent could not be kept. Try again or choose another name.' };
 }
 
 export async function jobRunStart(id: string, prompt: string): Promise<{ ok: true; snapshot: RunSnapshot } | { ok: false; message: string; unadmitted?: boolean }> {

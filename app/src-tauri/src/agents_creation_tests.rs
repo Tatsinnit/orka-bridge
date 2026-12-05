@@ -1,4 +1,5 @@
 use super::*;
+use bridge_runtime_protocol::Uuid;
 use std::{fs, path::Path};
 
 fn owner(home: &Path, data: &Path) -> Agents {
@@ -297,6 +298,199 @@ fn restart_recovers_complete_staged_or_published_exact_directory() {
         assert!(value.get("pending").is_none());
         assert!(restarted.create("helper", None).is_err());
     }
+}
+
+#[test]
+fn creation_from_pair_publishes_exact_bytes_and_retries_by_fixed_id() {
+    let home = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let agents = owner(home.path(), data.path());
+    let id = DocumentId(Uuid::new_v4());
+    let (agent, tests) = checked_pair("job-12345678");
+
+    assert_eq!(
+        agents
+            .create_from_pair(id, "job-12345678", &agent, &tests)
+            .unwrap(),
+        id
+    );
+    assert_eq!(
+        agents
+            .create_from_pair(id, "job-12345678", &agent, &tests)
+            .unwrap(),
+        id,
+        "an exact retry returns the published document"
+    );
+    let pair = agents.get(id).unwrap().open().unwrap();
+    assert_eq!(pair.agent, agent);
+    assert_eq!(pair.tests, tests);
+    assert_eq!(agents.list().unwrap().len(), 2);
+
+    assert!(agents
+        .create_from_pair(id, "different-name", &agent, &tests)
+        .is_err());
+    assert!(agents
+        .create_from_pair(id, "job-12345678", &agent, "different test bytes")
+        .is_err());
+    assert_eq!(agents.get(id).unwrap().open().unwrap().agent, pair.agent);
+}
+
+fn checked_pair(name: &str) -> (String, String) {
+    (
+        format!(
+            "---\nname: {name:?}\nmodel: \"model/example\"\nkmx:\n  schemaVersion: 1\n  runtime: orka\n---\n\nFetch the page and return its title.\n"
+        ),
+        "---\nschemaVersion: 1\n---\n\n```yaml agent-test\nid: job\ninput: \"Read https://example.com\"\nassertions:\n  - id: check\n    type: contains\n    value: \"Example Domain\"\n```\n".into(),
+    )
+}
+
+#[test]
+fn pair_failure_before_pending_removes_the_stage_and_exact_retry_succeeds() {
+    let home = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let agents = owner(home.path(), data.path());
+    let id = DocumentId(Uuid::new_v4());
+    let (agent, tests) = checked_pair("job-12345678");
+
+    let failed = agents.create_from_pair_with_hook(id, "job-12345678", &agent, &tests, |point| {
+        if point == "before-pending" {
+            Err("injected failure")
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(failed, Err("injected failure"));
+    assert_eq!(
+        agents.list().unwrap().len(),
+        1,
+        "no blank agent is registered"
+    );
+    assert!(!folder(home.path(), "job-12345678").exists());
+    let stages: Vec<_> = fs::read_dir(folder(home.path(), ""))
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".bridge-create-")
+        })
+        .collect();
+    assert!(stages.is_empty(), "the unjournaled stage is removed");
+
+    assert_eq!(
+        agents
+            .create_from_pair(id, "job-12345678", &agent, &tests)
+            .unwrap(),
+        id
+    );
+    assert_eq!(agents.get(id).unwrap().open().unwrap().tests, tests);
+    assert_eq!(
+        fs::read_dir(folder(home.path(), ""))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".bridge-create-"))
+            .count(),
+        0,
+        "the successful retry leaves no stage"
+    );
+}
+
+#[test]
+fn pair_failure_after_publish_recovers_exact_retry_and_refuses_differences() {
+    let home = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let agents = owner(home.path(), data.path());
+    let id = DocumentId(Uuid::new_v4());
+    let (agent, tests) = checked_pair("job-12345678");
+
+    let failed = agents.create_from_pair_with_hook(id, "job-12345678", &agent, &tests, |point| {
+        if point == "after-publish" {
+            Err("reply lost")
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(failed, Err("reply lost"));
+    assert!(folder(home.path(), "job-12345678").exists());
+
+    let restarted = owner(home.path(), data.path());
+    let (other_agent, other_tests) = checked_pair("different-name");
+    assert!(restarted
+        .create_from_pair(id, "different-name", &other_agent, &other_tests)
+        .is_err());
+    assert_eq!(
+        restarted
+            .create_from_pair(id, "job-12345678", &agent, &tests)
+            .unwrap(),
+        id
+    );
+    let (different_agent, different_tests) = (
+        agent.replace("Fetch the page", "Read the page"),
+        tests.replace("Example Domain", "A different title"),
+    );
+    assert!(restarted
+        .create_from_pair(id, "job-12345678", &different_agent, &different_tests,)
+        .is_err());
+    let pair = restarted.get(id).unwrap().open().unwrap();
+    assert_eq!(pair.agent, agent);
+    assert_eq!(pair.tests, tests);
+}
+
+#[test]
+fn a_late_pair_name_collision_allows_the_same_job_to_retry_with_a_free_name() {
+    let home = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let agents = owner(home.path(), data.path());
+    let id = DocumentId(Uuid::new_v4());
+    let name = "job-12345678";
+    let root = folder(home.path(), name);
+    let (agent, tests) = checked_pair(name);
+    assert!(agents
+        .create_from_pair_with_hook(id, name, &agent, &tests, |point| {
+            if point == "before-pending" {
+                fs::create_dir(&root).unwrap();
+                fs::write(root.join("keep"), b"creator bytes").unwrap();
+            }
+            Ok(())
+        })
+        .unwrap_err()
+        .contains("Choose another name"));
+    assert_eq!(fs::read(root.join("keep")).unwrap(), b"creator bytes");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+    let restarted = owner(home.path(), data.path());
+    let next = "different-name";
+    let (agent, tests) = checked_pair(next);
+    assert_eq!(
+        restarted
+            .create_from_pair(id, next, &agent, &tests)
+            .unwrap(),
+        id
+    );
+    let kept = restarted.get(id).unwrap().open().unwrap();
+    assert_eq!((kept.agent, kept.tests), (agent, tests));
+    assert_eq!(fs::read(root.join("keep")).unwrap(), b"creator bytes");
+    assert_eq!(fs::read_dir(folder(home.path(), "")).unwrap().count(), 2);
+}
+
+#[test]
+fn pair_publication_never_replaces_a_name_collision() {
+    let home = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let root = folder(home.path(), "job-12345678");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("keep"), b"creator bytes").unwrap();
+    let (agent, tests) = checked_pair("job-12345678");
+
+    assert!(owner(home.path(), data.path())
+        .create_from_pair(DocumentId(Uuid::new_v4()), "job-12345678", &agent, &tests)
+        .is_err());
+    assert_eq!(fs::read(root.join("keep")).unwrap(), b"creator bytes");
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
 }
 
 #[test]

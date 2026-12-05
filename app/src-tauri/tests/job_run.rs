@@ -1,10 +1,13 @@
 //! A job drafted, run and reviewed against a fake guest. The fake answers each Task by its
 //! Agent's role (drafter, job, reviewer), so no model is ever called.
 use bridge_engine::{
-    agent_folder::{AgentFolder, DocumentId},
+    agent_folder::DocumentId,
+    agents::Agents,
     example_run::{ExampleRun, JobInput, RunSnapshot, RunState},
     job_run::ReviewVerdict,
-    local_vm::{LocalFactory, LocalSession, LocalVm, LocalVmStatus, StartFuture},
+    local_vm::{
+        LocalFactory, LocalSession, LocalVm, LocalVmStatus, StartFuture, WorkspaceIdentity,
+    },
     runtime::{client::VmClient, types::RuntimeError},
 };
 use bridge_runtime_protocol::*;
@@ -300,16 +303,19 @@ impl Read for Channel {
         self.input.read(bytes)
     }
 }
-struct Session(VmClient, Uuid);
+struct Session(VmClient, WorkspaceIdentity);
 impl LocalSession for Session {
     fn run_cancel_supported(&self) -> bool {
         true
+    }
+    fn workspace_identity(&self) -> Option<WorkspaceIdentity> {
+        Some(self.1)
     }
     fn with_client(
         &mut self,
         work: &mut dyn FnMut(Uuid, &mut VmClient) -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
-        work(self.1, &mut self.0)
+        work(self.1.installation, &mut self.0)
     }
     fn execute(
         &mut self,
@@ -341,6 +347,8 @@ impl LocalFactory for Factory {
 struct Fixture {
     vm: Arc<LocalVm>,
     run: Arc<ExampleRun>,
+    agents: Arc<Agents>,
+    identity: WorkspaceIdentity,
     script: Arc<Script>,
     home: tempfile::TempDir,
 }
@@ -365,7 +373,13 @@ async fn fixture_with(script: Arc<Script>, connected: bool) -> Fixture {
         },
     )
     .unwrap();
-    let vm = LocalVm::new(Arc::new(Factory(Mutex::new(Some(Session(client, id))))));
+    let identity = WorkspaceIdentity {
+        installation: id,
+        generation: 1,
+    };
+    let vm = LocalVm::new(Arc::new(Factory(Mutex::new(Some(Session(
+        client, identity,
+    ))))));
     vm.start();
     for _ in 0..100 {
         if vm.status() == LocalVmStatus::Ready {
@@ -375,15 +389,21 @@ async fn fixture_with(script: Arc<Script>, connected: bool) -> Fixture {
     }
     assert_eq!(vm.status(), LocalVmStatus::Ready);
     let home = tempfile::tempdir().unwrap();
+    let agents = Arc::new(Agents::new(
+        Some(home.path().into()),
+        Some(home.path().join("data")),
+    ));
     let run = ExampleRun::with_history_root(
         tokio::runtime::Handle::current(),
         true,
-        Arc::new(AgentFolder::new(Some(home.path().join("agents")))),
+        agents.sample(),
         Some(home.path().join("data")),
     );
     Fixture {
         vm,
         run,
+        agents,
+        identity,
         script,
         home,
     }
@@ -463,6 +483,155 @@ async fn job_is_drafted_run_and_reviewed_and_only_its_own_run_is_kept() {
     assert_eq!(cleaned.len(), 2);
     assert!(!cleaned.contains(&job_agent));
     assert!(!f.run.is_active());
+    f.vm.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_passed_done_job_keeps_the_exact_pair_once_and_refuses_stale_evidence() {
+    let f = fixture(Script::new()).await;
+    let input = job(PROMPT);
+    f.run.start_job(f.vm.clone(), input.clone()).unwrap();
+    let done = finished(&f, input.id).await;
+    let token = done.job.unwrap().keep_token.expect("keepable completion");
+    let id = serde_json::to_value(input.id)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .replace('-', "");
+    let name = format!("job-{}", &id[..8]);
+    let kept = f
+        .run
+        .keep_job(&f.agents, f.identity, input.id, PROMPT, token, &name)
+        .unwrap();
+    assert_eq!(kept, input.id);
+    let pair = f.agents.get(input.id).unwrap().open().unwrap();
+    let draft = bridge_engine::job_run::parse_draft(DRAFT).unwrap();
+    let (expected_agent, expected_tests) =
+        bridge_engine::job_run::job_files_for_name(MODEL, PROMPT, &draft, &name).unwrap();
+    assert_eq!(pair.agent, expected_agent);
+    assert_eq!(pair.tests, expected_tests);
+    let kept_status = f.run.status_document(&f.vm, input.id);
+    assert!(
+        kept_status.job.is_none(),
+        "registered agents read as ordinary agents"
+    );
+    assert_eq!(
+        kept_status.report.unwrap().verdict,
+        bridge_engine::engine::run::Verdict::Passed
+    );
+    assert_eq!(kept_status.source, Some(pair.source.clone()));
+    assert_eq!(
+        f.run
+            .keep_job(&f.agents, f.identity, input.id, PROMPT, token, &name,)
+            .unwrap(),
+        input.id,
+        "an uncertain IPC reply can retry the exact Keep"
+    );
+    assert!(f
+        .run
+        .keep_job(
+            &f.agents,
+            f.identity,
+            input.id,
+            PROMPT,
+            token,
+            "different-name",
+        )
+        .is_err());
+
+    let refused = f.run.start_job(f.vm.clone(), input.clone()).unwrap();
+    assert_eq!(refused.state, RunState::Complete, "a kept job cannot rerun");
+
+    let changed_tests = pair.tests.replace("\"web_fetch\"", "\"file_read\"");
+    std::fs::write(
+        f.home
+            .path()
+            .join("Orka/agents")
+            .join(&name)
+            .join(format!("{name}.agent.test.md")),
+        changed_tests,
+    )
+    .unwrap();
+    let changed_pair = f.agents.get(input.id).unwrap().inspect().unwrap().unwrap();
+    let after_edit = f.run.status_document(&f.vm, input.id);
+    assert_eq!(
+        after_edit.report.unwrap().verdict,
+        bridge_engine::engine::run::Verdict::Passed
+    );
+    assert_ne!(after_edit.source.unwrap().tests, changed_pair.source.tests);
+    f.vm.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_started_rerun_invalidates_the_previous_keep_token() {
+    let f = fixture(Script::new()).await;
+    let input = job(PROMPT);
+    f.run.start_job(f.vm.clone(), input.clone()).unwrap();
+    let token = finished(&f, input.id)
+        .await
+        .job
+        .unwrap()
+        .keep_token
+        .unwrap();
+    f.run.start_job(f.vm.clone(), input.clone()).unwrap();
+    assert!(f
+        .run
+        .keep_job(
+            &f.agents,
+            f.identity,
+            input.id,
+            PROMPT,
+            token,
+            "job-12345678",
+        )
+        .is_err());
+    f.vm.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_a_passing_generated_test_and_done_review_offer_keep() {
+    for (job_answer, review_answer) in [
+        (
+            DRAFT,
+            r#"{"verdict":"partly","summary":"Some of it.","gaps":["More."]}"#,
+        ),
+        (
+            r#"{"instructions":"Reply with the title.","tools":[],"check":{"type":"contains","value":"missing text"}}"#,
+            REVIEW,
+        ),
+    ] {
+        let script = Script::new();
+        script.answer("drafter", job_answer);
+        script.answer("reviewer", review_answer);
+        let f = fixture(script).await;
+        let input = job(PROMPT);
+        f.run.start_job(f.vm.clone(), input.clone()).unwrap();
+        let done = finished(&f, input.id).await;
+        assert!(done.job.unwrap().keep_token.is_none());
+        f.vm.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn keep_refuses_a_different_workspace_identity() {
+    let f = fixture(Script::new()).await;
+    let input = job(PROMPT);
+    f.run.start_job(f.vm.clone(), input.clone()).unwrap();
+    let token = finished(&f, input.id)
+        .await
+        .job
+        .unwrap()
+        .keep_token
+        .unwrap();
+    let wrong = WorkspaceIdentity {
+        installation: Uuid::new_v4(),
+        generation: f.identity.generation,
+    };
+    assert!(f
+        .run
+        .keep_job(&f.agents, wrong, input.id, PROMPT, token, "job-12345678")
+        .is_err());
+    assert_eq!(f.agents.list().unwrap().len(), 1);
     f.vm.shutdown().await.unwrap();
 }
 

@@ -689,6 +689,8 @@ impl LocalFactory for NativeFactory {
                     let cancel_supported =
                         run_cancel_guest(&installed.identity().build_source_commit);
                     let journal = custody.take_for_launch(&closed)?;
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    let generation = journal.record().generation;
                     drop(custody); // A stopped worker returns the original owner through this slot.
                     #[cfg(windows)]
                     let native =
@@ -704,7 +706,7 @@ impl LocalFactory for NativeFactory {
                         close_origin,
                     )?;
                     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                    let native = NativeSession(session, installation, cancel_supported);
+                    let native = NativeSession(session, installation, generation, cancel_supported);
                     wait_for_infrastructure(Box::new(native), closed, runtime)
                 },
             )?
@@ -724,6 +726,7 @@ fn start_windows_session(
     // shutdown releases its worker before diagnostics are written.
     let diagnostic_root = crate::runtime::windows::security::private_af_directory(root)?;
     let installation = image.installation_id();
+    let generation = journal.record().generation;
     let cancel_supported = run_cancel_guest(&image.identity().build_source_commit);
     let backend = crate::runtime::windows::backend::WindowsBackend::new(inputs);
     let failure = backend.failure_diagnostics();
@@ -738,6 +741,7 @@ fn start_windows_session(
         Ok(session) => Ok(NativeSession {
             session,
             installation,
+            generation,
             cancel_supported,
             root: root.to_owned(),
             _diagnostic_root: diagnostic_root,
@@ -755,6 +759,7 @@ fn start_windows_session(
 struct NativeSession {
     session: crate::runtime::windows::session::WindowsSession,
     installation: bridge_runtime_protocol::Uuid,
+    generation: u64,
     cancel_supported: bool,
     root: PathBuf,
     _diagnostic_root: fs::File,
@@ -763,6 +768,7 @@ struct NativeSession {
 struct NativeSession(
     crate::runtime::apple_session::AppleVmSession,
     bridge_runtime_protocol::Uuid,
+    u64,
     bool,
 );
 #[cfg(any(
@@ -770,6 +776,18 @@ struct NativeSession(
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 impl LocalSession for NativeSession {
+    fn workspace_identity(&self) -> Option<crate::local_vm::WorkspaceIdentity> {
+        Some(crate::local_vm::WorkspaceIdentity {
+            #[cfg(windows)]
+            installation: self.installation,
+            #[cfg(windows)]
+            generation: self.generation,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            installation: self.1,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            generation: self.2,
+        })
+    }
     fn run_cancel_supported(&self) -> bool {
         #[cfg(windows)]
         {
@@ -777,7 +795,7 @@ impl LocalSession for NativeSession {
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            self.2
+            self.3
         }
     }
     fn with_client(

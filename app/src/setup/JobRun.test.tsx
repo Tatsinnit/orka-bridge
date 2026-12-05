@@ -1,5 +1,5 @@
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { StrictMode } from 'react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, test, vi } from 'vitest';
@@ -19,6 +19,8 @@ const outcome = {
   review: null,
   startedAt: 1,
   finishedAt: 2,
+  keepToken: null,
+  keptDocumentId: null,
 };
 const base = {
   documentId: job.id,
@@ -55,6 +57,100 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   localStorage.clear();
+});
+
+test('a checked job can be kept with the editable default and opens the new agent', async () => {
+  vi.stubGlobal('isTauri', true);
+  const calls: Array<{ command: string; args: unknown }> = [];
+  const onKept = vi.fn();
+  const token = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const kept = { ...base, job: { ...outcome, stage: 'review', review: { verdict: 'done', summary: 'The job is done.', gaps: [] }, keepToken: token, keptDocumentId: null } };
+  mockIPC((command, args) => {
+    calls.push({ command, args });
+    if (command === 'agent_run_status') return kept;
+    if (command === 'job_keep') return job.id;
+    return Promise.reject(Error(`Unexpected ${command}`));
+  });
+
+  const user = userEvent.setup();
+  render(<JobRun job={job} onDiscard={() => {}} onKept={onKept} />);
+  expect(await screen.findByRole('button', { name: 'Keep as an agent' })).toBeTruthy();
+  const input = screen.getByRole('textbox', { name: 'Agent name' });
+  expect(input).toHaveProperty('value', 'job-12345678');
+  await user.clear(input);
+  await user.type(input, 'release-summary');
+  await user.click(screen.getByRole('button', { name: 'Keep as an agent' }));
+
+  await waitFor(() => expect(onKept).toHaveBeenCalledWith(job.id));
+  expect(calls).toContainEqual({
+    command: 'job_keep',
+    args: { id: job.id, prompt: job.prompt, resultToken: token, name: 'release-summary' },
+  });
+  expect(screen.queryByRole('button', { name: 'Keep as an agent' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Run again' })).toBeNull();
+  expect(screen.getByText(outcome.answer)).toBeTruthy();
+});
+
+test('a late Keep reply preserves the result without leaving the page the user chose', async () => {
+  vi.stubGlobal('isTauri', true);
+  const onKept = vi.fn();
+  let finish!: (id: string) => void;
+  const reply = new Promise<string>(resolve => { finish = resolve; });
+  const result = { ...base, job: { ...outcome, stage: 'review', review: { verdict: 'done', summary: 'Done.', gaps: [] }, keepToken: job.id } };
+  mockIPC(command => command === 'agent_run_status' ? result : command === 'job_keep' ? reply : undefined);
+  const page = (active: boolean) => <JobRun job={job} onDiscard={() => {}} onKept={onKept} active={active} />;
+  const view = render(page(true));
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole('button', { name: 'Keep as an agent' }));
+  view.rerender(page(false));
+  await act(async () => { finish(job.id); });
+  expect(onKept).not.toHaveBeenCalled();
+
+  view.rerender(page(true));
+  expect(onKept).not.toHaveBeenCalled();
+  expect(screen.getByText(outcome.answer)).toBeTruthy();
+  await user.click(screen.getByRole('button', { name: 'Open in Designer' }));
+  expect(onKept).toHaveBeenCalledExactlyOnceWith(job.id);
+});
+
+test.each([true, false])('reopening an already kept job (visible: %s) finds the agent without a job outcome', async active => {
+  vi.stubGlobal('isTauri', true);
+  const onKept = vi.fn();
+  const ipc = vi.fn(command => {
+    if (command === 'agent_run_status') return { ...base, report: { verdict: 'passed', cases: [{ id: 'job', question: job.prompt, phase: 'Succeeded', answer: outcome.answer, completedTools: ['web_fetch'], assertions: [{ id: 'check', kind: 'toolCalled', expected: 'web_fetch', verdict: 'passed' }], verdict: 'passed' }] } };
+    if (command === 'agent_open') return { documentId: job.id, name: 'release-summary', agent: 'Instructions', tests: 'First test', storage: 'bridge' };
+    throw Error(`Unexpected ${command}`);
+  });
+  mockIPC(ipc);
+  render(<JobRun job={job} onDiscard={() => {}} onKept={onKept} active={active} resultSeen />);
+  const open = await screen.findByRole('button', { name: 'Open in Designer' });
+  if (!active) {
+    expect(onKept).not.toHaveBeenCalled();
+  } else {
+    await waitFor(() => expect(onKept).toHaveBeenCalledExactlyOnceWith(job.id));
+  }
+  expect(open).toBeTruthy();
+  expect(ipc.mock.calls.every(([command]) => command !== 'job_run_start')).toBe(true);
+});
+
+test('checking status after a failed read clears recovery when the job was already kept', async () => {
+  vi.stubGlobal('isTauri', true);
+  let reads = 0;
+  const ipc = vi.fn(command => {
+    if (command === 'agent_run_status') return ++reads === 1 ? Promise.reject(Error('temporary observation')) : idle;
+    if (command === 'agent_open') return { documentId: job.id, name: 'release-summary', agent: 'Instructions', tests: 'First test', storage: 'bridge' };
+    throw Error(`Unexpected ${command}`);
+  });
+  mockIPC(ipc);
+  const user = userEvent.setup();
+  render(<JobRun job={job} onDiscard={() => {}} resultSeen />);
+
+  expect(await screen.findByRole('region', { name: 'Unknown result' })).toBeTruthy();
+  await user.click(screen.getByRole('button', { name: 'Check job status' }));
+  expect(await screen.findByRole('button', { name: 'Open in Designer' })).toBeTruthy();
+  expect(screen.queryByRole('region', { name: 'Unknown result' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Check job status' })).toBeNull();
+  expect(ipc.mock.calls.map(([command]) => command)).toEqual(['agent_run_status', 'agent_run_status', 'agent_open']);
 });
 
 for (const [verdict, heading, status] of [
