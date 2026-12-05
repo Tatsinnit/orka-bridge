@@ -177,6 +177,13 @@ jobs:
           bash ../scripts/test-vm-helper-macos.sh
           bash ../scripts/test-app-opens-macos.sh
           cargo +1.98.1 test --manifest-path ../runtime/Cargo.toml --locked -p bridge-runtime-protocol --test runtime_core --test windows_backend --test agents
+      - name: Reclaim temporary Mac cross-target build space
+        if: runner.os == 'macOS' && matrix.suite == 'debug-checks'
+        run: |
+          # The Intel resource check and runtime protocol tests will not run again in this job.
+          # Keep them from exhausting the disk before the app's large, parallel unit suite.
+          du -sh src-tauri/target/x86_64-apple-darwin ../runtime/target 2>/dev/null || true
+          rm -rf src-tauri/target/x86_64-apple-darwin ../runtime/target
       - name: Build opt-in physical Mac shutdown driver (no VM)
         if: runner.os == 'macOS' && matrix.suite == 'release-checks'
         run: |

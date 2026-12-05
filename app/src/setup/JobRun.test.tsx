@@ -341,7 +341,7 @@ test('a rerun whose start is lost takes back the earlier result', async () => {
   const user = userEvent.setup();
   render(<JobRun job={job} onDiscard={() => {}} onResultAvailable={available} onResultInvalidated={invalidated} />);
   await screen.findByRole('heading', { level: 1, name: 'Done.' });
-  expect(available).toHaveBeenCalled();
+  await waitFor(() => expect(available).toHaveBeenCalled());
   expect(invalidated).not.toHaveBeenCalled();
   await user.click(screen.getByRole('button', { name: 'Run again' }));
   expect((await screen.findByRole('alert')).textContent).toContain('could not confirm the job start');
