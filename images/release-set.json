@@ -18,6 +18,54 @@
     }
   },
   "appCandidates": {
+    "v0.1.5": {
+      "runId": 47534490946,
+      "workflowId": 406543958,
+      "runAttempt": 1,
+      "buildCommit": "e049af06db3eaab31acbee0b9ba6b32e307e9d40",
+      "artifacts": {
+        "bridge-windows-candidate": {
+          "id": 15939750189,
+          "sha256": "a2d892403602239ba63b54abe1c702369f01f6090db9ce6dffddf8a501047334",
+          "files": {
+            "windows-after.json": {
+              "bytes": 191,
+              "sha256": "2338ebcf71f507f247c1a262d860237e648ed825033b59ee2bbc3131c64e1449"
+            },
+            "bridge-windows-runtime-source.zip": {
+              "bytes": 930666861,
+              "sha256": "1f1d8d6409a744a80bb726c243f864701298f4f94af01bee4487a4df023fdfcb"
+            },
+            "bridge-windows-x64.zip": {
+              "bytes": 60549208,
+              "sha256": "1d12181a118ee5e6061b1242fa49a08a77b518bf5b897ade9789a08ca8bd31c1"
+            },
+            "windows-before.json": {
+              "bytes": 102,
+              "sha256": "6d73d42c7a499b42bf832ba7ef5612ded4404bbbea5c557b3955b6168ec750e7"
+            }
+          }
+        },
+        "bridge-macos-candidate": {
+          "id": 15938599601,
+          "sha256": "de249a3ca2f578c5d0bf3812f422f48be1575c3de24b2b5f6ef0df7072f27136",
+          "files": {
+            "bridge-macos-arm64.tar.gz": {
+              "bytes": 13846637,
+              "sha256": "df0c2545d1b3834e043cc2bc20588949e278ed6c5dbf2acd1581f66fedd6098f"
+            },
+            "macos-after.json": {
+              "bytes": 142,
+              "sha256": "405e826d8752264935ecb51c6af7102e8408429d44b5ed7c04cd728ecb121bfa"
+            },
+            "macos-before.json": {
+              "bytes": 99,
+              "sha256": "486259e4e64c453f105fc152a389654e3919c13a734bf191736c1fc1c7fcdbf9"
+            }
+          }
+        }
+      }
+    },
     "v0.1.4": {
       "runId": 45924725314,
       "workflowId": 406543958,
