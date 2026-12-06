@@ -1,6 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { isDocumentRef, isDocumentId, SAMPLE_DOCUMENT_ID, isSourceId, type DocumentRef, type SourceId } from '../designer/agent-api';
 import { isRunSnapshot, type RunSnapshot } from '../designer/run-api';
+import { isClusterFailure, type ClusterFailure } from './api';
 
 export type Cancellation = 'cancelling' | 'requested' | 'confirmed' | 'unconfirmed' | 'denied' | 'unsupported';
 const isCancellation = (v: unknown) => v === null || ['cancelling', 'requested', 'confirmed', 'unconfirmed', 'denied', 'unsupported'].includes(v as string);
@@ -12,6 +13,7 @@ export type SendView = Pick<RunSnapshot, 'acknowledged' | 'pending' | 'report'> 
     | 'updateConflict' | 'updateUnsupported' | 'updateMissing' | 'updateDenied' | 'updateInvalid' | 'updateUnconfirmed' | 'earlierWork' | 'legacyDestination' | 'destinationMismatch';
   error: string | null; storageError: boolean; cancellation?: Cancellation | null;
   agentAction?: 'create' | 'update' | 'unchanged' | null;
+  failure?: ClusterFailure | null;
 };
 const uuid = (v: unknown) => typeof v === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(v);
 const text = (v: unknown) => v === null || typeof v === 'string' && v.length > 0 && v.length <= 4096;
@@ -37,8 +39,9 @@ export const sendErrors = {
 function valid(v: unknown): v is SendView {
   if (typeof v !== 'object' || v === null || Array.isArray(v)) return false;
   const row = v as Record<string, unknown>;
-  return Object.keys(row).filter(key => key !== 'cancellation' && key !== 'agentAction').sort().join(',') === 'acknowledged,agentName,documentId,error,id,model,pending,providerId,report,source,stage,state,storageError,targetId,targetName'
+  return Object.keys(row).filter(key => key !== 'cancellation' && key !== 'agentAction' && key !== 'failure').sort().join(',') === 'acknowledged,agentName,documentId,error,id,model,pending,providerId,report,source,stage,state,storageError,targetId,targetName'
     && (!('cancellation' in row) || isCancellation(row.cancellation))
+    && (!('failure' in row) || row.failure === null || isClusterFailure(row.failure))
     && (!('agentAction' in row) || row.agentAction === null || ['create', 'update', 'unchanged'].includes(row.agentAction as string))
     && typeof row.storageError === 'boolean'
     && isDocumentId(row.documentId) && uuid(row.id) && uuid(row.targetId) && uuid(row.providerId) && text(row.targetName)

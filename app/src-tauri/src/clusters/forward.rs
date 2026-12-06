@@ -38,10 +38,9 @@ impl OrkaRead for PodOrkaRead {
     ) -> Pin<Box<dyn Future<Output = Result<Value, AccessOutcome>> + Send + 'a>> {
         Box::pin(async move {
             let deadline = Instant::now() + REQUEST_TIMEOUT;
-            Check::OrkaConnection.begin();
             let connection = Connection::open(creator, binding, deadline)
                 .await
-                .map_err(|e| orka_error(Check::OrkaConnection, e))?;
+                .map_err(|(check, error)| open_error(check, error))?;
             resource.check().begin();
             let result = connection
                 .request(
@@ -79,8 +78,8 @@ impl OrkaRead for OrkaStreamTransport {
         namespace: &'a str,
         after: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, AccessOutcome>> + Send + 'a>> {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
         Box::pin(async move {
-            let deadline = Instant::now() + REQUEST_TIMEOUT;
             self.connection
                 .request(
                     path(resource),
@@ -93,8 +92,18 @@ impl OrkaRead for OrkaStreamTransport {
                     resource == OrkaResource::AgentInventory,
                 )
                 .await
-                .map_err(|e| orka_error(resource.check(), e))
+                .map_err(|e| match e {
+                    ErrorKind::Deadline => resource.check().fail(CheckResult::TimedOut),
+                    _ => orka_error(resource.check(), e),
+                })
         })
+    }
+}
+fn open_error(check: Check, error: ErrorKind) -> AccessOutcome {
+    match error {
+        ErrorKind::Deadline => check.timed_out(),
+        ErrorKind::Transport => check.fail(CheckResult::ConnectionFailed),
+        _ => orka_error(check, error),
     }
 }
 /// Orka's own status codes; never relabelled as a Kubernetes permission check.
@@ -210,11 +219,24 @@ impl RemoteAccess {
         current: &ClusterClient,
         provider: ProviderId,
     ) -> Result<OrkaStreamTransport, ClusterError> {
+        self.transport_checked(current, provider)
+            .await
+            .map_err(transport_error)
+    }
+    pub(crate) async fn transport_checked(
+        &self,
+        current: &ClusterClient,
+        provider: ProviderId,
+    ) -> Result<OrkaStreamTransport, ClusterFailure> {
         let provider = self
             .providers()
             .iter()
             .find(|p| p.id == provider)
-            .ok_or(ClusterError::Unavailable)?;
+            .ok_or_else(|| {
+                Check::Providers
+                    .fail(CheckResult::NotFound)
+                    .failure(Check::Providers)
+            })?;
         self.open_transport(current, provider.name.clone(), false)
             .await
     }
@@ -223,14 +245,19 @@ impl RemoteAccess {
         &self,
         current: &ClusterClient,
     ) -> Result<OrkaStreamTransport, ClusterError> {
-        self.open_transport(current, String::new(), true).await
+        self.open_transport(current, String::new(), true)
+            .await
+            .map_err(transport_error)
     }
     /// Independent control lease: GETs and exact-UID cancellation, never creates.
     pub(crate) async fn cancel_transport(
         &self,
         current: &ClusterClient,
     ) -> Result<OrkaStreamTransport, ClusterError> {
-        let mut transport = self.open_transport(current, String::new(), true).await?;
+        let mut transport = self
+            .open_transport(current, String::new(), true)
+            .await
+            .map_err(transport_error)?;
         transport.cancel_only = true;
         Ok(transport)
     }
@@ -239,18 +266,24 @@ impl RemoteAccess {
         current: &ClusterClient,
         provider: String,
         read_only: bool,
-    ) -> Result<OrkaStreamTransport, ClusterError> {
+    ) -> Result<OrkaStreamTransport, ClusterFailure> {
+        // Keep one bounded admission budget for the fresh binding and pinned forward.
+        let validation = Check::Configuration;
         let deadline = Instant::now() + REQUEST_TIMEOUT;
-        timeout_at(deadline, current.revalidate(self))
-            .await
-            .map_err(|_| ClusterError::Unavailable)??;
+        ACTIVE_CHECK
+            .scope(std::cell::Cell::new(validation), async {
+                timeout_at(
+                    deadline,
+                    current.check_binding(&self.binding, &self.creator, deadline),
+                )
+                .await
+                .unwrap_or_else(|_| Err(validation.current().fail(CheckResult::TimedOut)))
+                .map_err(|e| e.failure(validation))
+            })
+            .await?;
         let connection = Connection::open(&self.creator, &self.binding, deadline)
             .await
-            .map_err(|e| match e {
-                ErrorKind::Authentication | ErrorKind::Permission => ClusterError::Denied,
-                ErrorKind::Identity => ClusterError::DestinationMismatch,
-                _ => ClusterError::Unavailable,
-            })?;
+            .map_err(|(check, error)| open_error(check, error).failure(check))?;
         Ok(OrkaStreamTransport {
             connection,
             namespace: self.binding.watched_namespace.clone(),
@@ -263,6 +296,13 @@ impl RemoteAccess {
             creator: self.creator.clone(),
             binding: self.binding.clone(),
         })
+    }
+}
+fn transport_error(failure: ClusterFailure) -> ClusterError {
+    if failure.result == CheckResult::IdentityRejected {
+        ClusterError::DestinationMismatch
+    } else {
+        failure.legacy()
     }
 }
 impl RunTransport for OrkaStreamTransport {
@@ -517,35 +557,55 @@ async fn handshake<B>(
     creator: &Client,
     binding: &TargetBinding,
     deadline: Instant,
-) -> Result<(ForwardPeer, http1::SendRequest<B>, Drivers), ErrorKind>
+) -> Result<(ForwardPeer, http1::SendRequest<B>, Drivers), (Check, ErrorKind)>
 where
     B: hyper::body::Body + Send + 'static,
     B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    let mut check = Check::OrkaPodSelection;
     timeout_at(deadline, async {
-        let selected = peer::select(creator, binding).await?;
-        peer::validate(creator, binding, &selected).await?;
+        check.begin();
+        let selected = peer::select(creator, binding)
+            .await
+            .map_err(|e| (check, e))?;
+        check = Check::OrkaPeerValidation;
+        check.begin();
+        peer::validate(creator, binding, &selected)
+            .await
+            .map_err(|e| (check, e))?;
         let peer = &selected.peer;
+        check = Check::OrkaPortForward;
+        check.begin();
         // Kubernetes forwards by name without a UID precondition. These
         // bracketing checks bound races; metadata is not stream attestation.
         let forward = Api::<Pod>::namespaced(creator.clone(), &peer.pod_namespace)
             .portforward(&peer.pod_name, &[peer.port])
             .await
-            .map_err(kube_error)?;
+            .map_err(|e| (check, kube_error(e)))?;
         let mut drivers = Drivers {
             forward: Some(forward),
             http: None,
         };
         // Own the forward before the post-upgrade API awaits: rejection,
         // deadline and cancellation must all abort its driver, without HTTP.
-        peer::validate(creator, binding, &selected).await?;
+        check = Check::OrkaPeerValidation;
+        check.begin();
+        peer::validate(creator, binding, &selected)
+            .await
+            .map_err(|e| (check, e))?;
+        check = Check::OrkaPortForward;
+        check.begin();
         let forward = drivers.forward.as_mut().unwrap();
-        let stream = forward.take_stream(peer.port).ok_or(ErrorKind::Transport)?;
-        let error = forward.take_error(peer.port).ok_or(ErrorKind::Transport)?;
+        let stream = forward
+            .take_stream(peer.port)
+            .ok_or((check, ErrorKind::Transport))?;
+        let error = forward
+            .take_error(peer.port)
+            .ok_or((check, ErrorKind::Transport))?;
         let (sender, connection) = http1::handshake(TokioIo::new(stream))
             .await
-            .map_err(|_| ErrorKind::Transport)?;
+            .map_err(|_| (check, ErrorKind::Transport))?;
         drivers.http = Some(tokio::spawn(async move {
             // Error-channel resolution invalidates the port; never export its message.
             tokio::select! { _ = connection => {}, _ = error => {} }
@@ -553,7 +613,7 @@ where
         Ok((selected.peer, sender, drivers))
     })
     .await
-    .map_err(|_| ErrorKind::Deadline)?
+    .map_err(|_| (check, ErrorKind::Deadline))?
 }
 
 /// The dashboard window's upstream: one fresh, validated Pod stream per browser connection. It
@@ -589,7 +649,7 @@ impl Connection {
         creator: &Client,
         binding: &TargetBinding,
         deadline: Instant,
-    ) -> Result<Self, ErrorKind> {
+    ) -> Result<Self, (Check, ErrorKind)> {
         let (peer, sender, drivers) = handshake(creator, binding, deadline).await?;
         Ok(Self {
             peer,

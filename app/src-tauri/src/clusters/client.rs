@@ -252,12 +252,13 @@ impl ClusterClient {
             .await
             .map_err(cluster_error)
     }
-    async fn check_binding(
+    pub(super) async fn check_binding(
         &self,
         binding: &TargetBinding,
         creator: &Client,
         deadline: Instant,
     ) -> Result<(), AccessOutcome> {
+        Check::Configuration.begin();
         let config =
             selected_config(&self.kubeconfig, &binding.context_name, "binding-only").await?;
         if config.cluster_url.to_string() != binding.server_address
@@ -646,15 +647,12 @@ impl RemoteAccess {
     pub(super) async fn recheck_reads(
         &self,
         stream: &OrkaStreamTransport,
-    ) -> Result<(), ClusterError> {
-        if self.identity_via(stream).await.map_err(cluster_error)? == Identity::NeedAccount {
-            return Err(ClusterError::Denied);
+    ) -> Result<(), AccessOutcome> {
+        if self.identity_via(stream).await? == Identity::NeedAccount {
+            return Err(Check::OrkaIdentity.fail(CheckResult::IdentityRejected));
         }
-        let agents = self
-            .read_via(stream, OrkaResource::Agents, None)
-            .await
-            .map_err(cluster_error)?;
-        items(&agents).map_err(cluster_error)?;
+        let agents = self.read_via(stream, OrkaResource::Agents, None).await?;
+        items(&agents).map_err(|e| e.at(Check::Agents))?;
         Ok(())
     }
     /// A freshly read kubeconfig, using this access's Orka reader, for admission rechecks.
@@ -814,7 +812,7 @@ async fn read_with(
         ),
     )
     .await
-    .map_err(|_| check.current().unknown())?
+    .map_err(|_| check.current().timed_out())?
     .map_err(|e| e.at(check))?;
     if serde_json::to_vec(&value).map_or(true, |v| v.len() > 1024 * 1024)
         || echoed(&value, bearer)
@@ -927,7 +925,7 @@ impl Mint for AccountMint {
                 // Timeouts and dropped connections may pass; the current token is kept.
                 AccessOutcome::Unavailable
                 | AccessOutcome::Failed(ClusterFailure {
-                    result: CheckResult::Unknown | CheckResult::ConnectionFailed,
+                    result: CheckResult::Unknown | CheckResult::ConnectionFailed | CheckResult::TimedOut,
                     ..
                 }) => Refused::Unreachable,
                 _ => Refused::Rejected,
@@ -1014,17 +1012,12 @@ async fn installations(
     cluster_identity: &str,
     deadline: Instant,
 ) -> Result<Vec<TargetBinding>, AccessOutcome> {
-    let services = within(deadline, Check::ClusterApi, async {
-        Api::<Service>::all(client.clone())
-            .list(&ListParams::default())
-            .await
-            .map_err(|e| kube_error(Check::ClusterApi, e))
-    })
-    .await?;
-    let deployments = within(deadline, Check::ClusterApi, async {
-        Api::<Deployment>::all(client.clone())
-            .list(&ListParams::default())
-            .await
+    // Read both halves of the installation match in one round trip, not two.
+    let (services, deployments) = within(deadline, Check::ClusterApi, async {
+        let services = Api::<Service>::all(client.clone());
+        let deployments = Api::<Deployment>::all(client.clone());
+        let params = ListParams::default();
+        tokio::try_join!(services.list(&params), deployments.list(&params))
             .map_err(|e| kube_error(Check::ClusterApi, e))
     })
     .await?;
@@ -1103,14 +1096,20 @@ async fn installations(
         }
     }
     if !bindings.is_empty() {
-        for resource in ["agents", "tasks", "providers", "tools"] {
-            let crd = within(deadline, Check::Compatibility, async {
-                Api::<CustomResourceDefinition>::all(client.clone())
-                    .get(&format!("{resource}.core.orka.ai"))
-                    .await
-                    .map_err(|e| kube_error(Check::Compatibility, e))
-            })
-            .await?;
+        // All four schemas are required; none of these GETs depends on another.
+        let api = Api::<CustomResourceDefinition>::all(client);
+        let resources = ["agents", "tasks", "providers", "tools"];
+        let crds = within(deadline, Check::Compatibility, async {
+            let get = |resource| {
+                let api = &api;
+                async move { api.get(&format!("{resource}.core.orka.ai")).await }
+            };
+            let [a, b, c, d] = resources.map(get);
+            tokio::try_join!(a, b, c, d).map_err(|e| kube_error(Check::Compatibility, e))
+        })
+        .await?;
+        let (agents, tasks, providers, tools) = crds;
+        for (resource, crd) in resources.into_iter().zip([agents, tasks, providers, tools]) {
             if crd.spec.group != "core.orka.ai"
                 || crd.spec.scope != "Namespaced"
                 || crd.spec.names.plural != resource
@@ -1234,7 +1233,7 @@ pub(super) fn echoed(value: &Value, bearer: &str) -> bool {
         _ => false,
     }
 }
-/// Bounds one check by the shared operation deadline; a timeout is unknown at that check.
+/// Bounds one check by the shared operation deadline and keeps its active step.
 async fn within<T>(
     deadline: Instant,
     check: Check,
@@ -1243,7 +1242,7 @@ async fn within<T>(
     check.begin();
     timeout_at(deadline, work)
         .await
-        .unwrap_or_else(|_| Err(check.current().unknown()))
+        .unwrap_or_else(|_| Err(check.current().timed_out()))
         .map_err(|e| e.at(check))
 }
 fn kube_error(check: Check, error: kube::Error) -> AccessOutcome {

@@ -94,6 +94,7 @@ async fn late_intent_after_failed_drive_is_serviced_before_atomic_finalization()
                 pending: None,
                 report: None,
                 error: None,
+                failure: None,
                 storage_error: false,
                 cancellation: None,
             },

@@ -114,21 +114,28 @@ pub enum Check {
     Permissions,
     OrkaIdentity,
     OrkaConnection,
+    OrkaPodSelection,
+    OrkaPeerValidation,
+    OrkaPortForward,
     Agents,
     Providers,
+    Tools,
 }
-/// Unknown covers timeouts and malformed, oversized or unclassifiable replies.
+/// Unknown covers malformed, oversized or unclassifiable replies, including unclassified timeouts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CheckResult {
     Unknown,
     ConnectionFailed,
+    TimedOut,
     AuthenticationRejected,
     PermissionDenied,
     UnsupportedCredential,
     Incompatible,
     IdentityRejected,
     NoProviders,
+    NotFound,
+    NotReady,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct ClusterFailure {
@@ -153,6 +160,14 @@ impl Check {
     }
     pub(crate) fn unknown(self) -> AccessOutcome {
         self.fail(CheckResult::Unknown)
+    }
+    pub(crate) fn timed_out(self) -> AccessOutcome {
+        match self {
+            Self::OrkaPodSelection | Self::OrkaPeerValidation | Self::OrkaPortForward => {
+                self.fail(CheckResult::TimedOut)
+            }
+            _ => self.unknown(),
+        }
     }
 }
 impl ClusterFailure {
@@ -206,8 +221,8 @@ impl OrkaResource {
     pub(crate) fn check(self) -> Check {
         match self {
             Self::WhoAmI => Check::OrkaIdentity,
-            // Tools are read only by Send, whose callers keep the broad category.
-            Self::Agents | Self::AgentInventory | Self::Tools => Check::Agents,
+            Self::Agents | Self::AgentInventory => Check::Agents,
+            Self::Tools => Check::Tools,
             Self::Providers => Check::Providers,
         }
     }

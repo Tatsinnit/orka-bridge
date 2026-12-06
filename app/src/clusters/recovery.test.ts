@@ -28,11 +28,16 @@ test.each([
 ] as const)('kubeconfig-changing recovery for $result explains reload before retry', failure => {
   expect(clusterRecovery(failure).next).toContain('Reload kubeconfig');
 });
-test('forward identity mismatch states that no Orka credential was sent', () => {
-  const recovery = clusterRecovery({ check: 'orkaConnection', result: 'identityRejected' });
+test.each(['orkaPodSelection', 'orkaPeerValidation'] as const)('%s identity mismatch states that no Orka credential was sent', check => {
+  const recovery = clusterRecovery({ check, result: 'identityRejected' });
   expect(recovery.cause).toMatch(/destination.*changed|destination.*verified/);
   expect(recovery.cause).toMatch(/did not send.*credential/);
   expect(recovery.next).toContain('Clusters');
+});
+test('port-forward failure names the failed step without guessing a network cause', () => {
+  const recovery = clusterRecovery({ check: 'orkaPortForward', result: 'connectionFailed' });
+  expect(recovery.cause).toContain('Kubernetes port-forward');
+  expect(recovery.next).toContain('check Pod port-forwarding');
 });
 test('no Providers is distinct from an unknown Provider read', () => {
   expect(clusterRecovery({ check: 'providers', result: 'noProviders' }).cause).toContain('No AI connections are configured');

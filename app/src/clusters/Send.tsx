@@ -4,7 +4,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { SAMPLE_DOCUMENT_ID, type SourceId, sameSource } from '../designer/agent-api';
 import type { RunSnapshot } from '../designer/run-api';
 import { modelLabel } from '../designer/model-label';
-import type { SelectedPlace } from './api';
+import type { ClusterFailure, SelectedPlace } from './api';
+import { clusterDetails, clusterFailureWords } from './recovery';
 import type { SendStart } from './use-send-settlement';
 import { type AttemptSummary, type Cancellation, type SendCheck, type SendHistoryDetail, type SendStatus, sendCall, sendErrors, sendHistory, sendHistoryDetail, sendPreflight } from './send-api';
 import './clusters.css';
@@ -40,6 +41,22 @@ function SendWarning({ anchor, test, onFix, onSend, onDismiss }: { anchor: HTMLE
       <Button type="button" kind="primary" data-initial-focus onClick={onFix}>Fix it first</Button>
       <Button type="button" kind="secondary" onClick={onSend}>Send anyway</Button>
     </div>
+  </div>;
+}
+function SendFailureDetails({ failure }: { failure: ClusterFailure }) {
+  const [notice, setNotice] = useState('');
+  const { step, result } = clusterFailureWords(failure);
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(clusterDetails(failure, 'Send and run tests'));
+      setNotice('Details copied. Private diagnostic text is not included.');
+    } catch { setNotice('Details could not be copied.'); }
+  }
+  return <div className="cluster-error-details">
+    <p role="alert">Nothing was sent to the cluster.</p>
+    <p>Step: {step}</p><p>Result: {result}</p>
+    <Button type="button" kind="secondary" onClick={() => { void copy(); }}>Copy details for help</Button>
+    <p role="status">{notice}</p>
   </div>;
 }
 // Fixed checks are named in words ("Access"); a tool's row is named by its id, so it reads as code.
@@ -297,13 +314,15 @@ export default function Send({ documentId = SAMPLE_DOCUMENT_ID, place, source, m
   const targetName = snapshot?.targetName ?? (snapshot?.targetId === target?.id ? target?.context_name : undefined);
   const outdated = !!snapshot && (!samePlace || (!!snapshot.source && !current));
   const revisionExplanation = snapshot?.source && !current ? changedFiles(editorCurrent ? resultSource : source, snapshot.source, stale) : undefined;
-  const uncertain = snapshot?.state === 'unknown' || snapshot?.report?.verdict === 'unknown';
+  const preWriteFailure = snapshot?.error && snapshot.stage !== 'stopped' && !cancellation && !snapshot.pending && !snapshot.acknowledged.length ? snapshot.failure : undefined;
+  const uncertain = !preWriteFailure && (snapshot?.state === 'unknown' || snapshot?.report?.verdict === 'unknown');
   const unhealthy = !!cancellation && cancellation !== 'confirmed';
   const needsAttention = !!snapshot?.error && (snapshot.error.startsWith('update') && snapshot.error !== 'updateUnconfirmed' || snapshot.error === 'earlierWork');
   // One pill word per piece of evidence; a ready destination is never presented as a pass.
   const [resultState, pillWord]: [Status, string | undefined] = running || busy ? ['running', cancelling ? 'Cancelling tests' : 'Running tests']
     : outdated ? ['stale', !samePlace ? 'Earlier result' : unconfirmed ? 'Revision not confirmed' : 'Earlier files']
     : unhealthy ? ['needs-you', cancellationLabels[cancellation]]
+    : preWriteFailure ? ['needs-you', 'Not sent']
     : needsAttention ? ['needs-you', 'Needs you']
     : uncertain ? ['stale', 'Result unknown']
     : snapshot?.report?.verdict === 'passed' ? ['passed', 'Passed']
@@ -315,7 +334,7 @@ export default function Send({ documentId = SAMPLE_DOCUMENT_ID, place, source, m
     : reason ? ['needs-you', 'Needs you'] : ['passed', 'Ready to send'];
   const passedCount = snapshot?.report?.cases.filter(c => c.verdict === 'passed').length ?? 0;
   const headline = outdated ? 'Earlier result' : running || busy ? 'Tests on your cluster' : unhealthy ? (cancellation === 'requested' ? 'Waiting for the cluster' : 'Tests may still be running')
-    : needsAttention ? 'Send needs attention' : uncertain ? 'Outcome not confirmed' : snapshot?.report?.verdict === 'cancelled' ? 'Tests cancelled on the cluster'
+    : preWriteFailure ? 'Could not send' : needsAttention ? 'Send needs attention' : uncertain ? 'Outcome not confirmed' : snapshot?.report?.verdict === 'cancelled' ? 'Tests cancelled on the cluster'
     : snapshot?.report ? `${passedCount} of ${snapshot.report.cases.length} tests passed` : 'Send your agent';
   // A known failure on exactly the current saved files (the same comparison the "This computer" row uses).
   const failing = localCurrent ? local?.report?.cases.find(c => c.verdict === 'failed') : undefined;
@@ -417,7 +436,9 @@ export default function Send({ documentId = SAMPLE_DOCUMENT_ID, place, source, m
     <CancellationNotice cancellation={cancelling ? 'cancelling' : cancellation} report={snapshot?.report ?? null} />
     {snapshot?.report?.cases.some(c => c.verdict === 'cancelled') && <p className="muted">{cancellationDetails}</p>}
     {snapshot?.stage === 'stopped' && !cancellation && <p role="status">Stopped watching. The cluster may still be running checks.</p>}
-    {snapshot?.error && snapshot.stage !== 'stopped' && !cancellation && <p role="alert">{sendErrors[snapshot.error as keyof typeof sendErrors]}</p>}
+    {snapshot?.error && snapshot.stage !== 'stopped' && !cancellation && (preWriteFailure
+      ? <SendFailureDetails key={snapshot.id} failure={preWriteFailure} />
+      : <p role="alert">{sendErrors[snapshot.error as keyof typeof sendErrors]}</p>)}
     {snapshot && !samePlace && <p role="status">This result belongs to another cluster or AI connection, not your current selection.</p>}
     {revisionExplanation && <p className="muted">{revisionExplanation}</p>}
     {outdated && uncertain && !snapshot?.report && <p>Earlier result unknown</p>}

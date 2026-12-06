@@ -5,8 +5,8 @@ export type ContextView = { id: string; name: string; current: boolean };
 export type TargetView = { id: string; context_id: string; context_name: string; service_name: string; service_namespace: string; watched_namespace: string; image: string };
 export type ProviderView = { id: string; name: string; ready: boolean };
 export type AccessStatus = 'connected' | 'needServiceAccount' | 'denied' | 'unavailable' | 'unsupportedCredential';
-export const clusterChecks = ['configuration', 'credentials', 'clusterApi', 'compatibility', 'serviceAccount', 'permissions', 'orkaIdentity', 'orkaConnection', 'agents', 'providers'] as const;
-export const clusterResults = ['unknown', 'connectionFailed', 'authenticationRejected', 'permissionDenied', 'unsupportedCredential', 'incompatible', 'identityRejected', 'noProviders'] as const;
+export const clusterChecks = ['configuration', 'credentials', 'clusterApi', 'compatibility', 'serviceAccount', 'permissions', 'orkaIdentity', 'orkaConnection', 'orkaPodSelection', 'orkaPeerValidation', 'orkaPortForward', 'agents', 'providers', 'tools'] as const;
+export const clusterResults = ['unknown', 'connectionFailed', 'timedOut', 'authenticationRejected', 'permissionDenied', 'unsupportedCredential', 'incompatible', 'identityRejected', 'noProviders', 'notFound', 'notReady'] as const;
 export type ClusterFailure = { check: typeof clusterChecks[number]; result: typeof clusterResults[number] };
 export type AccessView = { status: AccessStatus; providers: ProviderView[]; failure: ClusterFailure | null };
 export class ClusterRequestError extends Error {
@@ -26,13 +26,13 @@ const target = (v: unknown): v is TargetView => object(v) && keys(v, ['id', 'con
   && id(v.id) && id(v.context_id) && ['context_name', 'service_name', 'service_namespace', 'watched_namespace', 'image'].every(k => text(v[k]));
 const provider = (v: unknown): v is ProviderView => object(v) && keys(v, ['id', 'name', 'ready']) && id(v.id) && text(v.name) && typeof v.ready === 'boolean';
 const list = <T>(v: unknown, valid: (item: unknown) => item is T): v is T[] => Array.isArray(v) && v.length <= 1024 && v.every(valid);
-const failure = (v: unknown): v is ClusterFailure => object(v) && keys(v, ['check', 'result'])
+export const isClusterFailure = (v: unknown): v is ClusterFailure => object(v) && keys(v, ['check', 'result'])
   && clusterChecks.includes(v.check as ClusterFailure['check']) && clusterResults.includes(v.result as ClusterFailure['result']);
 export const failedCheck = (error: unknown, check: ClusterFailure['check']): ClusterFailure => error instanceof ClusterRequestError ? error.failure : { check, result: 'unknown' };
 async function call<T>(command: string, args: Record<string, unknown>, valid: (v: unknown) => v is T, check: ClusterFailure['check']): Promise<T> {
   if (!isTauri()) throw Error('Cluster access is available in the desktop app.');
   try { const v: unknown = await invoke(command, args); if (valid(v)) return v; } catch (error) {
-    if (failure(error)) throw new ClusterRequestError(error);
+    if (isClusterFailure(error)) throw new ClusterRequestError(error);
   }
   throw new ClusterRequestError({ check, result: 'unknown' });
 }
@@ -77,7 +77,7 @@ export const reloadContexts = () => call('cluster_reload', {}, (v): v is Context
 export const discover = (contextId: string) => call('cluster_discover', { contextId }, (v): v is TargetView[] => list(v, target) && v.every(t => t.context_id === contextId), 'clusterApi');
 export const connectCluster = (targetId: string, saName: string | null) => call('cluster_use', { targetId, saName }, (v): v is AccessView => object(v) && keys(v, ['status', 'providers', 'failure'])
   && statuses.includes(v.status as AccessStatus) && list(v.providers, provider) && (v.status === 'connected' ? v.providers.length > 0 : v.providers.length === 0)
-  && (v.status === 'connected' || v.status === 'needServiceAccount' ? v.failure === null : failure(v.failure)), 'orkaConnection');
+  && (v.status === 'connected' || v.status === 'needServiceAccount' ? v.failure === null : isClusterFailure(v.failure)), 'orkaConnection');
 // Opens Orka's dashboard for the place in use in a Bridge window, signed in. The reply says only
 // what happened; the token and the window's address stay native.
 export const dashboardOutcomes = ['opened', 'dashboardOff', 'needsServiceAccount', 'notConnected', 'failed'] as const;

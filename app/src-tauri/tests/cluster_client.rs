@@ -831,6 +831,63 @@ async fn a_rejected_minted_token_is_renewed_for_the_same_account_and_the_read_re
 }
 
 #[tokio::test]
+async fn timed_out_account_renewal_keeps_a_valid_token_and_retries() {
+    use std::time::Duration;
+    let api = Arc::new(ApiFixture::default());
+    let orka = Arc::new(OrkaFixture::default());
+    *orka.identity.lock().unwrap() =
+        json!({"authenticated":true,"authType":"tokenReview","namespace":""});
+    let mut client = client(&api, &orka, json!({"token":"static-fixture"}));
+    let target = target(&mut client).await;
+    let token_reply = |token: &str| {
+        let expires = k8s_openapi::jiff::Timestamp::now()
+            .checked_add(Duration::from_secs(120))
+            .unwrap();
+        Some((
+            "/token".into(),
+            200,
+            json!({"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"audiences":[]},"status":{"token":token,"expirationTimestamp":expires.to_string()}}),
+        ))
+    };
+    *api.override_response.lock().unwrap() = token_reply("issued-fixture");
+    let access = client
+        .connect(target, Some("existing".into()))
+        .await
+        .unwrap();
+    *api.override_response.lock().unwrap() = token_reply("issued-fixture-2");
+    *orka.fail_at.lock().unwrap() = Some((
+        OrkaResource::WhoAmI,
+        failed(Check::OrkaPodSelection, CheckResult::TimedOut),
+    ));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(65)).await;
+    tokio::time::resume();
+    access
+        .require_builtins(&["web_fetch".into()])
+        .await
+        .unwrap();
+    assert!(!access.lost());
+    assert_eq!(token_requests(&api).len(), 2);
+    assert_eq!(
+        orka.calls.lock().unwrap().last().unwrap().1,
+        "issued-fixture"
+    );
+    *orka.fail_at.lock().unwrap() = None;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::time::resume();
+    access
+        .require_builtins(&["web_fetch".into()])
+        .await
+        .unwrap();
+    assert_eq!(token_requests(&api).len(), 3);
+    assert_eq!(
+        orka.calls.lock().unwrap().last().unwrap().1,
+        "issued-fixture-2"
+    );
+}
+
+#[tokio::test]
 async fn renewal_never_switches_accounts_and_a_refused_renewal_needs_reconnecting() {
     let (api, orka, session) = minted_then_rejected().await;
     // The account was replaced by another of the same name: Orka names a different UID.
@@ -1113,6 +1170,8 @@ struct ApiFixture {
     impersonation: Mutex<Vec<ImpersonatedRequest>>,
     deny: Mutex<bool>,
     forward_status: Mutex<Option<u16>>,
+    peer_latency: std::time::Duration,
+    get_latency: Mutex<std::time::Duration>,
     replacement: Mutex<bool>,
     deployment_replacement: Mutex<bool>,
     queries: Mutex<Vec<String>>,
@@ -1175,6 +1234,15 @@ impl ApiFixture {
                             })
                             .collect(),
                     ));
+                    if method == "GET" {
+                        let delay = *fixture.get_latency.lock().unwrap();
+                        std::thread::sleep(delay);
+                    }
+                    if path.starts_with("/api/v1/namespaces/control/")
+                        || path.starts_with("/apis/apps/v1/namespaces/control/")
+                    {
+                        std::thread::sleep(fixture.peer_latency);
+                    }
                     if path.contains("/portforward") {
                         if let Some(status) = *fixture.forward_status.lock().unwrap() {
                             let body = json!({"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","message":"unavailable","code":status}).to_string();
@@ -1240,7 +1308,8 @@ impl ApiFixture {
         address
     }
     fn response(&self, path: &str) -> (u16, Value) {
-        if let Some(gate) = self.step_gate.lock().unwrap().as_ref() {
+        let gate = self.step_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
             let (release, wait) = std::sync::mpsc::channel();
             if gate.send((path.into(), release)).is_ok() {
                 let _ = wait.recv();
@@ -2483,16 +2552,16 @@ async fn discovery_deadline_keeps_the_compatibility_check_in_progress() {
     *api.step_gate.lock().unwrap() = Some(steps);
     tokio::time::pause();
     let task = tokio::spawn(async move { client.discover(id).await });
-    let mut last_release = None;
+    let mut compatibility = Vec::new();
     let wall_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    for stage in 0..4 {
+    while compatibility.len() < 4 {
         let (path, release) = loop {
             if let Ok(step) = received.try_recv() {
                 break step;
             }
             assert!(
                 !task.is_finished(),
-                "discovery ended before gated request {stage}"
+                "discovery ended before all four compatibility requests"
             );
             assert!(
                 std::time::Instant::now() < wall_deadline,
@@ -2500,23 +2569,15 @@ async fn discovery_deadline_keeps_the_compatibility_check_in_progress() {
             );
             tokio::task::yield_now().await;
         };
-        if stage == 3 {
-            assert!(path.contains("/customresourcedefinitions/"));
-        }
-        tokio::time::advance(std::time::Duration::from_secs(if stage == 3 {
-            4
-        } else {
-            9
-        }))
-        .await;
-        if stage == 3 {
-            last_release = Some(release);
+        if path.contains("/customresourcedefinitions/") {
+            compatibility.push(release);
         } else {
             let _ = release.send(());
         }
     }
+    tokio::time::advance(std::time::Duration::from_secs(31)).await;
     let result = task.await.unwrap();
-    let _ = last_release.unwrap().send(());
+    drop(compatibility);
     assert_eq!(
         result.err(),
         Some(failure(Check::Compatibility, CheckResult::Unknown))
@@ -2552,17 +2613,16 @@ async fn use_deadline_during_pod_opening_keeps_the_connection_stage() {
             tokio::task::yield_now().await;
         };
         if path.ends_with("/pods") {
-            tokio::time::advance(std::time::Duration::from_millis(5600)).await;
+            tokio::time::advance(std::time::Duration::from_secs(11)).await;
             break release;
         }
-        tokio::time::advance(std::time::Duration::from_millis(3500)).await;
         let _ = release.send(());
     };
     let result = task.await.unwrap();
     let _ = last_release.send(());
     assert_eq!(
         result,
-        Some(failed(Check::OrkaConnection, CheckResult::Unknown))
+        Some(failed(Check::OrkaPodSelection, CheckResult::TimedOut))
     );
 }
 

@@ -1049,6 +1049,43 @@ async fn unknown_explicit_resend_fresh_agent() {
 }
 
 #[tokio::test]
+async fn send_rechecks_and_opens_on_a_slow_kubernetes_link() {
+    let s = setup().await;
+    let preview = s.owner.preflight(&s.target, &s.provider).await;
+    assert!(preview.can_send);
+    // Each phase takes less than ten seconds; together they exceed ten seconds.
+    *s.api.get_latency.lock().unwrap() = Duration::from_millis(800);
+    let reads = s.api.wire.calls.lock().unwrap().len();
+    let started = id(&s.start().await);
+    until(|| {
+        s.api.wire.calls.lock().unwrap().len() > reads
+            || s.view(Some(&started))["state"] != "running"
+    })
+    .await;
+    // Only admission is under test; don't impose latency on every write recheck.
+    *s.api.get_latency.lock().unwrap() = Duration::ZERO;
+    let view = s.finish(&started).await;
+    assert_eq!(view["state"], "complete", "{view}");
+    assert_eq!(s.api.wire.posts(), 2);
+}
+
+#[tokio::test]
+async fn send_names_the_forward_step_without_request_details() {
+    let s = setup().await;
+    assert!(s.owner.preflight(&s.target, &s.provider).await.can_send);
+    *s.api.forward_status.lock().unwrap() = Some(502);
+    let view = s.finish(&id(&s.start().await)).await;
+    assert_eq!(
+        view["failure"],
+        json!({"check":"orkaPortForward","result":"connectionFailed"})
+    );
+    assert!(view["acknowledged"].as_array().unwrap().is_empty());
+    assert!(view["pending"].is_null());
+    assert_eq!(s.api.wire.posts(), 0);
+    assert!(s.owner.history().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn replaced_installation_or_kubeconfig_blocks_before_post() {
     let s = setup().await;
     *s.api.replacement.lock().unwrap() = true;
@@ -1076,6 +1113,10 @@ async fn provider_readiness_and_name_are_rechecked_before_writes() {
     *s.api.wire.mode.lock().unwrap() = "unready";
     let view = s.finish(&id(&s.start().await)).await;
     assert_eq!(view["error"], "preflight", "{view}");
+    assert_eq!(
+        view["failure"],
+        json!({"check":"providers","result":"notReady"})
+    );
     assert_eq!(s.api.wire.posts(), 0);
     // The selected configured Provider was removed/renamed after Use.
     *s.api.wire.mode.lock().unwrap() = "paged";
@@ -1090,6 +1131,10 @@ async fn missing_builtin_blocks_before_post() {
     let view = s.finish(&id(&s.start().await)).await;
     assert_eq!(view["state"], "unknown");
     assert_eq!(view["stage"], "preflight");
+    assert_eq!(
+        view["failure"],
+        json!({"check":"tools","result":"notFound"})
+    );
     assert_eq!(s.api.wire.posts(), 0);
 }
 

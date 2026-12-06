@@ -29,7 +29,7 @@ impl OrkaRead for Read {
         })
     }
 }
-fn access(read: Arc<Read>) -> RemoteAccess {
+fn access(read: Arc<dyn OrkaRead>) -> RemoteAccess {
     RemoteAccess {
         creator: Client::try_from(kube::Config::new("https://127.0.0.1:1".parse().unwrap()))
             .unwrap(),
@@ -61,6 +61,38 @@ fn access(read: Arc<Read>) -> RemoteAccess {
         }],
         account: None,
     }
+}
+struct StalledRead;
+impl OrkaRead for StalledRead {
+    fn get<'a>(
+        &'a self,
+        _: &'a Client,
+        _: &'a TargetBinding,
+        _: &'a str,
+        _: OrkaResource,
+        _: &'a str,
+        _: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, AccessOutcome>> + Send + 'a>> {
+        Box::pin(async {
+            Check::OrkaPodSelection.begin();
+            // The enclosing read expires while the inner forward is still opening.
+            std::future::pending().await
+        })
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn enclosing_read_deadline_reports_the_active_forward_step() {
+    let access = access(Arc::new(StalledRead));
+    let result = ACTIVE_CHECK
+        .scope(
+            std::cell::Cell::new(Check::OrkaIdentity),
+            access.read(OrkaResource::WhoAmI, None),
+        )
+        .await;
+    assert_eq!(
+        result,
+        Err(Check::OrkaPodSelection.fail(CheckResult::TimedOut))
+    );
 }
 #[tokio::test]
 async fn remote_catalog_pages_are_complete_and_never_partial_after_error_or_cycle() {

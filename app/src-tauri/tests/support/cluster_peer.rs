@@ -8,6 +8,37 @@ async fn connect(api: &Arc<ApiFixture>) -> Result<RemoteAccess, AccessOutcome> {
     let id = target(&mut client).await;
     client.connect(id, None).await
 }
+#[tokio::test]
+async fn bounded_forward_connects_on_a_slow_kubernetes_link() {
+    let api = Arc::new(ApiFixture {
+        // The normal replies arrive within each request's budget. The previous
+        // serial peer reads take over ten seconds just to open the first stream.
+        peer_latency: Duration::from_millis(850),
+        ..ApiFixture::default()
+    });
+    assert_eq!(
+        connect(&api).await.err(),
+        None,
+        "Use should reach all three Orka reads"
+    );
+    assert_eq!(api.wire.forwards.load(Ordering::SeqCst), 3);
+    assert_eq!(api.wire.calls.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn bounded_forward_names_a_rejected_upgrade_without_server_text() {
+    let api = Arc::new(ApiFixture::default());
+    *api.forward_status.lock().unwrap() = Some(502);
+    let Err(AccessOutcome::Failed(failure)) = connect(&api).await else {
+        panic!("expected a typed connection failure");
+    };
+    assert_eq!(
+        serde_json::to_value(failure).unwrap(),
+        json!({"check":"orkaPortForward","result":"connectionFailed"})
+    );
+    assert!(api.wire.calls.lock().unwrap().is_empty());
+}
+
 fn ready(list: &mut Value) -> &mut Value {
     &mut list["items"][1]
 }
@@ -115,7 +146,10 @@ async fn bounded_forward_rejects_foreign_or_malformed_owner_chains() {
         }));
         assert_eq!(
             connect(&api).await.err(),
-            Some(failed(Check::OrkaConnection, CheckResult::IdentityRejected)),
+            Some(failed(
+                Check::OrkaPodSelection,
+                CheckResult::IdentityRejected
+            )),
             "{change}"
         );
         assert!(api.wire.calls.lock().unwrap().is_empty(), "{change}");
@@ -138,7 +172,10 @@ async fn bounded_forward_no_ready_pod_is_unavailable_not_an_identity_mismatch() 
         }));
         assert_eq!(
             connect(&api).await.err(),
-            Some(failed(Check::OrkaConnection, CheckResult::Unknown))
+            Some(failed(
+                Check::OrkaPodSelection,
+                CheckResult::ConnectionFailed
+            ))
         );
         assert_eq!(api.wire.forwards.load(Ordering::SeqCst), 0);
         assert!(api.wire.calls.lock().unwrap().is_empty());
@@ -230,7 +267,10 @@ async fn bounded_forward_preopen_rechecks_frozen_candidate() {
         }));
         assert_eq!(
             connect(&api).await.err(),
-            Some(failed(Check::OrkaConnection, CheckResult::IdentityRejected)),
+            Some(failed(
+                Check::OrkaPeerValidation,
+                CheckResult::IdentityRejected
+            )),
             "{change}"
         );
         assert!(api.wire.calls.lock().unwrap().is_empty(), "{change}");
@@ -270,7 +310,10 @@ async fn bounded_forward_postupgrade_rejects_changes_without_http_and_aborts_for
         }));
         assert_eq!(
             connect(&api).await.err(),
-            Some(failed(Check::OrkaConnection, CheckResult::IdentityRejected)),
+            Some(failed(
+                Check::OrkaPeerValidation,
+                CheckResult::IdentityRejected
+            )),
             "{change}"
         );
         until(|| api.wire.closed.load(Ordering::SeqCst) == 1).await;
@@ -356,7 +399,7 @@ async fn bounded_forward_replicaset_denial_is_kubernetes_preparation_failure() {
         ));
         assert_eq!(
             connect(&api).await.err(),
-            Some(failed(Check::OrkaConnection, result))
+            Some(failed(Check::OrkaPodSelection, result))
         );
         assert!(api.wire.calls.lock().unwrap().is_empty());
     }

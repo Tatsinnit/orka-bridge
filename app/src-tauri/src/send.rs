@@ -12,7 +12,7 @@ use crate::{
     clusters::{
         commands::{ClusterSession, SendAccess},
         preflight::{CheckRow, CheckStatus},
-        CheckResult, ClusterError, ProviderId,
+        Check, CheckResult, ClusterError, ClusterFailure, ProviderId,
     },
     engine::run::{
         Cancellation, CaseReport, ErrorKind, NativeRunner, ParsedPair, RunCheckpoint, RunReport,
@@ -89,6 +89,8 @@ pub struct SendView {
     pub pending: Option<PendingRef>,
     pub report: Option<RunReport>,
     pub error: Option<Stage>,
+    /// Only set by admission checks, before any workload write intent.
+    pub failure: Option<ClusterFailure>,
     pub storage_error: bool,
     pub cancellation: Option<Cancellation>,
 }
@@ -821,6 +823,7 @@ impl SendOwner {
             pending: None,
             report: None,
             error: None,
+            failure: None,
             storage_error: false,
             cancellation: None,
         };
@@ -1082,36 +1085,50 @@ impl SendOwner {
                 v.target_name = Some(access.binding().context_name.clone())
             });
         }
-        let (access, provider) = access
-            .zip(provider)
-            .filter(|(a, p)| a.providers().iter().any(|v| v.id == *p))
-            .ok_or(Stage::Access)?;
-        let provider_name = access
-            .providers()
-            .iter()
-            .find(|v| v.id == provider)
-            .map(|v| v.name.clone())
-            .ok_or(Stage::Access)?;
+        let access = access.ok_or(Stage::Access)?;
+        let (provider, provider_name) = provider
+            .and_then(|p| access.providers().iter().find(|v| v.id == p))
+            .map(|v| (v.id, v.name.clone()))
+            .ok_or_else(|| {
+                self.update(id, |v| {
+                    v.failure = Some(ClusterFailure {
+                        check: Check::Providers,
+                        result: CheckResult::NotFound,
+                    })
+                });
+                Stage::Access
+            })?;
         let place = crate::overview_places::Place::new(access.binding().clone()).key;
         self.inner
             .lock()
             .unwrap()
             .places
             .insert(id, (place, provider_name.clone()));
-        let kubeconfig =
-            until_stop(stop, Stage::Access, self.session.read_configuration(reader)).await?;
+        let kubeconfig = until_stop(stop, Stage::Access, async {
+            self.session
+                .read_configuration(reader)
+                .await
+                .inspect_err(|&failure| {
+                    self.update(id, |v| v.failure = Some(failure));
+                })
+        })
+        .await?;
         let fresh = access.fresh_client(kubeconfig);
         self.update(id, |v| v.stage = Stage::Preflight);
         // Revalidates the fresh kubeconfig binding. Not raced with Stop, so the
         // one opened forward is always explicitly closed (and joined) below,
         // including when Stop drops a recheck GET on it.
-        let transport = access.transport(&fresh, provider).await.map_err(|error| {
-            if error == ClusterError::DestinationMismatch {
-                Stage::DestinationMismatch
-            } else {
-                Stage::Preflight
-            }
-        })?;
+        let transport = access
+            .transport_checked(&fresh, provider)
+            .await
+            .map_err(|failure| {
+                self.update(id, |v| v.failure = Some(failure));
+                if failure.result == CheckResult::IdentityRejected {
+                    Stage::DestinationMismatch
+                } else {
+                    Stage::Preflight
+                }
+            })?;
         let checked = until_stop(stop, Stage::Preflight, async {
             Ok::<_, ()>(access.check(&transport, provider, &pair).await)
         })
@@ -1160,7 +1177,11 @@ impl SendOwner {
                 Ok(bound) => self.run(id, &runner, pair, seed, bound, stop).await,
                 Err(stage) => Err(stage),
             },
-            Ok(_) => Err(Stage::Preflight),
+            Ok(rows) => {
+                let failure = rows.iter().find_map(|row| row.failure);
+                self.update(id, |v| v.failure = failure);
+                Err(Stage::Preflight)
+            }
             Err(stage) => Err(stage),
         };
         runner.close().await;

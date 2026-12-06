@@ -535,7 +535,7 @@ async fn pod_reads_keep_kubernetes_and_orka_status_origins() {
             "{mode}"
         );
     }
-    // Opening the Pod stream is the Orka connection check, with Kubernetes' own status.
+    // Selecting a Pod reports Kubernetes' own status, not Orka's.
     for (code, result) in [
         (401, CheckResult::AuthenticationRejected),
         (403, CheckResult::PermissionDenied),
@@ -553,7 +553,7 @@ async fn pod_reads_keep_kubernetes_and_orka_status_origins() {
         ));
         assert_eq!(
             client.connect(id, None).await.err(),
-            Some(failed(Check::OrkaConnection, result))
+            Some(failed(Check::OrkaPodSelection, result))
         );
         assert_eq!(api.wire.posts(), 0);
     }

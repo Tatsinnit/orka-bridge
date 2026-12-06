@@ -186,8 +186,8 @@ pub(super) async fn select(
     creator: &Client,
     binding: &TargetBinding,
 ) -> Result<SelectedPeer, ErrorKind> {
-    let (selector, service_port) = service(creator, binding).await?;
-    deployment(creator, binding).await?;
+    let ((selector, service_port), ()) =
+        tokio::try_join!(service(creator, binding), deployment(creator, binding))?;
     let labels = selector
         .iter()
         .map(|(k, v)| format!("{k}={v}"))
@@ -230,22 +230,26 @@ pub(super) async fn validate(
     binding: &TargetBinding,
     selected: &SelectedPeer,
 ) -> Result<(), ErrorKind> {
-    let (selector, service_port) = service(creator, binding).await?;
+    // Within each validation pass, the frozen names and UIDs let us read
+    // independently. Both passes must still complete on their side of the upgrade.
+    let ((selector, service_port), ()) =
+        tokio::try_join!(service(creator, binding), deployment(creator, binding))?;
     if selector != selected.selector || service_port != selected.service_port {
         return Err(ErrorKind::Identity);
     }
-    deployment(creator, binding).await?;
-    let pod: Pod = exact(
-        creator,
-        &selected.peer.pod_namespace,
-        &selected.peer.pod_name,
-        &selected.peer.pod_uid,
-    )
-    .await?;
+    let (pod, ()) = tokio::try_join!(
+        exact::<Pod>(
+            creator,
+            &selected.peer.pod_namespace,
+            &selected.peer.pod_name,
+            &selected.peer.pod_uid,
+        ),
+        owner_chain(creator, binding, &selected.controller),
+    )?;
     let (peer, controller) =
         pod_peer(&pod, binding, &selector, &service_port).ok_or(ErrorKind::Identity)?;
     if peer != selected.peer || controller != selected.controller {
         return Err(ErrorKind::Identity);
     }
-    owner_chain(creator, binding, &controller).await
+    Ok(())
 }

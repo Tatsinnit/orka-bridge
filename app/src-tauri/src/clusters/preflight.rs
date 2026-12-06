@@ -20,6 +20,8 @@ pub struct CheckRow {
     pub label: String,
     pub status: CheckStatus,
     pub message: String,
+    #[serde(skip)]
+    pub(crate) failure: Option<ClusterFailure>,
 }
 impl CheckRow {
     pub(crate) fn new(
@@ -31,7 +33,14 @@ impl CheckRow {
             label: label.into(),
             status,
             message: message.into(),
+            failure: None,
         }
+    }
+    fn with_failure(mut self, error: AccessOutcome, check: Check) -> Self {
+        if !self.permits() {
+            self.failure = Some(error.failure(check));
+        }
+        self
     }
     pub(crate) fn permits(&self) -> bool {
         matches!(self.status, CheckStatus::Allowed | CheckStatus::Unverified)
@@ -127,42 +136,47 @@ impl RemoteAccess {
         pair: &ParsedPair,
     ) -> Vec<CheckRow> {
         use CheckStatus::*;
-        if self.recheck_reads(stream).await.is_err() {
+        if let Err(error) = self.recheck_reads(stream).await {
             return vec![CheckRow::new(
                 "Access",
                 CannotCheck,
                 "Bridge cannot check the selected access. Reconnect in Clusters.",
-            )];
+            )
+            .with_failure(error, Check::OrkaIdentity)];
         }
         let mut rows = vec![CheckRow::new("Access", Allowed, "Read access confirmed.")];
         let selected = self.providers().iter().find(|p| p.id == provider);
-        let (status, message) = match self.configured_providers(stream).await {
-            Err(_) => (
+        let check = Check::Providers;
+        let row = |status, message| CheckRow::new("AI connection", status, message);
+        rows.push(match self.configured_providers(stream).await {
+            Err(error) => row(
                 CannotCheck,
                 "Bridge cannot check the selected AI connection.",
-            ),
+            )
+            .with_failure(error, check),
             Ok(current) => {
                 match selected.and_then(|p| current.iter().find(|(name, _)| *name == p.name)) {
-                    Some((_, true)) => (Allowed, "The selected AI connection is ready."),
-                    Some((_, false)) => (Blocked, "The selected AI connection is not ready."),
-                    None => (Blocked, "Select an AI connection in Clusters."),
+                    Some((_, true)) => row(Allowed, "The selected AI connection is ready."),
+                    Some((_, false)) => row(Blocked, "The selected AI connection is not ready.")
+                        .with_failure(check.fail(CheckResult::NotReady), check),
+                    None => row(Blocked, "Select an AI connection in Clusters.")
+                        .with_failure(check.fail(CheckResult::NotFound), check),
                 }
             }
-        };
-        rows.push(CheckRow::new("AI connection", status, message));
+        });
         rows.push(CheckRow::new(
             "Model",
             Unverified,
             "Model will be checked when tests run.",
         ));
         let mut catalog = Catalogue::default();
-        let readable = self.catalogue(stream, pair, &mut catalog).await.is_ok();
+        let catalogue_error = self.catalogue(stream, pair, &mut catalog).await.err();
         for tool in pair.declared_tools() {
             let builtin = catalog.builtins.contains(&tool.name);
             let resource = catalog.resources.contains(&tool.name);
             let (status, message) = match tool.kind {
                 ToolKind::Builtin if builtin => (Allowed, "Built in to this cluster.".into()),
-                _ if !readable => (
+                _ if catalogue_error.is_some() => (
                     CannotCheck,
                     format!(
                         "Bridge cannot check {} on {}.",
@@ -195,7 +209,10 @@ impl RemoteAccess {
                         .into(),
                 ),
             };
-            rows.push(CheckRow::new(&tool.name, status, message));
+            rows.push(CheckRow::new(&tool.name, status, message).with_failure(
+                catalogue_error.unwrap_or_else(|| Check::Tools.fail(CheckResult::NotFound)),
+                Check::Tools,
+            ));
         }
         rows
     }
