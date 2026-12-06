@@ -337,10 +337,21 @@ impl ClusterClient {
         };
         self.check_binding(&access.binding, &access.creator, deadline)
             .await?;
-        let mut identity = if access.bearer.peek().is_empty() {
-            Identity::NeedAccount
+        let has_bearer = !access.bearer.peek().is_empty();
+        if !has_bearer && sa_name.is_none() {
+            return Err(AccessOutcome::NeedServiceAccount);
+        }
+        let opened = within(
+            deadline,
+            OrkaIdentity,
+            self.orka.open_for_use(&access.creator, &access.binding),
+        )
+        .await?;
+        let reads = opened.as_deref().unwrap_or(&*self.orka);
+        let mut identity = if has_bearer {
+            within(deadline, OrkaIdentity, access.identity_via(reads)).await?
         } else {
-            within(deadline, OrkaIdentity, access.identity()).await?
+            Identity::NeedAccount
         };
         if identity == Identity::NeedAccount {
             let name = sa_name.ok_or(AccessOutcome::NeedServiceAccount)?;
@@ -352,8 +363,7 @@ impl ClusterClient {
             );
             let minted = within(deadline, Check::ServiceAccount, issue).await?;
             let token = minted.token.clone();
-            let whoami =
-                within(deadline, OrkaIdentity, access.whoami(&*access.orka, &token)).await?;
+            let whoami = within(deadline, OrkaIdentity, access.whoami(reads, &token)).await?;
             let subject;
             (identity, subject) = access.identity_of(&whoami)?;
             if identity == Identity::NeedAccount {
@@ -392,11 +402,16 @@ impl ClusterClient {
             let review = permissions(token_client, &access.binding.watched_namespace);
             within(deadline, Permissions, review).await?;
         }
-        let agents = within(deadline, Agents, access.read(OrkaResource::Agents, None)).await?;
+        let agents = within(
+            deadline,
+            Agents,
+            access.read_via(reads, OrkaResource::Agents, None),
+        )
+        .await?;
         if !agents["items"].is_array() {
             return Err(Agents.unknown());
         }
-        let providers = access.configured_providers(&*access.orka);
+        let providers = access.configured_providers(reads);
         for (name, ready) in within(deadline, Providers, providers).await? {
             access.providers.push(ProviderView {
                 id: ProviderId(Uuid::new_v4()),
@@ -593,9 +608,6 @@ impl RemoteAccess {
     }
     async fn whoami(&self, orka: &dyn OrkaRead, bearer: &str) -> Result<Value, AccessOutcome> {
         self.read_as(orka, OrkaResource::WhoAmI, None, bearer).await
-    }
-    async fn identity(&self) -> Result<Identity, AccessOutcome> {
-        self.identity_via(&*self.orka).await
     }
     async fn identity_via(&self, orka: &dyn OrkaRead) -> Result<Identity, AccessOutcome> {
         let identity = self.read_via(orka, OrkaResource::WhoAmI, None).await?;

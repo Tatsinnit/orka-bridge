@@ -248,7 +248,7 @@ impl Wire {
                     );
                     (201, object)
                 } else if route.ends_with("/auth/whoami") {
-                    if mode == "fallback" && headers.contains("creator-fixture") {
+                    if mode.starts_with("fallback") && headers.contains("creator-fixture") {
                         (
                             200,
                             json!({"authenticated":true,"authType":"tokenReview","namespace":""}),
@@ -256,7 +256,7 @@ impl Wire {
                     } else {
                         (
                             200,
-                            json!({"authenticated":true,"authType":if mode == "token-review" { "tokenReview" } else { "oidc" },"namespace":"agents"}),
+                            json!({"authenticated":true,"authType":if matches!(mode, "token-review" | "fallback-token-review") { "tokenReview" } else { "oidc" },"namespace":"agents"}),
                         )
                     }
                 } else if route.ends_with("/providers") && mode == "paged" {

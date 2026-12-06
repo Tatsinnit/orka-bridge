@@ -1170,7 +1170,6 @@ struct ApiFixture {
     impersonation: Mutex<Vec<ImpersonatedRequest>>,
     deny: Mutex<bool>,
     forward_status: Mutex<Option<u16>>,
-    peer_latency: std::time::Duration,
     get_latency: Mutex<std::time::Duration>,
     replacement: Mutex<bool>,
     deployment_replacement: Mutex<bool>,
@@ -1237,11 +1236,6 @@ impl ApiFixture {
                     if method == "GET" {
                         let delay = *fixture.get_latency.lock().unwrap();
                         std::thread::sleep(delay);
-                    }
-                    if path.starts_with("/api/v1/namespaces/control/")
-                        || path.starts_with("/apis/apps/v1/namespaces/control/")
-                    {
-                        std::thread::sleep(fixture.peer_latency);
                     }
                     if path.contains("/portforward") {
                         if let Some(status) = *fixture.forward_status.lock().unwrap() {
@@ -1373,7 +1367,7 @@ impl ApiFixture {
             } else {
                 "service-uid"
             };
-            let mut list = json!({"apiVersion":"v1","kind":"ServiceList","metadata":{},"items":[{"metadata":{"name":"orka","namespace":"control","uid":uid},"spec":{"selector":{"app":"orka"},"ports":[{"name":"api","port":80,"targetPort":"api"}]}}]});
+            let mut list = json!({"apiVersion":"v1","kind":"ServiceList","metadata":{},"items":[{"metadata":{"name":"orka","namespace":"control","uid":uid,"resourceVersion":"1"},"spec":{"selector":{"app":"orka"},"ports":[{"name":"api","port":80,"targetPort":"api"}]}}]});
             if *self.unrelated_api.lock().unwrap() {
                 list["items"].as_array_mut().unwrap().push(json!({"metadata":{"name":"other","namespace":"control","uid":"other-service"},"spec":{"selector":{"app":"other"},"ports":[{"name":"api","port":80,"targetPort":9000}]}}));
             }
@@ -1387,7 +1381,7 @@ impl ApiFixture {
             } else {
                 json!(["--api-port=8080", "--watch-namespace=agents"])
             };
-            let mut list = json!({"apiVersion":"apps/v1","kind":"DeploymentList","metadata":{},"items":[{"metadata":{"name":"controller","namespace":"control","uid":"deployment-uid"},"spec":{"selector":{"matchLabels":{"app":"orka"}},"template":{"metadata":{"labels":{"app":"orka"}},"spec":{"containers":[{"name":"controller","image":"ghcr.io/orka-agents/orka:v99","args":args,"ports":[{"name":"api","containerPort":8080}]}]}}}}]});
+            let mut list = json!({"apiVersion":"apps/v1","kind":"DeploymentList","metadata":{},"items":[{"metadata":{"name":"controller","namespace":"control","uid":"deployment-uid","resourceVersion":"2"},"spec":{"selector":{"matchLabels":{"app":"orka"}},"template":{"metadata":{"labels":{"app":"orka"}},"spec":{"containers":[{"name":"controller","image":"ghcr.io/orka-agents/orka:v99","args":args,"ports":[{"name":"api","containerPort":8080}]}]}}}}]});
             if *self.deployment_replacement.lock().unwrap() {
                 list["items"][0]["metadata"]["uid"] = json!("replacement-deployment");
             }

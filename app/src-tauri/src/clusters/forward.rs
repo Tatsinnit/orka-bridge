@@ -22,11 +22,34 @@ use tokio::{
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+// Selection normally needs three serial API reads; allow some extra time to
+// rule out foreign rollout candidates. Each validation pass and the upgrade
+// need one round trip. The last phase attaches HTTP locally.
+const SELECTION_LIMIT: Duration = Duration::from_secs(8);
+const FORWARD_STEP_LIMIT: Duration = Duration::from_secs(4);
+const HANDSHAKE_LIMIT: Duration =
+    SELECTION_LIMIT.saturating_add(FORWARD_STEP_LIMIT.saturating_mul(4));
 const CAP: usize = 1024 * 1024;
 
 /// GET-only access checks use the same stream protocol as runs, never a host listener.
 pub struct PodOrkaRead;
 impl OrkaRead for PodOrkaRead {
+    fn open_for_use<'a>(
+        &'a self,
+        creator: &'a Client,
+        binding: &'a TargetBinding,
+    ) -> OpenReadFuture<'a> {
+        Box::pin(async move {
+            let connection = Connection::open(creator, binding, Instant::now() + HANDSHAKE_LIMIT)
+                .await
+                .map_err(|(check, error)| open_error(check, error))?;
+            Ok(Some(Box::new(UseRead {
+                connection,
+                binding: binding.clone(),
+            }) as Box<dyn OrkaRead>))
+        })
+    }
+
     fn get<'a>(
         &'a self,
         creator: &'a Client,
@@ -41,24 +64,48 @@ impl OrkaRead for PodOrkaRead {
             let connection = Connection::open(creator, binding, deadline)
                 .await
                 .map_err(|(check, error)| open_error(check, error))?;
-            resource.check().begin();
             let result = connection
-                .request(
-                    path(resource),
-                    namespace,
-                    bearer,
-                    &[bearer],
-                    after,
-                    None,
-                    deadline,
-                    resource == OrkaResource::AgentInventory,
-                )
+                .read(bearer, resource, namespace, after, deadline)
                 .await;
             connection.close().await;
-            result.map_err(|e| orka_error(resource.check(), e))
+            result
         })
     }
 }
+
+// This lease lives only through Use. Dropping it aborts its drivers, including
+// on deadline, and Send always opens a separate lease after checking the fresh binding.
+struct UseRead {
+    connection: Connection,
+    binding: TargetBinding,
+}
+impl OrkaRead for UseRead {
+    fn get<'a>(
+        &'a self,
+        _: &'a Client,
+        binding: &'a TargetBinding,
+        bearer: &'a str,
+        resource: OrkaResource,
+        namespace: &'a str,
+        after: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, AccessOutcome>> + Send + 'a>> {
+        Box::pin(async move {
+            if *binding != self.binding || namespace != self.binding.watched_namespace {
+                return Err(resource.check().fail(CheckResult::IdentityRejected));
+            }
+            self.connection
+                .read(
+                    bearer,
+                    resource,
+                    namespace,
+                    after,
+                    Instant::now() + REQUEST_TIMEOUT,
+                )
+                .await
+        })
+    }
+}
+
 fn path(resource: OrkaResource) -> &'static str {
     match resource {
         OrkaResource::WhoAmI => "auth/whoami",
@@ -267,7 +314,7 @@ impl RemoteAccess {
         provider: String,
         read_only: bool,
     ) -> Result<OrkaStreamTransport, ClusterFailure> {
-        // Keep one bounded admission budget for the fresh binding and pinned forward.
+        // Keep fresh binding checks bounded separately from the forward phases.
         let validation = Check::Configuration;
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         ACTIVE_CHECK
@@ -281,9 +328,13 @@ impl RemoteAccess {
                 .map_err(|e| e.failure(validation))
             })
             .await?;
-        let connection = Connection::open(&self.creator, &self.binding, deadline)
-            .await
-            .map_err(|(check, error)| open_error(check, error).failure(check))?;
+        let connection = Connection::open(
+            &self.creator,
+            &self.binding,
+            Instant::now() + HANDSHAKE_LIMIT,
+        )
+        .await
+        .map_err(|(check, error)| open_error(check, error).failure(check))?;
         Ok(OrkaStreamTransport {
             connection,
             namespace: self.binding.watched_namespace.clone(),
@@ -563,57 +614,69 @@ where
     B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let mut check = Check::OrkaPodSelection;
-    timeout_at(deadline, async {
-        check.begin();
-        let selected = peer::select(creator, binding)
-            .await
-            .map_err(|e| (check, e))?;
-        check = Check::OrkaPeerValidation;
-        check.begin();
-        peer::validate(creator, binding, &selected)
-            .await
-            .map_err(|e| (check, e))?;
-        let peer = &selected.peer;
-        check = Check::OrkaPortForward;
-        check.begin();
-        // Kubernetes forwards by name without a UID precondition. These
-        // bracketing checks bound races; metadata is not stream attestation.
-        let forward = Api::<Pod>::namespaced(creator.clone(), &peer.pod_namespace)
+    let selected = forward_step(
+        deadline,
+        Check::OrkaPodSelection,
+        peer::select(creator, binding),
+    )
+    .await?;
+    let validate = || {
+        forward_step(
+            deadline,
+            Check::OrkaPeerValidation,
+            peer::validate(creator, binding, &selected),
+        )
+    };
+    validate().await?;
+    let peer = &selected.peer;
+    // Kubernetes forwards by name without a UID precondition. These
+    // bracketing checks bound races; metadata is not stream attestation.
+    let forward = forward_step(deadline, Check::OrkaPortForward, async {
+        Api::<Pod>::namespaced(creator.clone(), &peer.pod_namespace)
             .portforward(&peer.pod_name, &[peer.port])
             .await
-            .map_err(|e| (check, kube_error(e)))?;
-        let mut drivers = Drivers {
-            forward: Some(forward),
-            http: None,
-        };
-        // Own the forward before the post-upgrade API awaits: rejection,
-        // deadline and cancellation must all abort its driver, without HTTP.
-        check = Check::OrkaPeerValidation;
-        check.begin();
-        peer::validate(creator, binding, &selected)
-            .await
-            .map_err(|e| (check, e))?;
-        check = Check::OrkaPortForward;
-        check.begin();
+            .map_err(kube_error)
+    })
+    .await?;
+    // Own the forward before the post-upgrade API awaits: rejection,
+    // deadline and cancellation must all abort its driver, without HTTP.
+    let mut drivers = Drivers {
+        forward: Some(forward),
+        http: None,
+    };
+    validate().await?;
+    let sender = forward_step(deadline, Check::OrkaPortForward, async {
         let forward = drivers.forward.as_mut().unwrap();
-        let stream = forward
-            .take_stream(peer.port)
-            .ok_or((check, ErrorKind::Transport))?;
-        let error = forward
-            .take_error(peer.port)
-            .ok_or((check, ErrorKind::Transport))?;
+        let stream = forward.take_stream(peer.port).ok_or(ErrorKind::Transport)?;
+        let error = forward.take_error(peer.port).ok_or(ErrorKind::Transport)?;
         let (sender, connection) = http1::handshake(TokioIo::new(stream))
             .await
-            .map_err(|_| (check, ErrorKind::Transport))?;
+            .map_err(|_| ErrorKind::Transport)?;
         drivers.http = Some(tokio::spawn(async move {
             // Error-channel resolution invalidates the port; never export its message.
             tokio::select! { _ = connection => {}, _ = error => {} }
         }));
-        Ok((selected.peer, sender, drivers))
+        Ok(sender)
     })
-    .await
-    .map_err(|_| (check, ErrorKind::Deadline))?
+    .await?;
+    Ok((selected.peer, sender, drivers))
+}
+
+async fn forward_step<T>(
+    deadline: Instant,
+    check: Check,
+    work: impl Future<Output = Result<T, ErrorKind>>,
+) -> Result<T, (Check, ErrorKind)> {
+    check.begin();
+    let limit = if check == Check::OrkaPodSelection {
+        SELECTION_LIMIT
+    } else {
+        FORWARD_STEP_LIMIT
+    };
+    timeout_at(deadline.min(Instant::now() + limit), work)
+        .await
+        .unwrap_or(Err(ErrorKind::Deadline))
+        .map_err(|error| (check, error))
 }
 
 /// The dashboard window's upstream: one fresh, validated Pod stream per browser connection. It
@@ -659,6 +722,29 @@ impl Connection {
             closed: AtomicBool::new(false),
         })
     }
+    async fn read(
+        &self,
+        bearer: &str,
+        resource: OrkaResource,
+        namespace: &str,
+        after: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Value, AccessOutcome> {
+        resource.check().begin();
+        self.request(
+            path(resource),
+            namespace,
+            bearer,
+            &[bearer],
+            after,
+            None,
+            deadline,
+            resource == OrkaResource::AgentInventory,
+        )
+        .await
+        .map_err(|e| orka_error(resource.check(), e))
+    }
+
     async fn close(&self) {
         let mut closing = self.closing.lock().await;
         if !self.closed.swap(true, Ordering::SeqCst) {

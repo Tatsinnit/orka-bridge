@@ -10,19 +10,35 @@ async fn connect(api: &Arc<ApiFixture>) -> Result<RemoteAccess, AccessOutcome> {
 }
 #[tokio::test]
 async fn bounded_forward_connects_on_a_slow_kubernetes_link() {
-    let api = Arc::new(ApiFixture {
-        // The normal replies arrive within each request's budget. The previous
-        // serial peer reads take over ten seconds just to open the first stream.
-        peer_latency: Duration::from_millis(850),
-        ..ApiFixture::default()
-    });
+    let api = Arc::new(ApiFixture::default());
+    let session = commands::ClusterSession::new(ClusterClient::new(
+        config(&api.start(), json!({"token":"creator-fixture"})),
+        Arc::new(PodOrkaRead),
+    ));
+    let context = id_of(&session.contexts().await.unwrap()[0]);
+    let target = id_of(&session.discover(&context).await.unwrap()[0]);
+    // Model the creator's rejected namespace and a confirmed ServiceAccount.
+    *api.wire.mode.lock().unwrap() = "fallback-token-review";
+    *api.get_latency.lock().unwrap() = Duration::from_millis(1500);
+    let used = reply(session.use_target(&target, Some("runner".into())).await);
+    assert_eq!(used["status"], "connected", "{used}");
+    assert_eq!(api.wire.forwards.load(Ordering::SeqCst), 1);
+    assert_eq!(api.wire.calls.lock().unwrap().len(), 4);
+    assert_eq!(api.wire.posts(), 0);
+    let calls = api.calls.lock().unwrap();
     assert_eq!(
-        connect(&api).await.err(),
-        None,
-        "Use should reach all three Orka reads"
+        calls
+            .iter()
+            .filter(|c| c.1.ends_with("/runner/token"))
+            .count(),
+        1
     );
-    assert_eq!(api.wire.forwards.load(Ordering::SeqCst), 3);
-    assert_eq!(api.wire.calls.lock().unwrap().len(), 3);
+    let reviews: Vec<_> = calls
+        .iter()
+        .filter(|c| c.1.ends_with("/selfsubjectaccessreviews"))
+        .collect();
+    assert_eq!(reviews.len(), 10);
+    assert!(reviews.iter().all(|c| c.2 == "Bearer issued-fixture"));
 }
 
 #[tokio::test]
@@ -94,6 +110,7 @@ fn change_response(path: &str, list: &mut Value, change: &str) {
             _ => panic!("unknown RS change {change}"),
         }
     } else if path.ends_with("/services") && change.starts_with("service-") {
+        list["items"][0]["metadata"]["resourceVersion"] = json!("3");
         match change {
             "service-uid" => list["items"][0]["metadata"]["uid"] = json!("other"),
             "service-name" => list["items"][0]["metadata"]["name"] = json!("other"),
@@ -106,6 +123,7 @@ fn change_response(path: &str, list: &mut Value, change: &str) {
             _ => panic!("unknown Service change {change}"),
         }
     } else if path.ends_with("/deployments") && change.starts_with("deployment-") {
+        list["items"][0]["metadata"]["resourceVersion"] = json!("4");
         match change {
             "deployment-uid" => list["items"][0]["metadata"]["uid"] = json!("other"),
             "deployment-name" => list["items"][0]["metadata"]["name"] = json!("other"),
@@ -260,7 +278,7 @@ async fn bounded_forward_preopen_rechecks_frozen_candidate() {
             if path.ends_with("/pods") {
                 pod_lists += 1;
             }
-            // Service/Deployment are read before Pods on each pass.
+            // Change the response after the selector-based Pod list in selection.
             if pod_lists >= 1 && (!path.ends_with("/pods") || pod_lists >= 2) {
                 change_response(path, list, change);
             }

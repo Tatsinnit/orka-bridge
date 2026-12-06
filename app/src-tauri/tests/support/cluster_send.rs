@@ -1053,20 +1053,41 @@ async fn send_rechecks_and_opens_on_a_slow_kubernetes_link() {
     let s = setup().await;
     let preview = s.owner.preflight(&s.target, &s.provider).await;
     assert!(preview.can_send);
-    // Each phase takes less than ten seconds; together they exceed ten seconds.
-    *s.api.get_latency.lock().unwrap() = Duration::from_millis(800);
-    let reads = s.api.wire.calls.lock().unwrap().len();
-    let started = id(&s.start().await);
-    until(|| {
-        s.api.wire.calls.lock().unwrap().len() > reads
-            || s.view(Some(&started))["state"] != "running"
-    })
-    .await;
-    // Only admission is under test; don't impose latency on every write recheck.
-    *s.api.get_latency.lock().unwrap() = Duration::ZERO;
-    let view = s.finish(&started).await;
+    // Delay the fresh binding, lease admission and pre-write binding rechecks.
+    *s.api.get_latency.lock().unwrap() = Duration::from_millis(1500);
+    let forwards = s.api.wire.forwards.load(Ordering::SeqCst);
+    let view = s.finish(&id(&s.start().await)).await;
     assert_eq!(view["state"], "complete", "{view}");
     assert_eq!(s.api.wire.posts(), 2);
+    assert_eq!(s.api.wire.forwards.load(Ordering::SeqCst), forwards + 1);
+}
+
+#[tokio::test]
+async fn send_names_a_hung_postupgrade_peer_read_and_does_not_write() {
+    let s = setup().await;
+    s.idle_forwards().await;
+    let forwards = s.api.wire.forwards.load(Ordering::SeqCst);
+    s.api.wire.calls.lock().unwrap().clear();
+    let (release, hold) = std::sync::mpsc::channel();
+    let weak = Arc::downgrade(&s.api);
+    *s.api.wire.before_upgrade.lock().unwrap() = Some(Box::new(move || {
+        let api = weak.upgrade().unwrap();
+        *api.raw_gate.lock().unwrap() = Some(hold);
+        *api.raw_response.lock().unwrap() = Some(("/replicasets".into(), Vec::new()));
+    }));
+    let view = s.finish(&id(&s.start().await)).await;
+    assert_eq!(
+        view["failure"],
+        json!({"check":"orkaPeerValidation","result":"timedOut"})
+    );
+    assert!(
+        s.api.wire.calls.lock().unwrap().is_empty(),
+        "no bearer before validation"
+    );
+    s.idle_forwards().await;
+    assert_eq!(s.api.wire.forwards.load(Ordering::SeqCst), forwards + 1);
+    assert!(s.owner.history().unwrap().is_empty());
+    release.send(()).unwrap();
 }
 
 #[tokio::test]

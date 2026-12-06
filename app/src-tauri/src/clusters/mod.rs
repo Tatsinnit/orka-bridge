@@ -227,8 +227,16 @@ impl OrkaResource {
         }
     }
 }
+pub type OpenReadFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<Box<dyn OrkaRead>>, AccessOutcome>> + Send + 'a>>;
+
 /// Native GET-only seam. The implementation owns the selected pod stream, not an arbitrary URL.
 pub trait OrkaRead: Send + Sync {
+    /// Optionally pin the reads of one Use confirmation to a single validated stream.
+    fn open_for_use<'a>(&'a self, _: &'a kube::Client, _: &'a TargetBinding) -> OpenReadFuture<'a> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn get<'a>(
         &'a self,
         creator: &'a kube::Client,
