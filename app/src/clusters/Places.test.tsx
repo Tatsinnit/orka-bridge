@@ -331,6 +331,23 @@ test('a known empty list promotes Set up, but a metadata failure does not imply 
   expect(screen.getByRole('button', { name: 'Set up' }).className).toContain('button-secondary');
 });
 
+test.each([
+  ['orkaPodSelection', 'Selecting an Orka Pod', 'The Orka destination could not be verified.'],
+  ['orkaIdentity', 'Checking your account and namespace', 'The cluster rejected the account or namespace.'],
+] as const)('Use this cluster distinguishes destination and account failures in Details: %s', async (check, step, result) => {
+  const { ipc } = native();
+  mockIPC(command => command === 'cluster_use'
+    ? { status: 'denied', providers: [], failure: { check, result: 'identityRejected' } }
+    : ipc(command));
+  const user = userEvent.setup(); render(<Host />);
+  await user.click(await screen.findByRole('button', { name: 'Add a cluster' }));
+  await chooseContext(user, context.name);
+  await user.click(await screen.findByRole('button', { name: 'Use this cluster' }));
+  await user.click(await screen.findByRole('button', { name: 'Details' }));
+  expect(screen.getByText(`Step: ${step}`)).toBeTruthy();
+  expect(screen.getByText(`Result: ${result}`)).toBeTruthy();
+});
+
 test('successful Connect has Done and truthful persistence warning without disabling live access', async () => {
   const { sim } = native(); sim.snapshot.persistenceState = 'unavailable';
   const user = userEvent.setup(); render(<Host />);

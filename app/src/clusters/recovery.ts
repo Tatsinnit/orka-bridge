@@ -23,14 +23,18 @@ const steps: Record<ClusterFailure['check'], string> = {
   orkaPodSelection: 'Selecting an Orka Pod', orkaPeerValidation: 'Verifying the Orka Pod',
   orkaPortForward: 'Opening the Kubernetes port-forward to Orka', providers: 'Reading AI connections', tools: 'Checking the required tools',
 };
+const destinationUnverified = 'The Orka destination could not be verified.';
+function isDestinationRejection({ check, result }: ClusterFailure) {
+  return result === 'identityRejected' && ['orkaConnection', 'orkaPodSelection', 'orkaPeerValidation'].includes(check);
+}
 export function clusterFailureWords(failure: ClusterFailure) {
-  return { step: steps[failure.check], result: results[failure.result] };
+  return { step: steps[failure.check], result: isDestinationRejection(failure) ? destinationUnverified : results[failure.result] };
 }
 export function clusterRecovery(failure: ClusterFailure) {
   const { check, result } = failure;
-  if (['orkaConnection', 'orkaPodSelection', 'orkaPeerValidation'].includes(check) && result === 'identityRejected') {
+  if (isDestinationRejection(failure)) {
     return {
-      cause: 'The Orka destination could not be verified. Bridge did not send the Orka credential.',
+      cause: `${destinationUnverified} Bridge did not send the Orka credential.`,
       next: 'Choose your cluster again in Clusters. Ask its administrator to check the Service, Pod and controller ownership before retrying.',
     };
   }

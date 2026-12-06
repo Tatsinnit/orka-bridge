@@ -45,19 +45,22 @@ test.each([
   if (snapshot.state === 'running') expect(screen.getByRole('button', { name: 'Cancel tests' })).toBeTruthy();
 });
 
-test('Send names a failed pre-write step and copies only finite details', async () => {
+test.each([
+  ['timedOut', 'The check timed out.'],
+  ['identityRejected', 'The Orka destination could not be verified.'],
+] as const)('Send names a failed pre-write step and copies only finite details: %s', async (result, wording) => {
   const user = userEvent.setup();
   const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
   native(idle, { ...running, state: 'unknown', stage: 'preflight', error: 'preflight', acknowledged: [], pending: null,
-    targetName: 'private-context', failure: { check: 'orkaPeerValidation', result: 'timedOut' } });
+    targetName: 'private-context', failure: { check: 'orkaPeerValidation', result } });
   render(<Send place={place} source={source} stale={false} />);
   expect(await screen.findByText('Step: Verifying the Orka Pod')).toBeTruthy();
   expect(screen.getByRole('heading', { name: 'Could not send' })).toBeTruthy();
   expect(screen.queryByText('Outcome not confirmed')).toBeNull();
-  expect(screen.getByText('Result: The check timed out.')).toBeTruthy();
+  expect(screen.getByText(`Result: ${wording}`)).toBeTruthy();
   expect(screen.getByText('Nothing was sent to the cluster.')).toBeTruthy();
   await user.click(screen.getByRole('button', { name: 'Copy details for help' }));
-  expect(copy).toHaveBeenCalledWith('Bridge cluster connection\nOperation: Send and run tests\nCheck: orkaPeerValidation\nResult: timedOut');
+  expect(copy).toHaveBeenCalledWith(`Bridge cluster connection\nOperation: Send and run tests\nCheck: orkaPeerValidation\nResult: ${result}`);
 });
 
 test('missing saved-file versions do not claim a destination check is running', async () => {
