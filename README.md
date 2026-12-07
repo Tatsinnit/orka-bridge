@@ -41,6 +41,8 @@ The local environment makes development easier, but the agent definition, tools,
 the destination cluster.
 
 The [roadmap](docs/happy-path.md) walks through these steps, where each one stands, and open design questions for each.
+The [discovery proposal](docs/discoverability.md) defines how curated starter jobs can make useful Orka outcomes easier
+to find, run, keep and eventually share.
 
 ### Setup
 
