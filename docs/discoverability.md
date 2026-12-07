@@ -8,9 +8,11 @@ checked instructions as an agent. The next discovery work should make useful
 outcomes easy to find before asking people to understand agents, tools or
 Kubernetes.
 
-This document defines that discovery loop. It is not a proposal for a remote
-template marketplace, hosted execution or automatic import of third-party
-agent files.
+This document defines that discovery loop. It carries the first-run and
+edit-and-test goals in the [Bridge roadmap](happy-path.md) into the implemented
+job-first flow; the roadmap's original stage statuses and mockups are historical.
+It is not a proposal for a remote template marketplace, hosted execution or
+automatic import of third-party agent files.
 
 ## Problem
 
@@ -19,8 +21,8 @@ The current app has two useful but separate sets of starters:
 - `app/src/setup/Welcome.tsx` offers three complete first jobs. Choosing one
   fills the editable job field and the existing first-job flow takes over.
 - `app/src/home/Home.tsx` offers five Navigator messages. Depending on the
-  message, the Navigator can propose a task, an agent or an explanation that
-  still requires confirmation.
+  message, the Navigator can propose a Task or Agent that requires confirmation,
+  or return an explanation that creates nothing.
 
 Both lists are hard-coded at their rendering surface. They have no stable
 identity, shared content contract, provenance or public representation. A web
@@ -66,9 +68,10 @@ Agent using `web_fetch` and was checked by a test.
 
 ### Evidence is part of the promise
 
-Every starter says what a successful run can demonstrate. A sample answer is
-not evidence of a live run. In Bridge, evidence comes from the existing native
-run and review boundaries. External pages label rendered output as an example.
+Every starter says what a qualified successful run is intended to demonstrate.
+Intended capabilities and proof are not evidence of a live run. In Bridge,
+evidence comes from the existing native run and review boundaries. External
+pages label rendered output as an example.
 
 ### Curated and bundled first
 
@@ -78,23 +81,42 @@ remote prompt update or server-selected replacement.
 
 ### Selection is not consent to run
 
-Choosing a starter fills an editable prompt or opens a preview. In Home this is
-a deliberate change from today's direct-send buttons: selection fills and
-focuses the composer, and only the existing Send action contacts the selected
-model provider. Before Send, the UI names that destination and discloses when
-saved agent names or descriptions will be included as Navigator context.
-Saving, connecting AI, creating a card, running and keeping remain separate
-explicit actions. No link skips those actions.
+Choosing a starter fills an editable prompt or opens a preview without
+contacting AI. In Home this is a deliberate change from today's direct-send
+buttons: selection fills and focuses the composer, and only the existing Send
+action contacts the AI connection for the current place. Reuse the existing
+**runs on** and **thinks with** presentation, but source it from the current
+route rather than the last answer: on this computer it names the selected
+provider and model; on a cluster it names the cluster, chosen AI connection and
+model. For a cluster, that displayed identity is bound to the same target and
+provider IDs as the next Send. On this computer, it is resolved from and
+revalidated against the native AI connection and model that Send will use.
+Changing either route invalidates the disclosure. Send and starters stay
+unavailable until Bridge can resolve it. Before Send on this computer, the UI
+also discloses that saved agent names and descriptions are included as Navigator
+context. They are not included for a cluster. When the Navigator cannot send,
+starters are not shown as actionable; the existing unavailable or recovery
+state remains in their place.
+
+Welcome has a different existing consent boundary. **Save job and set up**
+stores the editable text and starts setup. The person's **Connect the AI**
+action sends that saved job to the chosen provider and, once the workspace is
+ready, starts the first run automatically. There is no separate initial **Run**
+confirmation. Creating a Task or Agent from a Home card, running again and
+keeping a result remain explicit actions. No link skips these boundaries.
 
 ### Capabilities stay finite
 
 The initial catalog uses only capabilities supported by the shipped workspace.
 For the current preview that means short model-only jobs and jobs using
 `web_fetch`. A capability label is descriptive, not an authorization boundary:
-effective tools come from the validated proposal or saved Agent. In particular,
-declaring `web_fetch` does not constrain network destinations. A starter must
-not imply that Bridge can schedule work, monitor a repository, modify source
-code or configure a cluster unless that path is implemented and verified.
+effective tools come from the validated proposal or saved Agent. For a first
+job, the model currently drafts those tools and the check, so the label remains
+a qualification expectation until that draft is compared with the catalog.
+Declaring `web_fetch` also does not constrain network destinations. A starter
+must not imply that Bridge can schedule work, monitor a repository, modify
+source code or configure a cluster unless that path is implemented and
+verified.
 
 ## Starter catalog
 
@@ -102,9 +124,16 @@ Create one repository-owned catalog and derive Welcome, Home and public starter
 metadata from it. A small TypeScript module under `app/src/starters/` is enough
 for the first implementation. Do not introduce a service or database.
 
-A record needs a stable identity and explicit entry points:
+A record needs a stable identity, explicit entry points and source metadata for
+every network-capable starter:
 
 ```ts
+type StarterSource =
+  | { kind: 'fixed'; urls: readonly [string, ...string[]] }
+  | { kind: 'person-supplied' };
+
+type FirstJob<Draft> = { prompt: string; expectedDraft: Draft };
+
 type StarterDefinition = {
   id: string;
   revision: number;
@@ -112,14 +141,30 @@ type StarterDefinition = {
   summary: string;
   outcome: string;
   proof: string;
-  capabilities: readonly ('model' | 'web_fetch')[];
-  expectedSources?: readonly string[];
-  firstJob?: { prompt: string };
   navigator?: {
     message: string;
     expected: 'task' | 'agent' | 'explanation';
   };
-};
+} & (
+  | {
+      capabilities: readonly ['model'];
+      source?: never;
+      firstJob?: FirstJob<{
+        instructions: string;
+        tools: readonly [];
+        check: { kind: 'contains'; value: string };
+      }>;
+    }
+  | {
+      capabilities: readonly ['model', 'web_fetch'];
+      source: StarterSource;
+      firstJob?: FirstJob<{
+        instructions: string;
+        tools: readonly ['web_fetch'];
+        check: { kind: 'toolCalled'; tool: 'web_fetch' };
+      }>;
+    }
+);
 ```
 
 The exact field names may change during implementation, but these properties
@@ -127,17 +172,25 @@ are required:
 
 - `id` is a permanent lowercase kebab-case name. An ID is never reused for a
   different outcome.
-- `revision` changes when the prompt, expected action or proof promise changes
-  materially.
+- `revision` changes when the prompt, expected execution, source, action or
+  proof promise changes materially.
 - `title` and `summary` are outcome-oriented and suitable for both the app and
   an indexable public page.
 - `outcome` says what the person receives.
 - `proof` says what Bridge can actually check or display after a run.
 - `capabilities` is a closed descriptive list, not arbitrary tool configuration
   or execution authority.
-- `expectedSources` names the exact public URLs a curated job is expected to
-  contact. It supports disclosure and qualification; it is not a network
-  allow-list unless the execution layer separately enforces it.
+- `source` distinguishes exact public URLs bundled into a curated job from a
+  source the person will supply later. Fixed URLs support disclosure and
+  qualification; they are not a network allow-list unless the execution layer
+  separately enforces one. A person-supplied source must be concrete and its
+  scheme, URL and host disclosed before execution, not guessed from catalog
+  metadata. It is required whenever `capabilities` contains `web_fetch` and
+  absent for model-only starters; a fixed-source list cannot be empty.
+- `firstJob.expectedDraft` is the catalog-owned, machine-readable instruction,
+  tool and check requirement used for exact draft comparison. Human-readable
+  `capabilities` and `proof` fields never become enforcement policy. Its tools
+  and check are type-coupled to the declared capability set.
 - `firstJob` and `navigator` are separate because those surfaces have different
   admission and confirmation semantics. A definition appears only where it has
   a matching entry point.
@@ -145,15 +198,45 @@ are required:
 The catalog must not contain credentials, private URLs, model-specific secrets
 or remote code. Prompts must fit the existing first-job and Navigator limits.
 
+For `firstJob`, `capabilities`, `proof` and fixed-source metadata describe the
+qualified expectation, not authority the catalog has today. On the first
+uncached draft for a prompt, the selected model chooses the agent instructions,
+tools and check; exact-prompt reruns may reuse that draft. The current native
+path validates the shape but does not compare the semantic choices with a
+starter. Until that comparison exists, Welcome and public copy describe what an
+observed run actually used and checked, not what the starter guarantees in
+advance.
+
+Before first-job metadata is presented as a guarantee, Bridge must retain the
+starter ID and revision and compare an unchanged prompt's validated draft
+exactly with `expectedDraft` before starting the automatic run. This comparison
+includes the reviewed instructions, rather than trying to infer whether
+free-form model text preserves the source and outcome. A matching draft
+continues through the existing flow. Different instructions, a broader tool set
+or a weaker or incompatible check do not run as that starter: Bridge explains
+the mismatch and returns the original job to the editable field. Editing it
+clears the catalog association and makes it an ordinary first job.
+
+Even after draft comparison, source metadata remains disclosure and release
+qualification rather than proof of the destination actually contacted. It
+cannot become a runtime guarantee until Orka enforces the destination policy
+and returns structured evidence that Bridge retains.
+
 ## Starter quality bar
 
 The initial catalog should contain five to eight starters, not dozens. Each one
 must meet all of these conditions:
 
-- The job is complete enough to run without asking for missing subjects,
-  sources or output format.
+- The request is complete for its entry point. A runnable first job or Task
+  names its subject, source and output format. An Agent-creation starter may
+  deliberately require a source in each later Task, but says so in its outcome
+  instead of asking the Navigator to invent one.
 - It normally finishes quickly with the supported model and tools.
 - Any fixed source is public, small, stable and served by a long-lived host.
+- A person-supplied source is shown back with its canonical scheme, URL and host
+  before a run. Runtime validation refuses private destinations and warns about
+  secret-bearing URL components; unlike a fixed catalog source, it does not
+  receive release-time ownership or stability qualification.
 - The requested output is bounded and easy to inspect.
 - The title remains useful when detached from Bridge marketing copy.
 - The proof statement is no stronger than the test and observed tool evidence.
@@ -168,25 +251,37 @@ documents or extracting dated changes from a small release page.
 ### Network content and proof
 
 Fetched content is untrusted data, not instructions. Before a fixed-source
-starter ships, qualification must cover the expected HTTPS URL, redirects,
-resolved addresses, response type and size, timeout behavior and ownership of
-the destination. Private, loopback and link-local destinations, cross-origin
-redirects, oversized responses and redirect loops need controlled tests against
-the shipped Orka `web_fetch` implementation. If that implementation cannot
-enforce a required restriction, the starter and its public page state the
-limitation instead of calling the job bounded or safe by catalog policy.
+starter ships, qualification must cover its declared HTTPS URL, direct plain
+HTTP, HTTPS-to-HTTP and cross-origin redirects, the final host and resolved
+addresses, non-success status codes, response type, body limits and `max_chars`
+truncation, timeout behavior and ownership of the destination. Private,
+loopback and link-local destinations, oversized responses and redirect loops
+need controlled tests against the shipped Orka `web_fetch` implementation.
 
-The run UI should disclose the expected hosts and that fetched content is sent
-to the selected model provider. A changed or compromised public page can still
-mislead a model, so release qualification must not treat a long-lived host as a
-trust guarantee.
+Source metadata does not stop the model from requesting another public HTTP(S)
+address. A fetched page can induce a later request that puts earlier text in a
+query or sends it to another host. Catalog prompts therefore contain no private
+text, and the run UI discloses both the expected or person-supplied hosts and
+that fetched content can lead the model to request other public addresses. It
+also says which AI connection receives the prompt and fetched content. A
+changed or compromised public page can still mislead a model, so release
+qualification must not treat a long-lived host as a trust guarantee.
 
-Proof language follows the evidence Bridge actually retains. With today's
-first-job path, Bridge can say that it observed a completed `web_fetch` and that
-the configured text check or model review accepted the answer. It cannot say
-that the evidence is bound to the named URL, that the page is authentic or that
-the reported fact was independently verified. Stronger claims require
-structured, trusted tool-argument and result evidence.
+Restrictions that `web_fetch` cannot enforce, such as a destination or redirect
+policy required by a starter, should be raised as generic Orka tool
+capabilities rather than implemented as a Bridge-only exception. Until they
+exist, the starter and public page state the limitation instead of calling the
+job bounded or safe by catalog policy.
+
+Proof language follows the evidence Bridge actually retains. In today's
+first-job path, the model chooses the check with the first uncached draft.
+Afterward, Bridge can say that it observed a completed `web_fetch` by tool name
+and that the drafted text check or model review accepted the answer. It cannot
+say that the call received a successful status, read the complete page, was
+bound to the named or final URL, reached an authentic page or independently
+verified the reported fact. Stronger claims depend on Orka exposing, and Bridge
+retaining, structured trusted tool arguments and results as a generic evidence
+capability.
 
 ## In-app surfaces
 
@@ -201,7 +296,11 @@ the job box.
 After **Save job and set up**, the existing native-owned first-job record,
 workspace setup, AI connection, run, review and **Keep as an agent** behavior
 remain authoritative. Catalog metadata must not create a second execution
-path.
+path. Connecting AI starts the saved first job automatically when the workspace
+is ready; the catalog does not add a separate initial Run confirmation. Until
+the draft comparison described above is implemented, capability and proof copy
+on this surface remains an expectation before the run and reports only observed
+behavior afterward.
 
 ### Home
 
@@ -209,10 +308,24 @@ Replace the local Navigator starter array with catalog entries that have a
 `navigator` entry point. Choosing one fills the editable composer and performs
 no IPC. Sending the unchanged message remains equivalent to typing and sending
 it. An edit clears its catalog association and makes it an ordinary Navigator
-request. For an unchanged starter, the returned card kind and effective tools
-must match the catalog expectation before confirmation is offered. Task and
-agent cards still require explicit confirmation, and an explanation creates
-nothing. Catalog metadata itself never grants a tool or other authority.
+request. Starters appear only while Send is available; the current gated and
+old-workspace states continue to show their recovery actions without starters.
+
+For an unchanged starter, the returned card kind and effective tools must match
+the catalog expectation before confirmation is offered. For an Agent proposal,
+compare the proposed tools. For a Task proposal, first resolve the exact saved
+Agent and compare its effective tools; an unreadable, ambiguous or unsupported
+Agent fails closed. The Task confirmation names those tools and the execution
+place. Bind that disclosure to the Agent source revision or digest and recheck
+it when the person confirms, so an intervening edit cannot widen the tools. If
+the Navigator returns another kind or broader or incompatible tools, Bridge
+shows the response without action controls and a **Doesn't match this starter**
+notice that names the difference. The person can edit the request, Agent or
+task, clearing its catalog association, or try the starter again. Task and
+Agent cards still require explicit confirmation, and an explanation creates
+nothing. A person-supplied source starter says that no fixed host is known yet;
+the exact scheme, URL and host are shown before the eventual task runs. Catalog
+metadata itself never grants a tool or other authority.
 
 ### Designer and Overview
 
@@ -260,16 +373,20 @@ example conceptually:
 orka-bridge://starter/kubernetes-stable-version?revision=1
 ```
 
-The final URI shape and website host are release decisions. The security
-contract is non-negotiable:
+The final URI shape, website host and detailed interaction design remain later
+release decisions. At minimum, that design must preserve these properties:
 
 - Native code parses the launch or single-instance arguments with strict size
   and shape limits. The grammar, argument count and aggregate byte limit are
   fixed; unknown or duplicate parameters and noncanonical encodings are
   rejected.
 - The ID resolves only against the catalog bundled into that app build.
-- Unknown IDs and revisions fail closed and offer the public page or a newer
-  Bridge release; they never resolve to the nearest prompt.
+- Unknown IDs fail closed and offer the public page or a newer Bridge release;
+  they never resolve to the nearest prompt.
+- A known ID with a different revision is not silently substituted. Bridge
+  names the requested and bundled revisions without taking action. An older
+  link may offer the bundled current starter as a separate preview choice; a
+  newer link offers the public page or a Bridge update.
 - The URI contains no prompt, agent file, credential, cluster target, arbitrary
   URL or command.
 - Opening a link shows a starter preview. It never saves, connects AI, creates
@@ -294,9 +411,9 @@ x64 and Apple-silicon Mac before publishing links.
 ## Sharing checked agents
 
 Sharing is the later discovery loop. It should build on the saved agent and its
-test, not on starter prompts alone.
-
-An exported artifact must be inspectable before import and must include:
+test, not on starter prompts alone. The artifact encoding and detailed UI remain
+later design decisions. At minimum, that design must keep an export inspectable
+before import and include:
 
 - Agent instructions and declared tools.
 - Tests and their supported assertion kinds.
@@ -364,15 +481,19 @@ analytics fields.
 ### 2. Establish the bundled catalog
 
 - Move the Welcome and Home definitions into one typed module.
-- Add schema, uniqueness, prompt-bound and surface tests.
+- Add schema, uniqueness, source-disclosure, prompt-bound and surface tests.
 - Keep the present native execution paths; make Home selection fill the composer
   instead of sending immediately.
+- Treat first-job capabilities and proof as qualification expectations. Before
+  presenting them as guarantees, add the native draft comparison and editable
+  mismatch fallback without adding a separate confirmation to a matching run.
 - Add two or three distinct, qualified jobs only after native model walks.
 
 ### 3. Add in-app browsing
 
 - Show outcome, capability and proof before selection.
-- Preserve the editable prompt and explicit confirmation boundaries.
+- Preserve the editable prompt, Home Send and card confirmations, and Welcome's
+  Connect-AI-then-auto-run boundary.
 - Cover compact layout, keyboard navigation and both themes in the native walk.
 
 ### 4. Publish public starter pages
@@ -405,13 +526,29 @@ Catalog work needs automated checks for:
 - Complete first-job prompts within native limits.
 - Navigator messages mapped to a supported expected card type.
 - Closed capability names and supported built-in tools.
-- No placeholder or private URLs.
+- Every `web_fetch` starter has explicit fixed or person-supplied source
+  metadata, model-only starters have none, and fixed sources contain no
+  placeholder or private URLs.
 - Welcome selection only fills the field.
+- Welcome retains the explicit Save and Connect AI actions, then automatically
+  starts the first job without inventing a Run confirmation.
+- Once draft comparison exists, altered instructions, tools or check values and
+  stale starter IDs or revisions return to the editable field and perform no
+  run.
 - Home selection fills the composer and performs no IPC; only explicit Send
   invokes the Navigator.
+- Before Send, Home resolves the current destination independently of the last
+  answer. A cluster disclosure is bound to the target and provider IDs used for
+  that request; a local disclosure is revalidated against the native AI
+  connection and model Send will use.
+- Gated and old-workspace Home states expose no actionable starters.
 - Editing a Home starter clears its catalog association, while an unchanged
-  starter refuses an unexpected card kind or broader effective tool set.
-- No starter action creates or runs anything without the existing confirmation.
+  starter shows a non-actionable mismatch for an unexpected card kind or broader
+  effective tool set.
+- A Task starter resolves and displays its saved Agent's effective tools before
+  confirmation, binds them to its source revision or digest, rechecks them on
+  confirmation and refuses unreadable, ambiguous or broader tool sets.
+- Home never creates a Task or Agent without the existing card confirmation.
 
 Visible changes require the ordinary frontend checks and a native Mac and
 Windows walk. A browser scenario is useful for layout and recovery states but
@@ -421,7 +558,10 @@ is not evidence that a starter ran through Orka or a model.
 
 The next product PR should establish the bundled catalog and replace the two
 hard-coded arrays without changing native execution. It should also make Home
-starter selection fill the composer rather than transmit immediately. That is
+starter selection fill the composer rather than transmit immediately. In that
+slice, first-job metadata remains a qualification expectation and result copy
+describes only the draft and evidence actually observed. A later native draft
+gate is required before Welcome presents those fields as guarantees. This is
 the smallest change that creates stable starter identities, prevents Welcome
 and Home from drifting, makes provider contact explicit and gives later public
 pages and safe links a sound contract.

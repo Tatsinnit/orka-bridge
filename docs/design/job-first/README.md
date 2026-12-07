@@ -5,10 +5,11 @@ look from #284: ink and paper, Geist and Geist Mono, a 6px radius, and colour on
 passed, red failed and amber needs you.
 
 These are historical mockups, not the current product specification. The job intake, setup, run and review, Stop and
-recovery, and Keep as an agent path are now implemented. Some mockup concepts, including applying work or creating a
-branch, are not. Names, repos, numbers, times and token counts on the screens are placeholders. Use the
-[preview guide](../../preview.md) for supported preview behavior and [Discovering Orka through Bridge](../../discoverability.md)
-for the proposed next discovery loop.
+Run again, and Keep as an agent path are now implemented. Some mockup concepts, including applying work or creating a
+branch, are not. Names, repos, numbers, times and token counts on the screens are placeholders. The orca drawings remain
+generated concept art; see the [artwork note](../../../app/src/assets/art/README.md). Use the
+[preview guide](../../preview.md) for supported preview behavior and
+[Discovering Orka through Bridge](../../discoverability.md) for the proposed next discovery loop.
 
 | Screen | Light | Dark | Issue |
 |---|---|---|---|

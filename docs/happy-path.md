@@ -7,9 +7,14 @@ a cluster, installing Orka and connecting a model. With the local VM, the agent 
 machine, and Bridge copies in only the agent and its test files. The agent is offered only the tools it declares, and
 your model credentials stay out of agent files.
 
-This page shows the path a new user takes, in the order we're building it, and where each part stands. Each stage ends
-with **Ideas wanted**: design questions we'd like help with. The screenshots are design mockups; the names, sizes, times
-and token counts in them are made up.
+This page records the original path and build order. Its stage statuses and
+screenshots are historical, and the names, sizes, times and token counts in the
+mockups are made up. Use the [preview guide](preview.md) for supported current
+behavior.
+
+The [discovery proposal](discoverability.md) carries the roadmap's first-run and
+edit-and-test goals into the implemented job-first flow, then describes how
+curated starter jobs can support later discovery and sharing.
 
 Bridge runs on Apple-silicon Macs and on Windows x64 PCs.
 
