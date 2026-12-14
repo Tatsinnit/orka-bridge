@@ -88,11 +88,11 @@ action contacts the AI connection for the current place. Reuse the existing
 **runs on** and **thinks with** presentation, but source it from the current
 route rather than the last answer: on this computer it names the selected
 provider and model; on a cluster it names the cluster, chosen AI connection and
-model. For a cluster, that displayed identity is bound to the same target and
-provider IDs as the next Send. On this computer, it is resolved from and
-revalidated against the native AI connection and model that Send will use.
-Changing either route invalidates the disclosure. Send and starters stay
-unavailable until Bridge can resolve it. Before Send on this computer, the UI
+model. Before a cluster Send, native code resolves the model again for the exact
+target and provider IDs the request will use. Before a local Send, it resolves
+the current native AI connection and model again. If either route is unreadable
+or differs from the disclosure, Bridge invalidates it and keeps Send unavailable
+until the current destination is shown. Before Send on this computer, the UI
 also discloses that saved agent names and descriptions are included as Navigator
 context. They are not included for a cluster. When the Navigator cannot send,
 starters are not shown as actionable; the existing unavailable or recovery
@@ -132,7 +132,7 @@ type StarterSource =
   | { kind: 'fixed'; urls: readonly [string, ...string[]] }
   | { kind: 'person-supplied' };
 
-type FirstJob<Draft> = { prompt: string; expectedDraft: Draft };
+type FirstJob<Expected> = { prompt: string; expectedDraft: Expected };
 
 type StarterDefinition = {
   id: string;
@@ -150,7 +150,6 @@ type StarterDefinition = {
       capabilities: readonly ['model'];
       source?: never;
       firstJob?: FirstJob<{
-        instructions: string;
         tools: readonly [];
         check: { kind: 'contains'; value: string };
       }>;
@@ -159,7 +158,6 @@ type StarterDefinition = {
       capabilities: readonly ['model', 'web_fetch'];
       source: StarterSource;
       firstJob?: FirstJob<{
-        instructions: string;
         tools: readonly ['web_fetch'];
         check: { kind: 'toolCalled'; tool: 'web_fetch' };
       }>;
@@ -187,10 +185,11 @@ are required:
   scheme, URL and host disclosed before execution, not guessed from catalog
   metadata. It is required whenever `capabilities` contains `web_fetch` and
   absent for model-only starters; a fixed-source list cannot be empty.
-- `firstJob.expectedDraft` is the catalog-owned, machine-readable instruction,
-  tool and check requirement used for exact draft comparison. Human-readable
-  `capabilities` and `proof` fields never become enforcement policy. Its tools
-  and check are type-coupled to the declared capability set.
+- `firstJob.expectedDraft` is the catalog-owned, machine-readable tool and check
+  requirement used for exact comparison with the validated model draft.
+  Human-readable `capabilities` and `proof` fields never become enforcement
+  policy. The expected tools and check are type-coupled to the declared
+  capability set.
 - `firstJob` and `navigator` are separate because those surfaces have different
   admission and confirmation semantics. A definition appears only where it has
   a matching entry point.
@@ -209,13 +208,13 @@ advance.
 
 Before first-job metadata is presented as a guarantee, Bridge must retain the
 starter ID and revision and compare an unchanged prompt's validated draft
-exactly with `expectedDraft` before starting the automatic run. This comparison
-includes the reviewed instructions, rather than trying to infer whether
-free-form model text preserves the source and outcome. A matching draft
-continues through the existing flow. Different instructions, a broader tool set
-or a weaker or incompatible check do not run as that starter: Bridge explains
-the mismatch and returns the original job to the editable field. Editing it
-clears the catalog association and makes it an ordinary first job.
+with `expectedDraft` before starting the automatic run. A matching tool set and
+check continue through the existing flow. A broader or different tool set, or a
+weaker or incompatible check, does not run as that starter: Bridge explains the
+mismatch and returns the original job to the editable field. Instructions
+remain model-drafted text, so result copy describes only the instructions and
+behavior actually observed. Editing the prompt clears the catalog association
+and makes it an ordinary first job.
 
 Even after draft comparison, source metadata remains disclosure and release
 qualification rather than proof of the destination actually contacted. It
@@ -233,10 +232,12 @@ must meet all of these conditions:
   instead of asking the Navigator to invent one.
 - It normally finishes quickly with the supported model and tools.
 - Any fixed source is public, small, stable and served by a long-lived host.
-- A person-supplied source is shown back with its canonical scheme, URL and host
-  before a run. Runtime validation refuses private destinations and warns about
-  secret-bearing URL components; unlike a fixed catalog source, it does not
-  receive release-time ownership or stability qualification.
+- A person-supplied source is shown back with its exact URL and parsed scheme and
+  host before a run. It remains non-runnable until controlled tests verify that
+  the shipped execution path rejects private, loopback and link-local
+  destinations after resolution and every redirect, and refuses or clearly
+  warns about credential-bearing URL components. Unlike a fixed catalog source,
+  it does not receive release-time ownership or stability qualification.
 - The requested output is bounded and easy to inspect.
 - The title remains useful when detached from Bridge marketing copy.
 - The proof statement is no stronger than the test and observed tool evidence.
@@ -250,22 +251,24 @@ documents or extracting dated changes from a small release page.
 
 ### Network content and proof
 
-Fetched content is untrusted data, not instructions. Before a fixed-source
-starter ships, qualification must cover its declared HTTPS URL, direct plain
-HTTP, HTTPS-to-HTTP and cross-origin redirects, the final host and resolved
-addresses, non-success status codes, response type, body limits and `max_chars`
-truncation, timeout behavior and ownership of the destination. Private,
-loopback and link-local destinations, oversized responses and redirect loops
-need controlled tests against the shipped Orka `web_fetch` implementation.
+Fetched content is attacker-controlled model input, not trusted authority. It
+can contain instructions the model follows. Before a fixed-source starter
+ships, qualification must cover its declared HTTPS URL, direct plain HTTP,
+HTTPS-to-HTTP and cross-origin redirects, the final host and resolved addresses,
+DNS changes between validation and connection, non-success status codes,
+response type, body limits and `max_chars` truncation, timeout behavior and
+ownership of the destination. Private, loopback and link-local destinations,
+oversized responses and redirect loops need controlled tests against the
+shipped Orka `web_fetch` implementation.
 
-Source metadata does not stop the model from requesting another public HTTP(S)
-address. A fetched page can induce a later request that puts earlier text in a
-query or sends it to another host. Catalog prompts therefore contain no private
-text, and the run UI discloses both the expected or person-supplied hosts and
-that fetched content can lead the model to request other public addresses. It
-also says which AI connection receives the prompt and fetched content. A
-changed or compromised public page can still mislead a model, so release
-qualification must not treat a long-lived host as a trust guarantee.
+Source metadata does not stop the model from requesting another address. A
+fetched page can induce a later request that puts earlier text in a query or
+sends it to another host. Catalog prompts therefore contain no private text,
+and the run UI discloses both the expected or person-supplied hosts and that
+fetched content can lead the model to request other addresses. It also says
+which AI connection receives the prompt and fetched content. A changed or
+compromised public page can still mislead a model, so release qualification must
+not treat a long-lived host as a trust guarantee.
 
 Restrictions that `web_fetch` cannot enforce, such as a destination or redirect
 policy required by a starter, should be raised as generic Orka tool
@@ -275,13 +278,13 @@ job bounded or safe by catalog policy.
 
 Proof language follows the evidence Bridge actually retains. In today's
 first-job path, the model chooses the check with the first uncached draft.
-Afterward, Bridge can say that it observed a completed `web_fetch` by tool name
-and that the drafted text check or model review accepted the answer. It cannot
-say that the call received a successful status, read the complete page, was
-bound to the named or final URL, reached an authentic page or independently
-verified the reported fact. Stronger claims depend on Orka exposing, and Bridge
-retaining, structured trusted tool arguments and results as a generic evidence
-capability.
+Afterward, Bridge can say only that Orka reported a completed tool call named
+`web_fetch` and, separately, that the drafted text check or model review accepted
+the answer. It cannot describe that event as proof that an HTTP request
+succeeded, read the complete page, was bound to the named or final URL, reached
+an authentic page or independently verified the reported fact. Stronger claims
+depend on Orka exposing, and Bridge retaining, structured trusted tool arguments
+and results as a generic evidence capability.
 
 ## In-app surfaces
 
@@ -311,20 +314,22 @@ it. An edit clears its catalog association and makes it an ordinary Navigator
 request. Starters appear only while Send is available; the current gated and
 old-workspace states continue to show their recovery actions without starters.
 
-For an unchanged starter, the returned card kind and effective tools must match
-the catalog expectation before confirmation is offered. For an Agent proposal,
-compare the proposed tools. For a Task proposal, first resolve the exact saved
-Agent and compare its effective tools; an unreadable, ambiguous or unsupported
-Agent fails closed. The Task confirmation names those tools and the execution
-place. Bind that disclosure to the Agent source revision or digest and recheck
-it when the person confirms, so an intervening edit cannot widen the tools. If
-the Navigator returns another kind or broader or incompatible tools, Bridge
-shows the response without action controls and a **Doesn't match this starter**
-notice that names the difference. The person can edit the request, Agent or
-task, clearing its catalog association, or try the starter again. Task and
-Agent cards still require explicit confirmation, and an explanation creates
-nothing. A person-supplied source starter says that no fixed host is known yet;
-the exact scheme, URL and host are shown before the eventual task runs. Catalog
+For an unchanged reply to retain its catalog association, every
+security-relevant field promised by that starter must satisfy machine-readable
+catalog constraints. That includes the card kind, fixed source, proposed Task
+text or Agent instructions where constrained, and effective tools. For an Agent
+proposal, compare its proposed fields. For a Task proposal, first resolve the
+exact saved Agent and compare its effective tools; an unreadable, ambiguous or
+unsupported Agent fails closed. The Task confirmation names those tools and the
+execution place. Bind the compared proposal and Agent source digest through
+confirmation and recheck them when the person confirms, so an intervening edit
+cannot widen the work. An unconstrained field or mismatch makes the response an
+ordinary unverified proposal rather than this starter. Bridge shows a **Doesn't
+match this starter** notice that names the difference; the person may inspect
+and edit the ordinary proposal, or try the starter again. Task and Agent cards
+still require explicit confirmation, and an explanation creates nothing. A
+person-supplied source starter says that no fixed host is known yet; the exact
+URL and parsed scheme and host are shown before the eventual task runs. Catalog
 metadata itself never grants a tool or other authority.
 
 ### Designer and Overview
@@ -442,9 +447,12 @@ bounded canonical UTF-8 format rather than an archive. If an archive is chosen,
 the importer rejects absolute or traversal paths, links, special files,
 duplicate normalized names, excessive entry counts, nesting, expansion ratios
 and total bytes. Parsing and inspection perform no network access or external
-resource resolution. Unknown versions or fields fail closed, effective
-capabilities are computed from parsed content, existing agents are not
-overwritten by default, and approved exact bytes are saved atomically.
+resource resolution. Unknown versions or fields fail closed. Parsed bytes
+establish only declared capabilities. External or custom Tool references remain
+inert and unresolved until their exact definition, authority and digest are
+separately resolved, displayed, approved and bound to execution. Existing
+agents are not overwritten by default, and approved exact bytes are saved
+atomically.
 
 ## Measurement and privacy
 
@@ -532,19 +540,19 @@ Catalog work needs automated checks for:
 - Welcome selection only fills the field.
 - Welcome retains the explicit Save and Connect AI actions, then automatically
   starts the first job without inventing a Run confirmation.
-- Once draft comparison exists, altered instructions, tools or check values and
-  stale starter IDs or revisions return to the editable field and perform no
-  run.
+- Once draft comparison exists, altered tools or check values and stale starter
+  IDs or revisions return to the editable field and perform no run as that
+  starter.
 - Home selection fills the composer and performs no IPC; only explicit Send
   invokes the Navigator.
 - Before Send, Home resolves the current destination independently of the last
-  answer. A cluster disclosure is bound to the target and provider IDs used for
-  that request; a local disclosure is revalidated against the native AI
-  connection and model Send will use.
+  answer. A cluster disclosure is revalidated against the target, provider and
+  model used for that request; a local disclosure is revalidated against the
+  native AI connection and model Send will use.
 - Gated and old-workspace Home states expose no actionable starters.
-- Editing a Home starter clears its catalog association, while an unchanged
-  starter shows a non-actionable mismatch for an unexpected card kind or broader
-  effective tool set.
+- Editing a Home starter clears its catalog association. An unchanged response
+  retains that association only when all constrained security-relevant fields
+  match; otherwise it is labeled as an ordinary unverified proposal.
 - A Task starter resolves and displays its saved Agent's effective tools before
   confirmation, binds them to its source revision or digest, rechecks them on
   confirmation and refuses unreadable, ambiguous or broader tool sets.
