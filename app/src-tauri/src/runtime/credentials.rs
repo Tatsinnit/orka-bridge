@@ -254,6 +254,7 @@ pub async fn github_cli_state() -> GithubCliState {
     }
 }
 
+#[cfg(any(test, windows, target_os = "macos"))]
 async fn cli_state(path: &Path, timeout: Duration) -> GithubCliState {
     tokio::time::timeout(timeout, async {
         let mut child = match super::spawn_guard::run(|| account_command(path).spawn()).await {

@@ -29,9 +29,9 @@ export default function FreshWorkspace({ asking, working, status, plan, onConfir
     <div className="steps-head"><h2 id="fresh-title" ref={heading} tabIndex={-1}>Start a fresh workspace?</h2></div>
     <ul className="workspace-fresh-list">
       <li>The workspace on this computer is replaced with a new one. Bridge stops it first.</li>
-      <li>Your agent files are kept, and so are your test results and Send history.</li>
+      <li>Your agent files, test results, Send history, and saved Chat and Try a task history are kept.</li>
       <li>Bridge removes its saved AI sign-in or key, and you connect the AI again.</li>
-      <li>Anything that exists only inside the workspace is lost: the agents on the local cluster, and the tasks run there with their answers, including Chat and Try a task conversations. Running your tests again puts your agents back on the local cluster.</li>
+      <li>The local cluster’s agents, tasks and answers that exist only in the workspace are lost. Saved conversation history is read-only; live conversations don’t carry over. Running your tests again puts your agents back on the local cluster.</li>
       <li>{downloadLine(plan)}</li>
     </ul>
     {/* The keeping choice leads, as in Bridge's other destructive confirmations. */}

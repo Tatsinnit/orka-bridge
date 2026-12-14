@@ -9,7 +9,7 @@ import Home, { type NavigatorGate } from './Home';
 import { NAVIGATOR_ID } from './navigator-api';
 import tests from '../../src-tauri/example-agent/web-reader.agent.test.md?raw';
 
-type Turn = { message: string; answer: string | null; phase: string; tools: { name: string; callId: string; phase: string }[]; contextRetained: boolean; terminationUnconfirmed: boolean; stopUnconfirmed: boolean; startedAt: number; finishedAt: number | null };
+type Turn = { message: string; answer: string | null; phase: string; tools: { name: string; callId: string; phase: string }[]; contextRetained: boolean; terminationUnconfirmed: boolean; stopUnconfirmed: boolean; startedAt: number; finishedAt: number | null; historySaveFailed?: boolean };
 const turn = (message: string, answer: string | null, extra: Partial<Turn> = {}): Turn => ({ message, answer, phase: answer === null ? 'Running' : 'Succeeded', tools: [], contextRetained: false,
   terminationUnconfirmed: false, stopUnconfirmed: false, startedAt: 1_700_000_000_000, finishedAt: null, ...extra });
 const card = (value: unknown) => '```navigator-card\n' + JSON.stringify(value) + '\n```';
@@ -556,6 +556,27 @@ test('a newer turn with the same message is never the card\'s, and its Stop neve
   expect(calls.some(call => call.command === 'agent_chat_stop')).toBe(false);
 });
 
+test.each([false, true])('an older task card retains only its own archive warning (%s)', async historySaveFailed => {
+  const question = 'What does https://example.com say?';
+  nav.turns = [turn(question, `That needs the live page.\n\n${card({ kind: 'task', agent: 'web-reader', task: question })}`)];
+  const done = turn(question, 'Our answer', { finishedAt: Date.now(), ...(historySaveFailed ? { historySaveFailed: true } : {}) });
+  const newer = turn('A different task', 'Another answer', { startedAt: done.startedAt + 1000, finishedAt: Date.now(), ...(!historySaveFailed ? { historySaveFailed: true } : {}) });
+  let sent = false;
+  taskIPC(command => command === 'agent_chat_send' ? (sent = true, chat([], { state: 'preparing', busy: true, canSend: false }))
+    : sent ? chat([done, newer], { historySaveFailed: true }) : chat([]));
+  const user = userEvent.setup(); home();
+  const proposal = within(await screen.findByRole('article', { name: 'Proposed task' }));
+  const create = proposal.getByRole('button', { name: 'Create task' });
+  await waitFor(() => expect(create.matches(':disabled')).toBe(false));
+  await user.click(create);
+  const result = within(await screen.findByRole('article', { name: 'Task web-reader: Succeeded' }));
+  await waitFor(() => expect(conversationState().cards[String(nav.turns[0].startedAt)].task?.outcome?.answer).toBe('Our answer'));
+  expect(conversationState().cards[String(nav.turns[0].startedAt)].task?.outcome?.historySaveFailed ?? false).toBe(historySaveFailed);
+  expect(result.getByText('Our answer')).toBeTruthy();
+  if (historySaveFailed) expect(result.getByRole('alert').textContent).toBe('Bridge couldn’t confirm that a settled turn was saved to history.');
+  else expect(result.queryByRole('alert')).toBeNull();
+});
+
 test('a send native ends before its Task exists says why and offers Try again, instead of Running forever', async () => {
   const question = 'What does https://example.com say?';
   nav.turns = [turn(question, `That needs the live page.\n\n${card({ kind: 'task', agent: 'web-reader', task: question })}`)];
@@ -816,11 +837,6 @@ test('New is final for the place: reconnecting it in this run does not bring cle
   await waitFor(() => expect(calls.filter(call => call.command === 'navigator_status').length).toBeGreaterThan(2));
   expect(screen.queryByText('An earlier answer.')).toBeNull();
   expect(screen.getByRole('heading', { level: 1, name: 'What do you want done?' })).toBeTruthy();
-});
-
-test('Home says conversations are kept only while Bridge is open', () => {
-  home();
-  expect(screen.getByText('Conversations are kept only while Bridge is open.')).toBeTruthy();
 });
 
 test('the Navigator\'s Thinking icon turns while it works and stays still with reduced motion', () => {

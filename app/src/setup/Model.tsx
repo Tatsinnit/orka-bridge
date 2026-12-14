@@ -268,6 +268,7 @@ export default function Model({ title = 'Connect the AI', enabled, queueable = f
         ...(isPreflightCategory(error.category) ? [`Copilot preflight: ${error.category.replace('modelCopilot', '')}`] : []),
         ...(error.wanted ? [`Chosen model: ${error.wanted}`] : []),
         ...(error.cleanup ? [`Cleanup operation: ${error.cleanup[0]}`, `Cleanup class: ${error.cleanup[1]}`] : []),
+        ...(error.cleanupDetails ?? []),
         ...(diagnostic ? [`Workspace detail: ${diagnostic}`] : []),
         ...(helpLines ?? []),
         ...error.codes.map(code => `OS code: ${code}`),

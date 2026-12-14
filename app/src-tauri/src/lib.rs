@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod chat;
 pub mod chat_cluster;
 pub mod clusters;
+pub mod conversation_history;
 pub mod copilot_environment;
 pub mod copilot_preflight;
 #[cfg(debug_assertions)]

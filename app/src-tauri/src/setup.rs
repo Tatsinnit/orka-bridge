@@ -192,31 +192,21 @@ mod requirements_tests {
         }
     }
     #[test]
-    fn measured_first_runs_belong_to_the_pinned_images() {
+    fn unmeasured_first_runs_are_not_claimed_for_new_pins() {
         use crate::{catalog::first_run, runtime::image_types::ImageTarget};
-        let mac = first_run(ImageTarget::MacosArm64).unwrap();
-        // Free space covers what setup keeps plus the installed disk and boot files.
-        assert_eq!(mac.disk_bytes, 6_997_696_512);
-        assert_eq!(mac.free_bytes, 6_997_696_512 + 17_179_869_184 + 80_024_653);
-        assert_eq!(mac.ready_seconds, Some(134));
-        let windows = first_run(ImageTarget::WindowsAmd64).unwrap();
-        assert_eq!(
-            windows.free_bytes,
-            9_453_699_072 + 3_765_960_704 + 31_170_919
-        );
-        assert_eq!(windows.ready_seconds, None);
+        assert!(first_run(ImageTarget::MacosArm64).is_none());
+        assert!(first_run(ImageTarget::WindowsAmd64).is_none());
     }
     #[test]
-    fn shown_free_space_also_covers_the_cache_check() {
+    fn cache_space_is_bound_to_each_pinned_download_and_disk() {
         use crate::{catalog, runtime::image_types::ImageTarget};
-        for (target, disk) in [
-            (ImageTarget::MacosArm64, 17_179_869_184),
-            (ImageTarget::WindowsAmd64, 3_765_960_704),
+        for (target, disk, expected) in [
+            (ImageTarget::MacosArm64, 17_179_869_184, 18_494_923_167),
+            (ImageTarget::WindowsAmd64, 1_802_436_608, 2_898_309_109),
         ] {
-            // The cache asks for the download plus the whole decoded disk before it writes.
-            let cache = catalog::image_download_bytes(target).unwrap() + disk;
-            assert!(
-                catalog::first_run(target).unwrap().free_bytes >= cache,
+            assert_eq!(
+                catalog::image_download_bytes(target).unwrap() + disk,
+                expected,
                 "{target:?}"
             );
         }
@@ -226,10 +216,10 @@ mod requirements_tests {
         use crate::{
             catalog::image_download_bytes as download_bytes, runtime::image_types::ImageTarget,
         };
-        assert_eq!(download_bytes(ImageTarget::MacosArm64), Some(2_380_070_756));
+        assert_eq!(download_bytes(ImageTarget::MacosArm64), Some(1_315_053_983));
         assert_eq!(
             download_bytes(ImageTarget::WindowsAmd64),
-            Some(1_967_572_914)
+            Some(1_095_872_501)
         );
     }
     #[cfg(not(debug_assertions))]
@@ -289,9 +279,19 @@ pub struct SetupError {
     diagnostic: Option<bridge_runtime_protocol::ModelDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cleanup: Option<(&'static str, &'static str)>,
+    #[serde(rename = "cleanupResult", skip_serializing_if = "Option::is_none")]
+    cleanup_result: Option<CleanupResult>,
     /// Copilot preflight outcomes and the model choice only, boxed to keep errors small.
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     copilot: Option<Box<CopilotDetail>>,
+}
+/// Clipboard projection of the closed guest diagnostic, never process output or identity.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CleanupResult {
+    classification: bridge_runtime_protocol::ModelDiagnosticClass,
+    stage: Option<bridge_runtime_protocol::ModelStage>,
+    error_code: Option<bridge_runtime_protocol::ModelErrorCode>,
 }
 #[derive(Debug, Default, Serialize)]
 struct CopilotDetail {
@@ -318,6 +318,22 @@ impl SetupError {
         };
         Self {
             diagnostic,
+            ..Self::model(kind)
+        }
+    }
+    fn cleanup_failure(
+        kind: &'static str,
+        operation: &'static str,
+        class: &'static str,
+        diagnostic: Option<bridge_runtime_protocol::ModelDiagnostic>,
+    ) -> Self {
+        Self {
+            cleanup: Some((operation, class)),
+            cleanup_result: diagnostic.map(|d| CleanupResult {
+                classification: d.classification,
+                stage: d.stage,
+                error_code: d.error_code,
+            }),
             ..Self::model(kind)
         }
     }
@@ -386,6 +402,7 @@ impl SetupError {
             message,
             vendor: None,
             cleanup: None,
+            cleanup_result: None,
             diagnostic: None,
             native: None,
             recovery: None,
@@ -402,6 +419,7 @@ fn storage_error() -> SetupError {
         message: "The setup choice could not be read or saved.",
         vendor: None,
         cleanup: None,
+        cleanup_result: None,
         diagnostic: None,
         native: None,
         recovery: None,

@@ -1,6 +1,7 @@
 import './try-task.css';
 import { type ReactNode, useEffect, useId, useRef } from 'react';
 import { Button } from '../components/Button';
+import { ConversationHistory, historyPlace, historyRevision } from '../components/ConversationHistory';
 import { CardSection, type Status, StatusIcon, StatusPill } from '../components/DesignSystem';
 import { Disclosure } from '../components/Disclosure';
 import { relativeTime } from '../components/RelativeTime';
@@ -114,10 +115,11 @@ function Result({ label, turn, live, lost, waiting, model, modelProblem, actions
 const clusterErrors: ChatSnapshot['error'][] = ['permission', 'sessionsUnsupported', 'clusterUnavailable', 'accessLost'];
 // This computer's workspace didn't answer one request. If it stopped answering entirely, the error is workspaceUnavailable.
 const localConnection = 'The workspace on this computer didn’t answer. Run the task again. If it keeps happening, quit Bridge and open it again to restart the workspace.';
-export default function TryTask({ documentId, agentName, model, modelProblem, blocked, place, active = true }: {
+export default function TryTask({ documentId, agentName, model, modelProblem, blocked, place, archivePlace, active = true }: {
   documentId: string; agentName: string; model?: string; modelProblem?: ModelProblem; blocked?: string; active?: boolean;
   // A connected cluster and its chosen AI connection; absent means this computer.
   place?: ChatPlace & { name: string };
+  archivePlace?: ReturnType<typeof historyPlace>;
 }) {
   const where = place?.name ?? 'this computer';
   // Home and Designer can show the same agent at once, so element ids are per instance.
@@ -234,10 +236,11 @@ export default function TryTask({ documentId, agentName, model, modelProblem, bl
     {!!earlier.length && <Disclosure className="try-earlier" label={`Earlier tasks: ${earlier.length}`}>
       <div className="try-earlier-list">{earlier.map(({ turn, index }) => <Result key={index} label="Earlier task" turn={turn} model={models.current.get(modelKey(index))} modelProblem={modelProblem} />)}</div>
     </Disclosure>}
+    <ConversationHistory place={archivePlace} documentId={documentId} busy={snapshot?.busy} revision={historyRevision(snapshot)} saveFailed={snapshot?.historySaveFailed && (!!place || archivePlace?.scope.kind === 'thisComputer')} />
     {/* What Try a task keeps and what Stop can promise, from the native conversation path. */}
     <Disclosure className="try-about" label="About tasks here">
       <div className="try-about-copy muted">
-        <p>Earlier tasks are kept only while Bridge is open.</p>
+        <p>Task results here are live. Saved messages and answers are in Try a task history.</p>
         <p>Each task starts fresh and doesn’t remember earlier ones.</p>
         <p>Stop asks the task to stop. A tool that already started may finish, and what it did isn’t undone.</p>
         {place ? <>

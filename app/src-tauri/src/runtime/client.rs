@@ -202,6 +202,7 @@ impl VmClient {
             connection: connection.id,
         })?;
         if state.credential.generation != Some(connection.generation)
+            || state.credential.profile != connection.selection.credential_profile()
             || state.connection.as_ref().is_some_and(|c| c != connection)
         {
             self.channel = None;
@@ -299,13 +300,18 @@ impl VmClient {
     }
     /// File-only primitive; caller must observe gateway Disconnect before clearing.
     pub fn clear_credential_file(&mut self, expected: Uuid) -> io::Result<CredentialState> {
-        if self.credential_status()?.generation != Some(expected) {
+        let before = self.credential_status()?;
+        if before.generation != Some(expected) {
             return Err(invalid());
         }
         let state = self.credential_call(RequestBody::CredentialClear {
             expected_generation: expected,
         })?;
-        if state.installed || state.generation.is_none() || state.generation == Some(expected) {
+        if state.profile != before.profile
+            || state.installed
+            || state.generation.is_none()
+            || state.generation == Some(expected)
+        {
             self.channel = None;
             return Err(invalid());
         }

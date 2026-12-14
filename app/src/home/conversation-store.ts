@@ -4,7 +4,7 @@ import type { AgentProposal, TaskProposal } from './cards';
 // What the person did with each card in the current conversation, kept for this run of Bridge so Home can be left
 // and reopened. The Navigator's turns themselves stay in native memory; a card stores only the id of what it created.
 // `notCreated`: native ended the send before its Task existed, with why when native said ('' when it can't be told).
-export type TaskOutcome = { phase: string; answer: string | null; tools: string[]; startedAt: number; finishedAt: number | null; stopped: boolean; reached: number; notCreated?: string };
+export type TaskOutcome = { phase: string; answer: string | null; tools: string[]; startedAt: number; finishedAt: number | null; stopped: boolean; reached: number; notCreated?: string; historySaveFailed?: boolean };
 // `where` names the cluster a task was created on; absent means this computer. `conversation` is the conversation (and so
 // the place) it was created in: the card follows and stops it only there, never on another place.
 // `unconfirmed`: the send's reply was lost, so Bridge doesn't know yet whether the Task exists; it is never created again.

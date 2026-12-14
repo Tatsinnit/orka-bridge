@@ -1740,16 +1740,18 @@ mod release_image_tests {
 
     #[test]
     fn shipping_profiles_resolve_the_exact_paired_images() {
-        for (target, digest, disk_bytes) in [
+        for (target, digest, predecessor_digest, disk_bytes) in [
             (
                 ImageTarget::MacosArm64,
+                "449fb36aed07e1db527ead8fb635c0d2f057d937de077ada26aea599062d1359",
                 "f8c2d2b1423aa63b9f9b626eb428c944e5283277303872e47df655ee6064709e",
                 17179869184,
             ),
             (
                 ImageTarget::WindowsAmd64,
+                "68fd262bd28a8005441cf36ed4400cca904cc07e88ff9de0b2b29765d890bf90",
                 "be18ce4298a22b28bec2de5776288726bc5bd020c2dc9a62c360fc256a9718e9",
-                3765960704,
+                1802436608,
             ),
         ] {
             let profile = shipping_image(target).expect("approved platform image");
@@ -1760,10 +1762,10 @@ mod release_image_tests {
                 predecessor.target_manifests.is_empty(),
                 "a pin change alone must not grant an unqualified transition"
             );
-            assert_eq!(predecessor.source.pin.manifest_sha256, digest);
+            assert_eq!(predecessor.source.pin.manifest_sha256, predecessor_digest);
             assert_eq!(
                 format!("{:x}", Sha256::digest(&predecessor.source.manifest)),
-                digest
+                predecessor_digest
             );
             assert_eq!(profile.pin.manifest_sha256, digest);
             assert_eq!(format!("{:x}", Sha256::digest(&profile.manifest)), digest);
@@ -1812,7 +1814,7 @@ mod release_image_tests {
             );
             assert_eq!(
                 resolved.identity().state_compatibility_id,
-                "engineering-43e73491"
+                "engineering-3ba375ba"
             );
             let mut other = resolved.identity().clone();
             other.manifest_sha256 = "f".repeat(64);

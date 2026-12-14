@@ -388,13 +388,16 @@ fn credential(generation: Option<Uuid>, installed: bool) -> CredentialState {
     }
 }
 fn idle() -> ResultBody {
-    ResultBody::ModelState(ModelState {
+    ResultBody::ModelState(idle_state())
+}
+fn idle_state() -> ModelState {
+    ModelState {
         retained_cleanup: true,
         diagnostic: None,
         phase: ModelPhase::Idle,
         connection: None,
         credential: credential(None, false),
-    })
+    }
 }
 fn connection() -> ModelConnection {
     ModelConnection {
@@ -1442,13 +1445,77 @@ fn removing_an_unanswered_attempt_in_the_same_boot_asks_the_guest_what_it_holds(
     }
 }
 
+fn gateway_cleanup_failure() -> ModelDiagnostic {
+    ModelDiagnostic {
+        classification: ModelDiagnosticClass::Exit,
+        elapsed_ms: 30,
+        exit_code: Some(1),
+        stage: Some(ModelStage::Gateway),
+        error_code: Some(ModelErrorCode::ExecutionUnknown),
+        stderr: Some(ModelStderr::Withheld),
+    }
+}
+
+#[test]
+fn restart_cleanup_reports_guest_failure_and_retries_without_forgetting_the_sign_in() {
+    let (_tmp, setup, _install, vault) = associated();
+    let root = setup.root.as_deref().unwrap();
+    let mut binding = read_binding(root).unwrap().unwrap();
+    binding.phase = Phase::Connected;
+    binding.nonce = Some(Uuid::new_v4());
+    binding.connection = Some(connection());
+    write_binding(root, &binding).unwrap();
+    let expected = binding.connection.take().unwrap();
+    let mut attempts = 0;
+    let (mut client, worker) = peer(Uuid::new_v4(), move |request| {
+        Some(match &request.body {
+            RequestBody::ModelStatus {} if attempts == 1 => {
+                let ResultBody::ModelState(mut state) = idle() else {
+                    unreachable!()
+                };
+                state.diagnostic = Some(gateway_cleanup_failure());
+                ResultBody::ModelState(state)
+            }
+            RequestBody::ModelStatus {} => idle(),
+            RequestBody::ModelDisconnectRetained { connection } => {
+                assert_eq!(connection, &expected);
+                attempts += 1;
+                if attempts == 1 {
+                    ResultBody::Error {
+                        code: ErrorCode::Unavailable,
+                    }
+                } else {
+                    ResultBody::Ready {}
+                }
+            }
+            _ => panic!("no credential delivery before retained cleanup"),
+        })
+    });
+    let error = cleanup_previous_boot(root, &mut read_binding(root).unwrap().unwrap(), &mut client)
+        .unwrap_err();
+    assert_eq!(error.kind, "modelReconnect");
+    let wire = serde_json::to_value(error).unwrap();
+    assert_eq!(wire["cleanup"][0], "disconnectRetainedModel");
+    assert_eq!(wire["cleanupResult"]["stage"], "gateway");
+    assert_eq!(vault.counts(), (1, 0, 0));
+    let mut binding = read_binding(root).unwrap().unwrap();
+    assert_eq!(binding.phase, Phase::Connected);
+    cleanup_previous_boot(root, &mut binding, &mut client).unwrap();
+    assert_eq!(read_binding(root).unwrap().unwrap().phase, Phase::Stored);
+    assert_eq!(vault.counts(), (1, 0, 0));
+    drop(client);
+    assert_eq!(worker.join().unwrap().frames.len(), 5);
+}
+
 #[test]
 fn unknown_connect_retains_known_id_and_unknown_disconnect_never_clears_or_deletes() {
     let (_tmp, setup, install, vault) = associated();
     let conn = connection();
     let expected = conn.clone();
+    let mut attempted = false;
     let (mut client, worker) = peer(Uuid::new_v4(), move |request| {
         Some(match &request.body {
+            RequestBody::ModelStatus {} if attempted => remote(&expected, ModelPhase::Unknown),
             RequestBody::ModelStatus {} => idle(),
             RequestBody::CredentialStatus {} => {
                 ResultBody::CredentialState(credential(None, false))
@@ -1463,11 +1530,17 @@ fn unknown_connect_retains_known_id_and_unknown_disconnect_never_clears_or_delet
             } => {
                 assert_eq!(*generation, expected.generation);
                 assert_eq!(*selection, expected.selection);
+                attempted = true;
                 remote(&expected, ModelPhase::Unknown)
             }
             RequestBody::ModelDisconnect { connection } => {
                 assert_eq!(*connection, expected.id);
-                remote(&expected, ModelPhase::Unknown)
+                let ResultBody::ModelState(mut state) = remote(&expected, ModelPhase::Unknown)
+                else {
+                    unreachable!()
+                };
+                state.diagnostic = Some(gateway_cleanup_failure());
+                ResultBody::ModelState(state)
             }
             _ => panic!("unknown disconnect must not clear"),
         })
@@ -1479,9 +1552,13 @@ fn unknown_connect_retains_known_id_and_unknown_disconnect_never_clears_or_delet
     let binding = read_binding(root).unwrap().unwrap();
     assert_eq!(binding.phase, Phase::Pending);
     assert_eq!(binding.connection, Some(conn.clone()));
-    assert!(setup
+    let error = setup
         .sign_out_model(install, Some(&mut client), &vault)
-        .is_err());
+        .unwrap_err();
+    let wire = serde_json::to_value(error).unwrap();
+    assert_eq!(wire["cleanup"][0], "disconnectModel");
+    assert_eq!(wire["cleanupResult"]["stage"], "gateway");
+    assert_eq!(wire["cleanupResult"]["errorCode"], "execution_unknown");
     drop(client);
     let traffic = worker.join().unwrap();
     assert_eq!(traffic.frames.len(), 6);
@@ -1536,6 +1613,77 @@ fn failed_same_lease_health_check_persists_unknown_without_load_or_republication
     drop(fresh);
     assert_eq!(worker.join().unwrap().frames.len(), 1);
     assert_eq!(vault.counts(), (1, 0, 0));
+}
+
+#[test]
+fn remove_retries_a_lost_clear_ack_only_after_matching_idle_status() {
+    let (_tmp, setup, install, vault) = associated();
+    let nonce = Uuid::new_v4();
+    let conn = connection();
+    let root = setup.root.as_deref().unwrap();
+    let mut binding = read_binding(root).unwrap().unwrap();
+    binding.phase = Phase::Connected;
+    binding.nonce = Some(nonce);
+    binding.connection = Some(conn.clone());
+    write_binding(root, &binding).unwrap();
+    let generation = conn.generation;
+    let id = conn.id;
+    let (mut client, worker) = peer(nonce, move |request| {
+        Some(match request.body {
+            RequestBody::ModelDisconnect { connection } if connection == id => {
+                ResultBody::ModelState(ModelState {
+                    credential: credential(Some(generation), true),
+                    ..idle_state()
+                })
+            }
+            RequestBody::CredentialStatus {} => {
+                ResultBody::CredentialState(credential(Some(generation), true))
+            }
+            RequestBody::CredentialClear {
+                expected_generation,
+            } if expected_generation == generation => return None,
+            _ => panic!("expected only the initial removal"),
+        })
+    });
+    let error = setup
+        .sign_out_model(install, Some(&mut client), &vault)
+        .unwrap_err();
+    assert_eq!(error.cleanup, Some(("clearCredential", "connection")));
+    assert_eq!(vault.counts(), (1, 0, 0));
+    assert_eq!(read_binding(root).unwrap().unwrap().phase, Phase::Pending);
+    drop(client);
+    assert_eq!(worker.join().unwrap().frames.len(), 3);
+
+    let cleared = Uuid::new_v4();
+    for profile in [MODEL_API_KEY_PROFILE, CREDENTIAL_PROFILE] {
+        let (mut client, worker) = peer(nonce, move |request| {
+            assert!(matches!(request.body, RequestBody::ModelStatus {}));
+            Some(ResultBody::ModelState(ModelState {
+                credential: CredentialState {
+                    profile,
+                    ..credential(Some(cleared), false)
+                },
+                ..idle_state()
+            }))
+        });
+        let result = setup.sign_out_model(install, Some(&mut client), &vault);
+        drop(client);
+        assert_eq!(worker.join().unwrap().frames.len(), 1);
+        if profile == CREDENTIAL_PROFILE {
+            assert!(!result.unwrap().associated);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(vault.counts(), (1, 0, 0));
+        }
+    }
+    assert_eq!(vault.counts(), (1, 0, 1));
+    assert!(
+        !setup
+            .sign_out_model(install, None, &vault)
+            .unwrap()
+            .associated
+    );
+    assert_eq!(vault.counts(), (1, 0, 1));
 }
 
 #[test]

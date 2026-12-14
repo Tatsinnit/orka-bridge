@@ -109,9 +109,9 @@ test('the stuck AI card leads to one confirmation, then the ordinary first-setup
   expect(document.activeElement).toBe(within(confirm).getByRole('heading', { name: 'Start a fresh workspace?' }));
   expect(within(confirm).getAllByRole('listitem').map(item => item.textContent)).toEqual([
     'The workspace on this computer is replaced with a new one. Bridge stops it first.',
-    'Your agent files are kept, and so are your test results and Send history.',
+    'Your agent files, test results, Send history, and saved Chat and Try a task history are kept.',
     'Bridge removes its saved AI sign-in or key, and you connect the AI again.',
-    'Anything that exists only inside the workspace is lost: the agents on the local cluster, and the tasks run there with their answers, including Chat and Try a task conversations. Running your tests again puts your agents back on the local cluster.',
+    'The local cluster’s agents, tasks and answers that exist only in the workspace are lost. Saved conversation history is read-only; live conversations don’t carry over. Running your tests again puts your agents back on the local cluster.',
     'Bridge reuses the download already on this computer.',
   ]);
   expect(within(confirm).getAllByRole('button').map(button => button.textContent)).toEqual(['Keep this workspace', 'Start a fresh workspace']);

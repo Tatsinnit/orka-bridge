@@ -92,11 +92,13 @@ jobs:
             rust-cache: app-macos-15-lifecycle-fixtures-rust-1.98.1
             rust-cache-legacy: app-macos-15-fixtures-rust-1.98.1
             rust-cache-restore: app-macos-15-bundle-rust-1.98.1
+          # Model walks regularly approach the default 30-minute job limit.
           - os: macos-15
             artifact: macos-arm64-model-fixtures-light
             suite: model-fixtures
             theme: light
             capture: native-model
+            timeout: 45
             rust-cache: app-macos-15-model-fixtures-rust-1.98.1
             rust-cache-legacy: app-macos-15-fixtures-rust-1.98.1
             rust-cache-restore: app-macos-15-bundle-rust-1.98.1
@@ -105,10 +107,11 @@ jobs:
             suite: model-fixtures
             theme: dark
             capture: native-model
+            timeout: 45
             rust-cache: app-macos-15-model-fixtures-rust-1.98.1
             rust-cache-legacy: app-macos-15-fixtures-rust-1.98.1
             rust-cache-restore: app-macos-15-bundle-rust-1.98.1
-          # Cold bundle builds and their native walks need the longer budget;
+          # Cold bundle builds and their native walks need the longer budget too;
           # all other rows keep the 30-minute default below.
           - os: macos-15
             artifact: macos-arm64-light

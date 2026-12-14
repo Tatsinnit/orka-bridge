@@ -8,7 +8,6 @@ Bridge runs an AI agent on your own computer and checks its answer with a test. 
 - GitHub CLI, signed in to an account with Copilot (`gh auth login --hostname github.com`). Bridge copies this sign-in into its VM, so use an account you're comfortable sharing with it.
 - Mac: if GitHub CLI isn't installed, download and open the `.pkg` from the [GitHub CLI releases page](https://github.com/cli/cli/releases/latest). If macOS can't verify it, choose Open Anyway in Privacy & Security.
 - 16 GB of memory recommended; the VM uses 6 GB.
-- About 65 GB free disk on a Mac, or 60 GB on Windows.
 - Windows: turn on **Windows Hypervisor Platform** in Turn Windows features on or off, and install the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) if it's missing.
 
 **Install and first open.** The app isn't signed by a known developer, so your computer asks before opening it:
@@ -16,11 +15,11 @@ Bridge runs an AI agent on your own computer and checks its answer with a test. 
 - Mac: open the download in Finder, move Bridge to Applications and open it. When macOS says it can't verify Bridge, open System Settings > Privacy & Security and choose Open Anyway.
 - Windows: use Extract All and open `orka-bridge.exe` from the extracted folder. If SmartScreen says it protected your PC, choose More info, then Run anyway.
 
-Most of the setup time is the download: 2.4 GB on a Mac, 2.0 GB on Windows. On a Mac, the workspace is ready about 2 minutes after it ends. Follow the [setup guide](https://github.com/orka-agents/orka-bridge/blob/main/docs/preview.md).
+Follow the [setup guide](https://github.com/orka-agents/orka-bridge/blob/main/docs/preview.md) to set up your workspace and connect the AI.
 
 **New in this release**
 
-- A rebuilt Home puts Navigator conversations and a clear next step in one place.
-- A guided first run takes you from setup to a ready workspace, then lets you try a short task.
-- During setup, you can choose the Copilot model your account offers instead of using a fixed model.
-- If a workspace image download is interrupted, Bridge can continue it instead of starting over.
+- When you first open v0.1.6 with a local workspace from v0.1.5, Bridge says your workspace uses different cluster files. Choose **Start a fresh workspace**, then confirm with **Start a fresh workspace**.
+  Bridge keeps your agent files, test results and Send history. You lose the agents and tasks inside the old workspace, including task answers and conversations from Chat or Try a task. Running your tests again puts your agents back in the workspace.
+  Bridge downloads the new workspace (about 1.3 GB on Mac and 1.1 GB on Windows). When it's ready, choose **Connect the AI** again.
+- **Remove sign-in** now works: it clears the sign-in saved by Bridge without signing you out of GitHub CLI.

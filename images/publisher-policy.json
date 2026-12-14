@@ -7,106 +7,101 @@
       "amd64": "b300cb469ad8491c7e7bb0120931c0aadcebd9b256bfcb45a949dd7fe0e15452"
     },
     "3cb1f0df36705af9ff81cb8b4e8a0f8d36ee6eea": {
-      "arm64": "834779815b4e31e8c5557261d760cb108983a9f5e7716bb83f6f8a3fb3371a65",
-      "amd64": "69cf8cb32c2e0f7d406d1cb8c24c0a27740d7e32c73ec5d16292dda55316723d"
+      "arm64": "ea6a578b32cb9222f52de3a47bd951ffc7d833c7d204801cd5526b40629bdd54",
+      "amd64": "a320003bc365112ebc2c4c3983712507fb9ecfbcbbd5ff7f0f10072419d23735"
     }
   },
   "profiles": {
     "preview-macos-arm64": {
       "architecture": "arm64",
-      "artifactId": 14124258890,
-      "artifactSha256": "d0ca283c4178539a49b66667ae16591959fae3f902b44097d203b6e7101d4507",
+      "artifactId": 16063748013,
+      "artifactSha256": "aeeec7337a6c511244bbc66d1f35bfb1cc9fca701949ca2c5d54007b549e4518",
       "bootReceiptPath": "boot-assets.json",
-      "bootReceiptSha256": "2aec683295a0358a9a5b41b45e45db4ef2776ed9526d75bc7bc0d9d1b7c00c13",
+      "bootReceiptSha256": "2f01709baa76c4d008fba0afe67713c8a3fe36f28d339d2de0d05b66de9ccf0b",
       "buildReceiptPath": "build.json",
-      "buildReceiptSha256": "3e3c00823c7c1d469de3433c13f2aba3ffddae3f63d170b8df27737b00d112dc",
-      "imageId": "preview-43e73491",
-      "initrdBytes": 35865741,
+      "buildReceiptSha256": "5eaec0d909c1b4fa2f962fa9e1e4ca557f276d04401dbcb1daa0b3ff4eca1f70",
+      "imageId": "preview-3ba375ba",
+      "initrdBytes": 34742990,
       "initrdPath": "os.initrd",
-      "initrdSha256": "375394b72b6aeea1e6cc70e00cfba99d6269d0936ece451657449da1899dad93",
+      "initrdSha256": "257403b73004fa1105eacf8e4b08826f69550c863158eaac884063593dfab73a",
       "inputDraft": {
-        "archiveBytes": 2356840736,
-        "archiveSha256": "2ec835a30f759405804ccfde8903cc3e2c330ae911cc2ba359e5617e9d63bc41",
+        "archiveBytes": 1288383763,
+        "archiveSha256": "016be5cb38c1c1a4a5da0c901e24e1b33bac245d1e571926b46feaf2f3df8096",
         "parts": [
           {
             "bytes": 1073741824,
             "name": "archive.zip.part-000000",
-            "sha256": "f17ed4216cd963db7e645d23aa5006ea90d287c46255b61e5405ba255fa2cadf"
+            "sha256": "bf5af9d12e4dcb22d74e405b23978e170c4a741101c1984ef6dc7ac5145e5c0a"
           },
           {
-            "bytes": 1073741824,
+            "bytes": 214641939,
             "name": "archive.zip.part-000001",
-            "sha256": "bcbfb12f43c0a2ab95e7a8d58495dcbf8d78b1d00b66c52016059e429080df32"
-          },
-          {
-            "bytes": 209357088,
-            "name": "archive.zip.part-000002",
-            "sha256": "02c4c7f315ed70f82e584c31b2a39f06d74a6a4dcf3209a17716ec8df1d284c3"
+            "sha256": "47ff8d58adb8726cffe22ff01e8da6d479008d3a730cc4adc09883eef3e1b1bd"
           }
         ],
-        "releaseId": 445659234,
-        "tag": "bridge-image-inputs-arm64-2ec835a30f759405804ccfde8903cc3e2c330ae911cc2ba359e5617e9d63bc41"
+        "releaseId": 473054048,
+        "tag": "bridge-image-inputs-arm64-016be5cb38c1c1a4a5da0c901e24e1b33bac245d1e571926b46feaf2f3df8096"
       },
-      "inputIdentity": "834779815b4e31e8c5557261d760cb108983a9f5e7716bb83f6f8a3fb3371a65",
+      "inputIdentity": "ea6a578b32cb9222f52de3a47bd951ffc7d833c7d204801cd5526b40629bdd54",
       "kernelBytes": 44158912,
       "kernelPath": "os.kernel",
       "kernelSha256": "27f833e233753a0a601f3a6792dcd73e2f2c7c8bd30e00b837315c71c5996dcb",
       "metadataPath": "metadata.json",
-      "metadataSha256": "118ee1720039f788f60e36b086278bb3f8d2762072e3286a5d1e49f5c016c0ca",
-      "nativeReceiptSha256": "004a5e1ab77095204ae089018a676d30cd425742e1ccefb044aa2f4737e13c07",
+      "metadataSha256": "ac0cbbf0a0dd65076bc457e70f914a3394712d1dd4cb6612aef5f635209d2e36",
+      "nativeReceiptSha256": "965942a1741c045e2aebbf12bf84731f907f86db17863745ddde419d0fb1e4af",
       "payloadPath": "os.raw",
-      "payloadSha256": "3d4379c1002febfb31b081b92805ffd542eca3ae5e9b65f007e20f1d8656b160",
+      "payloadSha256": "61bab0bcf4b2b350fd4031ce90f46f7000c799dc6bb98891e498c9fa1a99dde8",
       "platform": "macos",
       "repository": "orka-agents/orka-bridge",
       "repositoryId": 1444972279,
-      "runId": 43622534938,
-      "sourceCommit": "43e7349115b4c7e9b1865a4d5f0989a02726724c",
+      "runId": 47828062394,
+      "sourceCommit": "3ba375ba4c4154edb7a60c3effc6e45772f4753a",
       "workflowId": 406606708
     },
     "preview-windows-amd64": {
       "architecture": "amd64",
-      "artifactId": 14124273825,
-      "artifactSha256": "febe39e18569fba9c7124648a05b24d30790788b6dba4d7811bf9cd6752ecf6d",
+      "artifactId": 16064415560,
+      "artifactSha256": "5ee3b68f226ea8bb5a42f26969b8921c946c501c3bb824d241b8e046df32b075",
       "bootReceiptPath": "boot-assets.json",
-      "bootReceiptSha256": "9d25627b1b5e6bd7952f18f18e8850f531794c8474e7f76aff29affd9a0d8e20",
+      "bootReceiptSha256": "33b5308f425ea6f6c80396e928b1746789db5455460b9e327f01af92e1078634",
       "buildReceiptPath": "build.json",
-      "buildReceiptSha256": "963d44336e92e1e8c2ff98011347a1a124c7439532681a381e7a4d681dd4f5fc",
-      "imageId": "preview-43e73491",
-      "initrdBytes": 17000871,
+      "buildReceiptSha256": "1d2a8b6114ba9bbdd92264df5cdd12068dbd7a63bcdb61dd976f7e889dd0c843",
+      "imageId": "preview-3ba375ba",
+      "initrdBytes": 15883063,
       "initrdPath": "os.initrd",
-      "initrdSha256": "2a05265fb7e7407e389fc7518ded27f876545cd50d2e14d994b2c9e9cf3fd414",
+      "initrdSha256": "0a58477cda941a0e2336084344a61074bc359aa62a9b3d0f602b32286d11b59c",
       "inputDraft": {
-        "archiveBytes": 1970396055,
-        "archiveSha256": "3b638b5ee9be0133a4cc98d78a5a044bc07df6166f3dad47805402daeff3dfac",
+        "archiveBytes": 1832539985,
+        "archiveSha256": "5e9389580bac3521e05f55cf4576ca9d8f1021f96e141d64a19b825d26e66e25",
         "parts": [
           {
             "bytes": 1073741824,
             "name": "archive.zip.part-000000",
-            "sha256": "cfd3284ef2b33a6047a87eeeb380bf7b0cf668ab92347559fe05bbac464213cb"
+            "sha256": "16d8de928ee2d2ebc7f73de928049cc8d7e936b60ff5a2ebc84861924deae645"
           },
           {
-            "bytes": 896654231,
+            "bytes": 758798161,
             "name": "archive.zip.part-000001",
-            "sha256": "50d361b1145ed4fbcf2534ac396e5d1a5e578c1fb15877224e5bc3ac505e3335"
+            "sha256": "6bc3da0bd133dfb8f4a83a7ef06a7fd922f1f81fd2f62c4159666cb3f62369f9"
           }
         ],
-        "releaseId": 445537001,
-        "tag": "bridge-image-inputs-amd64-3b638b5ee9be0133a4cc98d78a5a044bc07df6166f3dad47805402daeff3dfac"
+        "releaseId": 473007930,
+        "tag": "bridge-image-inputs-amd64-5e9389580bac3521e05f55cf4576ca9d8f1021f96e141d64a19b825d26e66e25"
       },
-      "inputIdentity": "69cf8cb32c2e0f7d406d1cb8c24c0a27740d7e32c73ec5d16292dda55316723d",
+      "inputIdentity": "a320003bc365112ebc2c4c3983712507fb9ecfbcbbd5ff7f0f10072419d23735",
       "kernelBytes": 14170048,
       "kernelPath": "os.kernel",
       "kernelSha256": "4a44487bb3cfdc2be1d7697b8c71c97733d6ab2db62e6e6e8f1c6af9431ffd2e",
       "metadataPath": "metadata.json",
-      "metadataSha256": "6c3ba97ba7862798d60fe7642214e5b9f9b4154e31160340c6d6794fd39eda01",
-      "nativeReceiptSha256": "f8439ee70be1daa54ca7d61b31782d6a15ba707e042a8279dda538e9cf41351a",
+      "metadataSha256": "761409d8881377fc327635bd6cae4b6cc2d65cf03f6312de848098c239f65de7",
+      "nativeReceiptSha256": "8d4949d66a0778f9d3ca24660012ba27ba5216d1289dbcfe2cd31424c3dae493",
       "payloadPath": "os.qcow2",
-      "payloadSha256": "226cfa6e3f7ffc3cde467a3c8e9498aeb1db2aeac68e60c3f27e8f086528850c",
+      "payloadSha256": "1959de8baae97c67c6a8cf6e2b25a1a024b00575a501816c07e264bc0db395e1",
       "platform": "windows",
       "repository": "orka-agents/orka-bridge",
       "repositoryId": 1444972279,
-      "runId": 43622534938,
-      "sourceCommit": "43e7349115b4c7e9b1865a4d5f0989a02726724c",
+      "runId": 47828062394,
+      "sourceCommit": "3ba375ba4c4154edb7a60c3effc6e45772f4753a",
       "workflowId": 406606708
     }
   }

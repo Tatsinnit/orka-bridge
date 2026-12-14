@@ -104,8 +104,8 @@ class CandidateTests(unittest.TestCase):
             return self.c.exact_draft(self.p["imageRelease"], self.files, self.root,
                                       lambda root: self.c.verify_images(self.p, root, mapped=True))
 
-    def test_exact_eleven_assets_and_manifest_mapping_roundtrip(self):
-        self.assertEqual(len(self.real), 11)
+    def test_exact_assets_and_manifest_mapping_roundtrip(self):
+        self.assertEqual(len(self.real), 9)
         self.assertIn("manifest-macos-arm64.json", self.real)
         self.assertIn("manifest-windows-amd64.json", self.real)
         self.assertNotIn("manifest.json", self.real)

@@ -88,19 +88,14 @@ pub(super) fn shipping_image(target: ImageTarget) -> Option<ReleaseImage> {
     let (manifest, digest) = match target {
         ImageTarget::MacosArm64 => (
             include_bytes!("../../../images/release/macos-arm64.json").as_slice(),
-            "f8c2d2b1423aa63b9f9b626eb428c944e5283277303872e47df655ee6064709e",
+            "449fb36aed07e1db527ead8fb635c0d2f057d937de077ada26aea599062d1359",
         ),
         ImageTarget::WindowsAmd64 => (
             include_bytes!("../../../images/release/windows-amd64.json").as_slice(),
-            "be18ce4298a22b28bec2de5776288726bc5bd020c2dc9a62c360fc256a9718e9",
+            "68fd262bd28a8005441cf36ed4400cca904cc07e88ff9de0b2b29765d890bf90",
         ),
     };
-    let mut image = release_image(
-        target,
-        manifest,
-        digest,
-        "bridge-images-preview-43e73491-r2",
-    )?;
+    let mut image = release_image(target, manifest, digest, "bridge-images-preview-3ba375ba")?;
     let source = match target {
         ImageTarget::MacosArm64 => {
             include_bytes!("../../../images/predecessors/v0.1.2/macos-arm64.json").as_slice()
@@ -167,10 +162,28 @@ fn release_image(
     })
 }
 
+// Shared upgrade code matches these variants even on targets where no local
+// image source is constructed. Only supported native hosts and tests create them.
 #[derive(Clone)]
 pub(crate) enum ImageSource {
     #[cfg(debug_assertions)]
+    #[cfg_attr(
+        not(any(
+            test,
+            all(windows, target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(dead_code)
+    )]
     Development,
+    #[cfg_attr(
+        not(any(
+            test,
+            all(windows, target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(dead_code)
+    )]
     Pinned {
         profile: Box<ReleaseImage>,
         host: HostTarget,
@@ -246,6 +259,11 @@ impl ImageSource {
             .and_then(|n| n.checked_add(bridge_runtime_protocol::STATE_BYTES))
             .ok_or(ImageError::NoSpace)
     }
+    #[cfg(any(
+        test,
+        all(windows, target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
     pub fn validate(
         &self,
         identity: &ImageIdentity,
@@ -259,6 +277,11 @@ impl ImageSource {
     }
 }
 
+#[cfg(any(
+    test,
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 pub(super) fn select_source(
     development: bool,
     override_present: bool,
@@ -276,6 +299,11 @@ pub(super) fn select_source(
     })
 }
 
+#[cfg(any(
+    test,
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 pub(super) fn open_selected(
     source: &mut ImageSource,
     journal: &crate::runtime::journal::Journal,
@@ -328,6 +356,11 @@ pub(super) fn open_selected(
 
 /// This helper never owns a backend. The factory keeps the original Journal
 /// across preparation retries and transfers it only at the native launch boundary.
+#[cfg(any(
+    test,
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 #[allow(clippy::too_many_arguments)] // Keep the source, paths and retained owner explicit.
 pub(super) fn prepare_installation(
     source: &ImageSource,
@@ -435,6 +468,11 @@ pub(super) fn prepare_installation(
     Ok(std::sync::Arc::new(image))
 }
 
+#[cfg(any(
+    test,
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 pub(super) fn checked_host_version(value: &str) -> Result<String, ImageError> {
     let value = value.strip_suffix('\0').unwrap_or(value);
     let parts: Vec<_> = value.split('.').collect();
@@ -450,6 +488,11 @@ pub(super) fn checked_host_version(value: &str) -> Result<String, ImageError> {
     Ok(value.into())
 }
 
+#[cfg(any(
+    test,
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 pub(super) fn native_host_target(target: ImageTarget) -> Result<HostTarget, ImageError> {
     #[cfg(all(windows, target_arch = "x86_64"))]
     let version = {

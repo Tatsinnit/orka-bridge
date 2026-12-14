@@ -29,14 +29,14 @@ pub enum DevImageDiskFormat {
 impl DevImagePlatform {
     pub const fn state_compatibility_id(self) -> &'static str {
         match self {
-            Self::MacOsArm64 => "engineering-43e73491",
-            Self::WindowsAmd64 => "engineering-43e73491",
+            Self::MacOsArm64 => "engineering-3ba375ba",
+            Self::WindowsAmd64 => "engineering-3ba375ba",
         }
     }
     pub const fn source_commit(self) -> &'static str {
         match self {
-            Self::MacOsArm64 => "43e7349115b4c7e9b1865a4d5f0989a02726724c",
-            Self::WindowsAmd64 => "43e7349115b4c7e9b1865a4d5f0989a02726724c",
+            Self::MacOsArm64 => "3ba375ba4c4154edb7a60c3effc6e45772f4753a",
+            Self::WindowsAmd64 => "3ba375ba4c4154edb7a60c3effc6e45772f4753a",
         }
     }
 }
@@ -129,7 +129,7 @@ const MAC_PINS: Pins = Pins {
         FilePin {
             name: "boot-assets.json",
             bytes: 12546,
-            sha256: digest(b"2aec683295a0358a9a5b41b45e45db4ef2776ed9526d75bc7bc0d9d1b7c00c13"),
+            sha256: digest(b"2f01709baa76c4d008fba0afe67713c8a3fe36f28d339d2de0d05b66de9ccf0b"),
         },
         FilePin {
             name: "os.kernel",
@@ -138,13 +138,13 @@ const MAC_PINS: Pins = Pins {
         },
         FilePin {
             name: "os.initrd",
-            bytes: 35865741,
-            sha256: digest(b"375394b72b6aeea1e6cc70e00cfba99d6269d0936ece451657449da1899dad93"),
+            bytes: 34742990,
+            sha256: digest(b"257403b73004fa1105eacf8e4b08826f69550c863158eaac884063593dfab73a"),
         },
         FilePin {
             name: "os.raw",
             bytes: 17179869184,
-            sha256: digest(b"3d4379c1002febfb31b081b92805ffd542eca3ae5e9b65f007e20f1d8656b160"),
+            sha256: digest(b"61bab0bcf4b2b350fd4031ce90f46f7000c799dc6bb98891e498c9fa1a99dde8"),
         },
     ],
 };
@@ -154,8 +154,8 @@ const WINDOWS_PINS: Pins = Pins {
     files: [
         FilePin {
             name: "boot-assets.json",
-            bytes: 12504,
-            sha256: digest(b"9d25627b1b5e6bd7952f18f18e8850f531794c8474e7f76aff29affd9a0d8e20"),
+            bytes: 12505,
+            sha256: digest(b"33b5308f425ea6f6c80396e928b1746789db5455460b9e327f01af92e1078634"),
         },
         FilePin {
             name: "os.kernel",
@@ -164,13 +164,13 @@ const WINDOWS_PINS: Pins = Pins {
         },
         FilePin {
             name: "os.initrd",
-            bytes: 17000871,
-            sha256: digest(b"2a05265fb7e7407e389fc7518ded27f876545cd50d2e14d994b2c9e9cf3fd414"),
+            bytes: 15883063,
+            sha256: digest(b"0a58477cda941a0e2336084344a61074bc359aa62a9b3d0f602b32286d11b59c"),
         },
         FilePin {
             name: "os.qcow2",
-            bytes: 3765960704,
-            sha256: digest(b"226cfa6e3f7ffc3cde467a3c8e9498aeb1db2aeac68e60c3f27e8f086528850c"),
+            bytes: 1802436608,
+            sha256: digest(b"1959de8baae97c67c6a8cf6e2b25a1a024b00575a501816c07e264bc0db395e1"),
         },
     ],
 };
@@ -460,37 +460,37 @@ mod tests {
     fn delivered_amd_model_image_and_arm_identity_stay_separate() {
         assert_eq!(
             WINDOWS_PINS.files[0].sha256,
-            digest(b"9d25627b1b5e6bd7952f18f18e8850f531794c8474e7f76aff29affd9a0d8e20")
+            digest(b"33b5308f425ea6f6c80396e928b1746789db5455460b9e327f01af92e1078634")
         );
-        assert_eq!(WINDOWS_PINS.files[2].bytes, 17000871);
+        assert_eq!(WINDOWS_PINS.files[2].bytes, 15883063);
         assert_eq!(
             WINDOWS_PINS.files[2].sha256,
-            digest(b"2a05265fb7e7407e389fc7518ded27f876545cd50d2e14d994b2c9e9cf3fd414")
+            digest(b"0a58477cda941a0e2336084344a61074bc359aa62a9b3d0f602b32286d11b59c")
         );
-        assert_eq!(WINDOWS_PINS.files[3].bytes, 3765960704);
+        assert_eq!(WINDOWS_PINS.files[3].bytes, 1802436608);
         assert_eq!(
             WINDOWS_PINS.files[3].sha256,
-            digest(b"226cfa6e3f7ffc3cde467a3c8e9498aeb1db2aeac68e60c3f27e8f086528850c")
+            digest(b"1959de8baae97c67c6a8cf6e2b25a1a024b00575a501816c07e264bc0db395e1")
         );
         assert_eq!(
             DevImagePlatform::WindowsAmd64.source_commit(),
-            "43e7349115b4c7e9b1865a4d5f0989a02726724c"
+            "3ba375ba4c4154edb7a60c3effc6e45772f4753a"
         );
         assert_eq!(
             DevImagePlatform::WindowsAmd64.state_compatibility_id(),
-            "engineering-43e73491"
+            "engineering-3ba375ba"
         );
         assert_eq!(
             DevImagePlatform::MacOsArm64.source_commit(),
-            "43e7349115b4c7e9b1865a4d5f0989a02726724c"
+            "3ba375ba4c4154edb7a60c3effc6e45772f4753a"
         );
         assert_eq!(
             DevImagePlatform::MacOsArm64.state_compatibility_id(),
-            "engineering-43e73491"
+            "engineering-3ba375ba"
         );
         assert_eq!(
             MAC_PINS.files[0].sha256,
-            digest(b"2aec683295a0358a9a5b41b45e45db4ef2776ed9526d75bc7bc0d9d1b7c00c13")
+            digest(b"2f01709baa76c4d008fba0afe67713c8a3fe36f28d339d2de0d05b66de9ccf0b")
         );
     }
 
@@ -730,8 +730,8 @@ mod tests {
 
     #[test]
     fn pinned_image_bytes_sum_each_platform_pins() {
-        assert_eq!(image_bytes_for(&MAC_PINS), Some(17_259_906_383));
-        assert_eq!(image_bytes_for(&WINDOWS_PINS), Some(3_797_144_127));
+        assert_eq!(image_bytes_for(&MAC_PINS), Some(17_258_783_632));
+        assert_eq!(image_bytes_for(&WINDOWS_PINS), Some(1_832_502_224));
         assert_eq!(
             pinned_image_bytes(),
             native_pins().and_then(image_bytes_for)

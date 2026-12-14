@@ -5,6 +5,7 @@ import { type ClusterPlaceSnapshot, clusterPlaces, selectCluster, type SelectedP
 import { sendAgentFocus } from './clusters/send-api';
 import { useSendSettlement } from './clusters/use-send-settlement';
 import { Button } from './components/Button';
+import { historyPlace } from './components/ConversationHistory';
 import { agentInfo, SAMPLE_DOCUMENT_ID, type SaveState, type SourceId, sameSource } from './designer/agent-api';
 import { listDocuments, selectedDocument } from './designer/documents-api';
 import Example, { type DocumentAction } from './designer/Example';
@@ -562,7 +563,7 @@ export default function App() {
         </div>
         {/* Mounted while hidden, as the other pages are: a draft or a message on its way survives leaving Home. */}
         <Home active={page === 'Home'} revision={agentsRevision}
-          gate={navigatorGate}
+          gate={navigatorGate} archivePlace={historyPlace(place)}
           onOpenPage={next => next === 'Designer' ? openDesigner() : setPage(next)}
           // The task card's results are the agent's Try a task results, so Designer opens on that view.
           onOpenAgent={id => { openDesigner(id); setDocumentAction({ id: ++actionSequence.current, documentId: id, action: 'chat' }); }}
@@ -585,7 +586,11 @@ export default function App() {
       </main>
       <footer className="status-bar">
         <OrkaSwitcher title={remote ? placeName : hostDetail} place={place} accessLost={accessLost} computerLine={savedAgents ? `${localLine} · ${savedAgents} ${savedAgents === 1 ? 'saved agent' : 'saved agents'}` : localLine} computerTone={hostTone} onPlace={choosePlace} placeChoice={placeChoice}
-          onClusters={item => { setPage('Clusters'); localCluster.current?.showCluster(item); }} onManage={() => { setPage('Clusters'); localCluster.current?.showPlaces(); }}
+          onClusters={item => {
+            // A remembered place can be selected for its saved history before Use confirms access.
+            if (item) choosePlace({ kind: 'cluster', pending: { key: item.key, name: item.context } });
+            setPage('Clusters'); localCluster.current?.showCluster(item);
+          }} onManage={() => { setPage('Clusters'); localCluster.current?.showPlaces(); }}
           onQuit={customTitleBar() ? () => invoke('quit_bridge') : undefined}>
           <span className={`live-dot ${remote ? place.target ? accessLost ? 'needs-you' : 'ready' : 'wait' : hostTone}`} aria-hidden="true" /><span className="host-label">{placeName}</span>{remote && place.target && <span className="chip">In use</span>}<span className="sr-only">: {remote ? place.target ? accessLost ? 'Needs reconnecting' : 'Access confirmed' : 'Not connected' : hostDetail}</span>
         </OrkaSwitcher>

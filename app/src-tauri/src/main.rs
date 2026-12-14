@@ -2,7 +2,8 @@
 
 use bridge_engine::agent_folder::{AgentFolder, AgentPair, DocumentId};
 use bridge_engine::agents::Agents;
-use bridge_engine::chat::{ChatError, ChatOwner, ChatSnapshot};
+use bridge_engine::chat::{ChatError, ChatOwner, ChatSnapshot, Place};
+use bridge_engine::conversation_history::{ConversationHistory, SavedTurn, Surface};
 use bridge_engine::engine::{types::*, EngineState};
 use bridge_engine::first_job::{FirstJobStatus, FirstJobStore};
 use bridge_engine::local_vm::{self, LocalVm, LocalVmStatus};
@@ -628,6 +629,73 @@ fn chat_status(
         Ok(channel) => owner.status_on(id, &channel),
         Err(error) => ChatOwner::unavailable(id, error),
     }
+}
+#[derive(serde::Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum HistoryPlace {
+    ThisComputer,
+    RememberedCluster { key: String },
+    ConnectedCluster { target_id: String },
+}
+impl HistoryPlace {
+    fn resolve(
+        self,
+        clusters: &bridge_engine::clusters::commands::ClusterSession,
+    ) -> Option<Place> {
+        match self {
+            Self::ThisComputer => Some(Place::ThisComputer),
+            Self::RememberedCluster { key } => Some(Place::Cluster(key)),
+            Self::ConnectedCluster { target_id } => {
+                clusters.history_place_key(&target_id).map(Place::Cluster)
+            }
+        }
+    }
+}
+struct ConversationArchives {
+    chat: Arc<ConversationHistory>,
+    try_task: Arc<ConversationHistory>,
+}
+impl ConversationArchives {
+    fn select(&self, document_id: Option<DocumentId>) -> (Arc<ConversationHistory>, DocumentId) {
+        match document_id {
+            Some(id) => (self.try_task.clone(), id),
+            None => (self.chat.clone(), navigator::CONVERSATION),
+        }
+    }
+}
+#[tauri::command]
+async fn conversation_history_read(
+    document_id: Option<DocumentId>,
+    place: HistoryPlace,
+    archives: tauri::State<'_, ConversationArchives>,
+    clusters: Clusters<'_>,
+) -> Result<Vec<Vec<SavedTurn>>, &'static str> {
+    let place = place.resolve(&clusters).ok_or("historyUnavailable")?;
+    let (archive, id) = archives.select(document_id);
+    tauri::async_runtime::spawn_blocking(move || archive.saved(id, &place))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or("historyUnavailable")
+}
+#[tauri::command]
+async fn conversation_history_clear(
+    document_id: Option<DocumentId>,
+    place: HistoryPlace,
+    archives: tauri::State<'_, ConversationArchives>,
+    clusters: Clusters<'_>,
+) -> Result<(), &'static str> {
+    let place = place.resolve(&clusters).ok_or("historyUnavailable")?;
+    let (archive, id) = archives.select(document_id);
+    tauri::async_runtime::spawn_blocking(move || archive.clear(id, &place))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or("historyUnavailable")
 }
 #[tauri::command]
 fn agent_chat_status(
@@ -1267,9 +1335,16 @@ fn main() {
             app.manage(Arc::new(FirstJobStore::new(
                 app.path().app_local_data_dir().ok(),
             )));
-            let chat = ChatOwner::new(tauri::async_runtime::handle().inner().clone());
+            let history_dir = app.path().app_local_data_dir().ok();
+            let archives = ConversationArchives {
+                chat: Arc::new(ConversationHistory::new(history_dir.clone(), Surface::Chat)),
+                try_task: Arc::new(ConversationHistory::new(history_dir, Surface::TryTask)),
+            };
+            let runtime = tauri::async_runtime::handle().inner().clone();
+            let chat = ChatOwner::with_history(runtime.clone(), Some(archives.try_task.clone()));
             app.manage(chat.clone());
-            let nav = ChatOwner::new(tauri::async_runtime::handle().inner().clone());
+            let nav = ChatOwner::with_history(runtime, Some(archives.chat.clone()));
+            app.manage(archives);
             let image_offers_navigator = Arc::new(std::sync::Mutex::new(None));
             app.manage(NavigatorChat(nav.clone(), image_offers_navigator.clone()));
             let session = bridge_engine::clusters::commands::ClusterSession::with_storage(

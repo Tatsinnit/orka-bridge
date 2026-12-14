@@ -65,13 +65,21 @@ use crate::runtime::journal::JournalCustody;
 use crate::runtime::types::BackendKind;
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 use crate::runtime::windows::inputs::{verify_windows_runtime, FilePin};
+#[cfg(any(
+    test,
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 use crate::runtime::{image_install::InstalledImageSet, journal::Journal};
+#[cfg(any(
+    test,
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+use std::fs;
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 use std::io::Read;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 #[cfg(any(
     test,
@@ -479,6 +487,11 @@ fn complete<T>(check: Result<T, RuntimeError>) -> Option<bool> {
 }
 /// Reading the saved record is still before any stage; `verifying` is called only once it
 /// has opened, as checking its image begins.
+#[cfg(any(
+    test,
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 fn reopen(
     root: &Path,
     source: &mut image::ImageSource,

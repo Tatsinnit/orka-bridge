@@ -4,6 +4,7 @@ import { type Status, StatusIcon, StatusPill } from '../components/DesignSystem'
 import { agentCall } from '../designer/agent-api';
 import { readForm } from '../designer/agent-form';
 import { builtInTools } from '../designer/built-in-tools';
+import { historySaveWarning } from '../components/ConversationHistory';
 import { type ChatPlace, type ChatSnapshot, type ChatTurn, snapshotErrorMessage } from '../designer/chat-api';
 import type { AgentEntry } from '../designer/documents-api';
 import { testDefinitions } from '../designer/test-definitions';
@@ -271,7 +272,7 @@ function FollowTaskRun(props: Props & { run: TaskRun }) {
   if (turn) reached.current = Math.max(reached.current, stepIndex(turn.phase), turn.tools.length || turn.answer ? 2 : 0);
   const waiting: TaskOutcome = { phase: '', answer: null, tools: [], startedAt: run.requestedAt, finishedAt: null, stopped: false, reached: 0 };
   const outcome: TaskOutcome | undefined = notCreated ? { ...waiting, notCreated: reason ?? '' }
-    : turn ? { phase: turn.phase, answer: turn.answer, tools: toolNames(turn.tools), startedAt: turn.startedAt, finishedAt: turn.finishedAt, stopped: turn.terminationUnconfirmed, reached: Math.max(reached.current, 0) }
+    : turn ? { phase: turn.phase, answer: turn.answer, tools: toolNames(turn.tools), startedAt: turn.startedAt, finishedAt: turn.finishedAt, stopped: turn.terminationUnconfirmed, reached: Math.max(reached.current, 0), historySaveFailed: turn.historySaveFailed }
     : replaced ? waiting : undefined;
   // Settled once its Task ended, or once native follows it no more: it ended before its Task existed, native released
   // its turn, a newer send's turn is the newest so this one stays as last seen, or the conversation was replaced.
@@ -324,6 +325,7 @@ function TaskRunCard({ cardKey, record, run, live = false, stopping, onStop, onR
     {end === 'Cancelled' && <p className="nav-card-section">You stopped this task{took ? ` after ${took}` : ''}. Orka was asked to stop it; a step already taken is not undone.</p>}
     {end === 'StopRequested' && <p className="nav-card-section">Stop requested{took ? ` after ${took}` : ''}. Orka accepted it, but Bridge couldn’t confirm the task stopped running; a step already taken is not undone.</p>}
     {end === 'Unknown' && <p className="nav-card-section">Bridge could not confirm how this task ended. Open the agent’s Try a task view to check.</p>}
+    {!live && outcome.historySaveFailed && <p role="alert">{historySaveWarning}</p>}
     {(error || failure) && <div className="alert alert-failed"><p className="alert-title" role="alert">{error ?? failure}</p></div>}
     <div className="nav-actions">
       {end === 'Running' && <>

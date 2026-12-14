@@ -104,16 +104,7 @@ impl Binding {
     }
 }
 fn unavailable() -> SetupError {
-    SetupError {
-        kind: "modelUnavailable",
-        message: "The stored model connection is unavailable or its completion is unknown.",
-        vendor: None,
-        cleanup: None,
-        diagnostic: None,
-        native: None,
-        recovery: None,
-        copilot: None,
-    }
+    SetupError::model("modelUnavailable")
 }
 /// A typed preflight refusal. Nothing has been saved or delivered when this is returned.
 fn copilot_error(error: crate::copilot_preflight::CheckError, account: Option<&str>) -> SetupError {
@@ -456,6 +447,7 @@ fn cleanup_acknowledged(remote: &ModelState, known: &ModelConnection) -> bool {
     remote.phase == ModelPhase::Idle
         && remote.connection.is_none()
         && !remote.credential.installed
+        && remote.credential.profile == known.selection.credential_profile()
         && remote
             .credential
             .generation
@@ -498,6 +490,14 @@ fn cleanup_error_class(error: &std::io::Error) -> &'static str {
         _ => "io",
     }
 }
+fn removal_failure(operation: &'static str, error: std::io::Error) -> SetupError {
+    SetupError::cleanup_failure(
+        "modelUnavailable",
+        operation,
+        cleanup_error_class(&error),
+        None,
+    )
+}
 /// A key attempt on a guest that refuses keys: its delivery was the first frame the guest could
 /// not read, so no key and no connection ever reached it. The record goes back to a saved key.
 fn settle_unreached_key(root: &Path, b: &mut Binding) -> Result<(), SetupError> {
@@ -514,10 +514,8 @@ fn cleanup_previous_boot(
     b: &mut Binding,
     client: &mut VmClient,
 ) -> Result<(), SetupError> {
-    let failure = |operation, class| SetupError {
-        cleanup: Some((operation, class)),
-        ..SetupError::model("modelReconnect")
-    };
+    let failure =
+        |operation, class| SetupError::cleanup_failure("modelReconnect", operation, class, None);
     if b.phase == Phase::Pending && b.connection.is_none() {
         if b.only_delivering() {
             // That workspace was handed at most the credential, which its guest kept in memory
@@ -551,9 +549,29 @@ fn cleanup_previous_boot(
     {
         return Err(failure("modelStatusPreconditions", "refused"));
     }
-    client
-        .disconnect_retained_model(connection)
-        .map_err(|error| failure("disconnectRetainedModel", cleanup_error_class(&error)))?;
+    if let Err(error) = client.disconnect_retained_model(connection) {
+        let class = cleanup_error_class(&error);
+        // The legacy response carries only Ready or refusal. On explicit refusal, read the
+        // closed diagnostic from the same guest. This observation never grants cleanup authority.
+        let diagnostic = if class == "refused" {
+            client
+                .model_status()
+                .ok()
+                .and_then(|state| state.diagnostic)
+        } else {
+            None
+        };
+        let class = match diagnostic.as_ref().map(|d| d.classification) {
+            Some(ModelDiagnosticClass::Timeout) => "timeout",
+            _ => class,
+        };
+        return Err(SetupError::cleanup_failure(
+            "modelReconnect",
+            "disconnectRetainedModel",
+            class,
+            diagnostic,
+        ));
+    }
     b.settle_stored();
     write_binding(root, b)
 }
@@ -1305,15 +1323,33 @@ impl SetupStore {
             } else {
                 if b.phase == Phase::Pending {
                     if let Some(known) = &b.connection {
-                        let remote = client.model_status().map_err(|_| unavailable())?;
+                        let remote = client
+                            .model_status()
+                            .map_err(|error| removal_failure("modelStatus", error))?;
                         if cleanup_acknowledged(&remote, known) {
                             // Guest cleanup may precede a failed Cleared checkpoint write.
                             b.phase = Phase::Cleared;
                             write_binding(root, &b)?;
+                        } else if remote.credential.generation != Some(known.generation)
+                            || remote.credential.profile != known.selection.credential_profile()
+                            || remote
+                                .connection
+                                .as_ref()
+                                .is_some_and(|current| current != known)
+                        {
+                            // Another generation or connection isn't this removal's retry target.
+                            return Err(SetupError::cleanup_failure(
+                                "modelUnavailable",
+                                "modelStatusPreconditions",
+                                "refused",
+                                None,
+                            ));
                         }
                     } else {
                         // The attempt's answer never arrived. The guest knows what it holds.
-                        let remote = client.model_status().map_err(|_| unavailable())?;
+                        let remote = client
+                            .model_status()
+                            .map_err(|error| removal_failure("modelStatus", error))?;
                         match remote.connection {
                             // Removal disconnects exactly the connection the guest names.
                             Some(connection) if connection.selection.vendor == b.vendor => {
@@ -1326,9 +1362,9 @@ impl SetupStore {
                                 if remote.credential.installed {
                                     let generation =
                                         remote.credential.generation.ok_or_else(unavailable)?;
-                                    client
-                                        .clear_credential_file(generation)
-                                        .map_err(|_| unavailable())?;
+                                    client.clear_credential_file(generation).map_err(|error| {
+                                        removal_failure("clearCredential", error)
+                                    })?;
                                 }
                                 b.settle_stored();
                                 write_binding(root, &b)?;
@@ -1364,13 +1400,18 @@ impl SetupStore {
             write_binding(root, b)?;
             let stopped = client
                 .disconnect_model(&connection)
-                .map_err(|_| unavailable())?;
+                .map_err(|error| removal_failure("disconnectModel", error))?;
             if stopped.phase != ModelPhase::Idle {
-                return Err(unavailable());
+                return Err(SetupError::cleanup_failure(
+                    "modelUnavailable",
+                    "disconnectModel",
+                    "refused",
+                    stopped.diagnostic,
+                ));
             }
             client
                 .clear_credential_file(connection.generation)
-                .map_err(|_| unavailable())?;
+                .map_err(|error| removal_failure("clearCredential", error))?;
             // Retain acknowledged cleanup, so a locked OS store does not require RPC replay.
             b.phase = Phase::Cleared;
             write_binding(root, b)?;

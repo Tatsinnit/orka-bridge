@@ -2,7 +2,7 @@
   {
     "invariant": "producer-windows",
     "file": "producer-windows.json",
-    "sha256": "dc5f09746ecbec348c44908abf975308a7b649b658138ed058d2d03da250585b",
+    "sha256": "e93e42465ef77a5a08358a02fa32709a86d4242fa0dbae36b546f1334c7638d5",
     "structure": "valid",
     "compatibility": "compatible",
     "platform": "windows"
@@ -10,7 +10,7 @@
   {
     "invariant": "producer-macos",
     "file": "producer-macos.json",
-    "sha256": "de635680363e65108447913c9dae185ef9e028d0799f5650932e0957b6a5048d",
+    "sha256": "5c2f16d51d79713af4d5a0d91f50d5aa130dba6bcf03d4982e5d7e8ff7dcdc7f",
     "structure": "valid",
     "compatibility": "compatible",
     "platform": "macos"
@@ -699,7 +699,7 @@
   {
     "invariant": "producer-model-input-v2",
     "file": "producer-model-input-v2.json",
-    "sha256": "2b03796c8432c95de8e187b70cf5139b1c354b675b9e5e31634b6172403eb1c4",
+    "sha256": "258cf6d00c4e78efa19db1091755a401bf685ae985875167f9b85249cd5a6f5a",
     "structure": "valid",
     "compatibility": "compatible",
     "platform": "windows"

@@ -13,6 +13,8 @@ pub mod chat;
 pub mod chat_cluster;
 #[path = "../../../app/src-tauri/tests/native_chat_cluster.rs"]
 mod cluster_tests;
+#[path = "../../../app/src-tauri/src/conversation_history.rs"]
+pub mod conversation_history;
 #[path = "../../../app/src-tauri/src/copilot_preflight.rs"]
 pub mod copilot_preflight;
 #[cfg(debug_assertions)]

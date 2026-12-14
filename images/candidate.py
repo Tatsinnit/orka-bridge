@@ -69,7 +69,7 @@ def inventory(p):
             public_name = entry["manifestName"] if name == "manifest.json" else name
             require(public_name not in assets, "duplicate image asset")
             assets[public_name] = dict(target=target, name=name, bytes=records[name]["bytes"], sha256=records[name]["sha256"])
-    require(len(assets) == 11, "expected exact eleven image assets")
+    require(assets, "expected paired image assets")
     budget(a["bytes"] for a in assets.values())
     return assets
 

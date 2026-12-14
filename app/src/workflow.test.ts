@@ -47,7 +47,7 @@ describe('App workflow cache ownership', () => {
     ]);
   });
 
-  test('extends only the demonstrated cold release and bundle budgets', () => {
+  test('extends only the demonstrated release, model fixture and bundle budgets', () => {
     expect(workflow.jobs.native['timeout-minutes']).toBe('${{ matrix.timeout || 30 }}');
     const rows = workflow.jobs.native.strategy?.matrix?.include ?? [];
     const overrides = rows.filter(row => row.timeout !== undefined);
@@ -62,6 +62,20 @@ describe('App workflow cache ownership', () => {
         os: 'windows-2022',
         artifact: 'windows-x64',
         suite: 'bundle',
+        timeout: 45,
+      }),
+      expect.objectContaining({
+        os: 'macos-15',
+        artifact: 'macos-arm64-model-fixtures-light',
+        suite: 'model-fixtures',
+        theme: 'light',
+        timeout: 45,
+      }),
+      expect.objectContaining({
+        os: 'macos-15',
+        artifact: 'macos-arm64-model-fixtures-dark',
+        suite: 'model-fixtures',
+        theme: 'dark',
         timeout: 45,
       }),
       expect.objectContaining({

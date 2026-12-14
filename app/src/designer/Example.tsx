@@ -9,6 +9,7 @@ import { Details } from '../components/DesignSystem';
 import { DesignerTests } from '../components/DesignerTests';
 import { isTestDraft, testDefinitions } from './test-definitions';
 import TryTask from './TryTask';
+import { historyPlace } from '../components/ConversationHistory';
 import { readWorkspaceCatalog, type WorkspaceCatalogReply } from '../catalog';
 import AgentParts from './AgentParts';
 import FileEditor from './FileEditor';
@@ -371,7 +372,7 @@ export default function Example({ sampleRevision = 0, actionRequest, onActionHan
       </div>
       <section className="designer-try" hidden={view !== 'Try'} aria-labelledby={`try-title-${boundDocument}`}>
         <div className="file-toolbar"><h2 className="section-label" id={`try-title-${boundDocument}`}>Try a task</h2></div>
-        <TryTask key={boundDocument} documentId={boundDocument} agentName={savedName ?? pair.name ?? 'your agent'} model={readForm(draft).model ?? currentCatalog?.reply?.defaultModel ?? undefined} modelProblem={modelProblem} blocked={chatBlocked} place={chatPlace} active={active && !creating && view === 'Try'} />
+        <TryTask key={boundDocument} documentId={boundDocument} agentName={savedName ?? pair.name ?? 'your agent'} model={readForm(draft).model ?? currentCatalog?.reply?.defaultModel ?? undefined} modelProblem={modelProblem} blocked={chatBlocked} place={chatPlace} archivePlace={historyPlace(place)} active={active && !creating && view === 'Try'} />
       </section>
       <div className="designer-side" hidden={view === 'Try'}>
       {/* While a Send runs or has a result, Team cluster leads and This computer folds to its head line. Keys keep

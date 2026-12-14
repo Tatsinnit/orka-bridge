@@ -9,7 +9,7 @@ pub const IMAGE_AVAILABLE: bool = cfg!(any(
 pub const IMAGE_BYTES: Option<u64> = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
     Some(17179869184)
 } else if cfg!(all(windows, target_arch = "x86_64")) {
-    Some(3765960704)
+    Some(1802436608)
 } else {
     None
 };
@@ -282,9 +282,15 @@ mod first_run_tests {
     #[test]
     fn another_pinned_manifest_has_no_figures_until_it_is_measured() {
         use crate::runtime::image_types::ImageTarget;
+        for measured in [
+            include_bytes!("../../../images/predecessors/v0.1.2/macos-arm64.json").as_slice(),
+            include_bytes!("../../../images/predecessors/v0.1.2/windows-amd64.json").as_slice(),
+        ] {
+            assert!(super::measured(measured).is_some());
+        }
         for target in [ImageTarget::MacosArm64, ImageTarget::WindowsAmd64] {
             let pinned = super::pinned_manifest(target);
-            assert!(super::measured(pinned).is_some());
+            assert!(super::measured(pinned).is_none());
             let mut repinned = pinned.to_vec();
             repinned.push(b'\n');
             assert_eq!(super::measured(&repinned), None);

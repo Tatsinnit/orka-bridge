@@ -1,23 +1,71 @@
 {
   "schemaVersion": "bridge-release-set/v1",
   "imageRelease": {
-    "tag": "bridge-images-preview-43e73491-r2",
-    "title": "Bridge VM images — preview-43e73491-r2",
-    "sourceCommit": "43e7349115b4c7e9b1865a4d5f0989a02726724c"
+    "tag": "bridge-images-preview-3ba375ba",
+    "title": "Bridge VM images — preview-3ba375ba",
+    "sourceCommit": "3ba375ba4c4154edb7a60c3effc6e45772f4753a"
   },
   "images": {
     "macos-arm64": {
       "profile": "preview-macos-arm64",
       "manifestName": "manifest-macos-arm64.json",
-      "manifestSha256": "f8c2d2b1423aa63b9f9b626eb428c944e5283277303872e47df655ee6064709e"
+      "manifestSha256": "449fb36aed07e1db527ead8fb635c0d2f057d937de077ada26aea599062d1359"
     },
     "windows-amd64": {
       "profile": "preview-windows-amd64",
       "manifestName": "manifest-windows-amd64.json",
-      "manifestSha256": "be18ce4298a22b28bec2de5776288726bc5bd020c2dc9a62c360fc256a9718e9"
+      "manifestSha256": "68fd262bd28a8005441cf36ed4400cca904cc07e88ff9de0b2b29765d890bf90"
     }
   },
   "appCandidates": {
+    "v0.1.6": {
+      "runId": 48083091687,
+      "workflowId": 406543958,
+      "runAttempt": 1,
+      "buildCommit": "b5f536f615b868f605f526a7531229fdbb3eee8b",
+      "artifacts": {
+        "bridge-windows-candidate": {
+          "id": 16179881241,
+          "sha256": "7ce2f0c3d47eb22dc77ab6992eca1197b932829bb2edadf02b771006cff98e8c",
+          "files": {
+            "bridge-windows-runtime-source.zip": {
+              "bytes": 930666861,
+              "sha256": "1f1d8d6409a744a80bb726c243f864701298f4f94af01bee4487a4df023fdfcb"
+            },
+            "bridge-windows-x64.zip": {
+              "bytes": 60663169,
+              "sha256": "cff8660ebf654108b36bd3201dd213266c68b4921b798523e5df94d236c3bd30"
+            },
+            "windows-after.json": {
+              "bytes": 191,
+              "sha256": "ad494da039aa0c2f197fbc70f8203850add21d59200baeab343cf279e2948729"
+            },
+            "windows-before.json": {
+              "bytes": 102,
+              "sha256": "21eec1d740e39f68a5105db29c6c02e1c453ebb7899d788c028a51a8e9b09b47"
+            }
+          }
+        },
+        "bridge-macos-candidate": {
+          "id": 16178773237,
+          "sha256": "d58cd892aadd7fd71b19e9e364e3a220b2c4798ae0282e2243b0a1097aac5e77",
+          "files": {
+            "bridge-macos-arm64.tar.gz": {
+              "bytes": 13969514,
+              "sha256": "8c867002c443d66fbde257929b78222546f1848369ffd24acf243cfe53cd18bb"
+            },
+            "macos-before.json": {
+              "bytes": 99,
+              "sha256": "7d08e8b1d51198a45dea3f25f40909deb9de8996c08ef05fac2424a7f0ed83d2"
+            },
+            "macos-after.json": {
+              "bytes": 142,
+              "sha256": "d14e592667780ce3f4243c2796ca42690a415c5912a45446f74f4baa9b17bf33"
+            }
+          }
+        }
+      }
+    },
     "v0.1.5": {
       "runId": 47534490946,
       "workflowId": 406543958,

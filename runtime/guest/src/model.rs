@@ -205,12 +205,18 @@ impl<R: Runner> ModelLifecycle<R> {
                     && self.attempted.is_none()
                     && !credential.installed
                     && credential.generation.is_none();
-                if !pristine
-                    || self
-                        .retained
-                        .as_ref()
-                        .is_some_and(|(known, _)| known != connection)
+                if !pristine {
+                    return Some(ResultBody::Error {
+                        code: ErrorCode::Unavailable,
+                    });
+                }
+                if self
+                    .retained
+                    .as_ref()
+                    .is_some_and(|(known, _)| known != connection)
                 {
+                    // A status read after this refusal must not report another identity's result.
+                    self.diagnostic = None;
                     return Some(ResultBody::Error {
                         code: ErrorCode::Unavailable,
                     });
@@ -221,6 +227,7 @@ impl<R: Runner> ModelLifecycle<R> {
                         connection: connection.clone(),
                     });
                     let done = result.success && result.connection.as_ref() == Some(connection);
+                    self.diagnostic = result.diagnostic;
                     self.retained = Some((connection.clone(), done));
                     if !done {
                         return Some(ResultBody::Error {
@@ -772,12 +779,23 @@ mod tests {
     }
     #[test]
     fn failed_retained_cleanup_is_not_acknowledged_and_can_only_retry_same_identity() {
+        let command = ModelCommand::Disconnect {
+            connection: connection(),
+        };
+        // Pinned kmx reports execution_unknown at gateway when process closure fails.
+        let stopped = READY.replace(
+            "cluster.orka.model.connect",
+            "cluster.orka.model.disconnect",
+        );
+        let failed = stopped
+            .replace(
+                r#""outcome":"complete""#,
+                r#""outcome":"failed","error":{"code":"execution_unknown","stage":"gateway"}"#,
+            )
+            .replace(r#""exitCode":0"#, r#""exitCode":1"#)
+            .replace("model_ready", "unknown");
         let mut m = lifecycle(vec![
-            Outcome {
-                connection: Some(connection()),
-                success: false,
-                diagnostic: None,
-            },
+            parse_reply(&command, 1, failed.as_bytes()),
             Outcome {
                 connection: Some(connection()),
                 success: true,
@@ -791,10 +809,27 @@ mod tests {
             })
         );
         assert!(!m.allows_credential_mutation());
+        let Some(ResultBody::ModelState(status)) =
+            m.handle(pristine(), &RequestBody::ModelStatus {})
+        else {
+            panic!("expected model status");
+        };
+        let diagnostic = status.diagnostic.expect("retained disconnect failure");
+        assert_eq!(diagnostic.stage, Some(ModelStage::Gateway));
+        assert_eq!(
+            diagnostic.error_code,
+            Some(ModelErrorCode::ExecutionUnknown)
+        );
         assert_eq!(
             m.handle(pristine(), &retained_request()),
             Some(ResultBody::Ready {})
         );
+        let Some(ResultBody::ModelState(status)) =
+            m.handle(pristine(), &RequestBody::ModelStatus {})
+        else {
+            panic!("expected model status");
+        };
+        assert_eq!(status.diagnostic, None);
         assert!(m.allows_credential_mutation());
         assert_eq!(m.runner.calls.len(), 2);
     }

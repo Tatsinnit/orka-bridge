@@ -47,7 +47,7 @@ test('About tasks here says, folded, what is kept, that each task starts fresh, 
   expect(about.open).toBe(false);
   expect(about.closest('.try-task')).toBe(screen.getByRole('region', { name: 'Try a task on this computer' }));
   expect([...about.querySelectorAll('p')].map(p => p.textContent)).toEqual([
-    'Earlier tasks are kept only while Bridge is open.',
+    'Task results here are live. Saved messages and answers are in Try a task history.',
     'Each task starts fresh and doesn’t remember earlier ones.',
     'Stop asks the task to stop. A tool that already started may finish, and what it did isn’t undone.',
     'If a task can’t be stopped, restart the workspace.',

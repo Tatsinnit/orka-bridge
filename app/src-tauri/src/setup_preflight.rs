@@ -122,10 +122,13 @@ pub(crate) fn observe_native() -> Option<Preflight> {
         read::<u64>(c"hw.memsize"),
     ))
 }
-#[cfg(not(any(
-    all(windows, target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64")
-)))]
+#[cfg(all(
+    any(test, debug_assertions),
+    not(any(
+        all(windows, target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))
+))]
 pub(crate) fn observe_native() -> Option<Preflight> {
     None
 }

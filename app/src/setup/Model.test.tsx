@@ -100,9 +100,13 @@ test.each([
   expect(copy.mock.calls[0][0]).toBe('Bridge AI connection\nOperation: Connecting AI\nCategory: modelReconnect' + (expected ? `\n${expected}` : ''));
   expect(copy.mock.calls[0][0]).not.toContain('synthetic-private-token');
 });
-test('failed removal retries cleanup rather than Connect and copies its own operation', async () => {
+test.each([
+  [{ kind: 'modelStore', native: { call: 'CredDeleteW', code: 5 } }, 'Category: modelStore\nOS code: 5'],
+  [{ kind: 'modelUnavailable', cleanup: ['disconnectModel', 'refused'], cleanupResult: { classification: 'exit', stage: 'gateway', errorCode: 'execution_unknown', stderr: 'SECRET' } }, 'Category: modelUnavailable\nCleanup operation: disconnectModel\nCleanup class: refused\nGuest result: exit\nGuest stage: gateway\nGuest error: execution_unknown'],
+  [{ kind: 'modelUnavailable', cleanup: ['clearCredential', 'timeout'], cleanupResult: { classification: 'SECRET', stage: 'SECRET' } }, 'Category: modelUnavailable\nCleanup operation: clearCredential\nCleanup class: timeout'],
+])('failed removal retries cleanup rather than Connect and copies its own operation (%j)', async (failure, detail) => {
   const user = userEvent.setup(); const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
-  invoke.mockRejectedValue({ kind: 'modelStore', native: { call: 'CredDeleteW', code: 5 }, message: 'SECRET' });
+  invoke.mockRejectedValue({ ...failure, message: 'SECRET' });
   invoke.mockResolvedValueOnce({ ready: true });
   render(<Model enabled />);
   await user.click(screen.getByRole('button', { name: 'Connect the AI' }));
@@ -118,7 +122,8 @@ test('failed removal retries cleanup rather than Connect and copies its own oper
   expect(mainRetry().className).toContain('button button-primary');
   expect(mainRetry().parentElement?.querySelector('button')?.textContent).toBe('Retry removal');
   await user.click(screen.getByRole('button', { name: 'Copy details for help' }));
-  expect(copy.mock.calls[0][0]).toBe('Bridge AI connection\nOperation: Removing sign-in\nCategory: modelStore\nOS code: 5');
+  expect(copy.mock.calls[0][0]).toBe(`Bridge AI connection\nOperation: Removing sign-in\n${detail}`);
+  expect(copy.mock.calls[0][0]).not.toContain('SECRET');
   invoke.mockResolvedValue({ ready: false });
   await user.click(mainRetry());
   await screen.findByText('Saved sign-in removed.');

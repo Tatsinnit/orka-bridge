@@ -39,6 +39,7 @@ impl ChatFixture {
                 kept_on_cluster: false,
                 read_only: false,
                 attempts: 0,
+                history_save_failed: false,
             },
             started: None,
             fresh: true,

@@ -106,7 +106,7 @@ function recoveryInfo(value: unknown): ModelRecovery | undefined {
   if (r.resetStage !== undefined && r.resetStage !== 'credentialRemovalUnconfirmed' && r.resetStage !== 'recordRemovalUnconfirmed') return;
   return { installation: r.installation, savedInstallation: r.savedInstallation, credentialSlot: r.credentialSlot, ...(r.resetStage ? { resetStage: r.resetStage } : {}) };
 }
-const cleanupOperations = ['modelStatus', 'modelStatusPreconditions', 'disconnectRetainedModel', 'connectionUnknown'] as const;
+const cleanupOperations = ['modelStatus', 'modelStatusPreconditions', 'disconnectRetainedModel', 'connectionUnknown', 'disconnectModel', 'clearCredential'] as const;
 const cleanupClasses = ['timeout', 'unsupported', 'protocol', 'connection', 'permission', 'refused', 'busy', 'io'] as const;
 type CleanupDiagnostic = [typeof cleanupOperations[number], typeof cleanupClasses[number]];
 function cleanupInfo(value: unknown): CleanupDiagnostic | undefined {
@@ -115,8 +115,20 @@ function cleanupInfo(value: unknown): CleanupDiagnostic | undefined {
   const classification = cleanupClasses.find(item => item === value[1]);
   return operation && classification ? [operation, classification] : undefined;
 }
+function cleanupResultLines(value: unknown): string[] {
+  if (!value || typeof value !== 'object') return [];
+  const { classification, stage, errorCode } = value as Record<string, unknown>;
+  const result = ['process', 'timeout', 'outputLimit', 'invalidReply', 'exit'].find(item => item === classification);
+  if (!result) return [];
+  const step = ['preflight', 'gateway', 'provider', 'model', 'finalize', 'other'].find(item => item === stage);
+  const code = ['invalid_arguments', 'configuration_invalid', 'unsupported', 'confirmation_required',
+    'credential_unavailable', 'credential_rejected', 'provider_unreachable', 'model_unavailable',
+    'permission_denied', 'dependency_unavailable', 'execution_unknown', 'cancelled', 'deadline_exceeded',
+    'output_failed', 'operation_failed'].find(item => item === errorCode);
+  return [`Guest result: ${result}`, ...(step ? [`Guest stage: ${step}`] : []), ...(code ? [`Guest error: ${code}`] : [])];
+}
 // `account`, `wanted` and `catalog` come only with Copilot preflight outcomes and the model choice.
-export type ModelFailure = { message: string; category: keyof typeof errors | 'unknown'; codes: number[]; vendor?: KeyVendor; recovery?: ModelRecovery; cleanup?: CleanupDiagnostic; account?: string; wanted?: string; catalog?: CopilotCatalog };
+export type ModelFailure = { message: string; category: keyof typeof errors | 'unknown'; codes: number[]; vendor?: KeyVendor; recovery?: ModelRecovery; cleanup?: CleanupDiagnostic; cleanupDetails?: string[]; account?: string; wanted?: string; catalog?: CopilotCatalog };
 export type ModelResult = { ok: true; connection?: ModelConnection } | ({ ok: false } & ModelFailure);
 export const connectModel = (vendor?: KeyVendor, model?: string) => call('setup_connect_model', true, 'The AI connection could not be completed.', vendor ? { vendor } : model ? { model } : undefined);
 // Host-only: the GitHub CLI sign-in and the account's models, while the workspace is still on its way.
@@ -170,10 +182,11 @@ function failure(error: unknown, fallback: string): { ok: false } & ModelFailure
       const vendor = 'vendor' in error && (error.vendor === 'openai' || error.vendor === 'anthropic') ? error.vendor : undefined;
       const recovery = 'recovery' in error ? recoveryInfo(error.recovery) : undefined;
       const cleanup = 'cleanup' in error ? cleanupInfo(error.cleanup) : undefined;
+      const cleanupDetails = cleanup && 'cleanupResult' in error ? cleanupResultLines(error.cleanupResult) : [];
       const account = 'account' in error && typeof error.account === 'string' && githubLogin.test(error.account) ? error.account : undefined;
       const wanted = 'wanted' in error && isModelId(error.wanted) ? error.wanted : undefined;
       const catalog = 'models' in error ? catalogInfo(error as Record<string, unknown>, ['kind', 'message', 'account', 'wanted', 'models', 'preselected', 'vendor']) : undefined;
-      const context: Pick<ModelFailure, 'vendor' | 'recovery' | 'cleanup' | 'account' | 'wanted' | 'catalog'> = { ...(vendor ? { vendor } : {}), ...(recovery ? { recovery } : {}), ...(cleanup ? { cleanup } : {}), ...(account ? { account } : {}), ...(wanted ? { wanted } : {}), ...(catalog ? { catalog } : {}) };
+      const context: Pick<ModelFailure, 'vendor' | 'recovery' | 'cleanup' | 'cleanupDetails' | 'account' | 'wanted' | 'catalog'> = { ...(vendor ? { vendor } : {}), ...(recovery ? { recovery } : {}), ...(cleanup ? { cleanup } : {}), ...(cleanupDetails.length ? { cleanupDetails } : {}), ...(account ? { account } : {}), ...(wanted ? { wanted } : {}), ...(catalog ? { catalog } : {}) };
       if (category === 'modelStore' && 'native' in error) {
         const detail = error.native;
         if (typeof detail === 'object' && detail !== null && 'call' in detail && 'code' in detail

@@ -204,9 +204,9 @@ After merge, an authorized operator runs these commands in order, not together:
 
 ```sh
 gh workflow run images.yml -R orka-agents/orka-bridge --ref main -f stage=images
-# Inspect the successful image-only draft, receipts and exact eleven assets.
+# Inspect the successful image-only draft, receipts and exact manifest-listed assets.
 # Only an authorized publisher, after a separate publication decision:
-gh release edit bridge-images-preview-43e73491-r2 -R orka-agents/orka-bridge --draft=false --prerelease --latest=false
+gh release edit bridge-images-preview-3ba375ba -R orka-agents/orka-bridge --draft=false --prerelease --latest=false
 TAG=v0.2.0-rc.1 # Example only; must match tauri.conf.json and be unused.
 gh workflow run images.yml -R orka-agents/orka-bridge --ref main -f stage=build-candidate -f candidate_tag="$TAG"
 gh run list -R orka-agents/orka-bridge --workflow images.yml --event workflow_dispatch --branch main --json databaseId,headSha,status,conclusion
@@ -307,7 +307,7 @@ and generates the same four evidence files. Exactly eight JSON files are retaine
 under the new output's `evidence/` directory, never uploaded as release assets:
 `windows-before.json`, `windows-after.json`, `macos-before.json`, `macos-after.json`,
 `manifest-macos-arm64.json`, `manifest-windows-amd64.json`, `image-pins.json`
-(stable URLs and the exact eleven-image-asset inventory), and `size-space.json`
+(stable URLs and the exact manifest-listed image-asset inventory), and `size-space.json`
 (the unchanged nine pre-generated file sizes and four boundary observations).
 
 The app-draft run uploads only those eight explicit paths as `bridge-app-evidence`

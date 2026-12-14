@@ -597,7 +597,10 @@ fn identityless_key_failure_is_uncertain_and_retries_only_the_installed_attempt(
 
 #[test]
 fn cleanup_completion_requires_all_acknowledged_evidence() {
-    let conn = connection();
+    let conn = ModelConnection {
+        selection: key_selection(ModelVendor::Openai),
+        ..connection()
+    };
     let cleared = ModelState {
         retained_cleanup: true,
         phase: ModelPhase::Idle,
@@ -606,14 +609,15 @@ fn cleanup_completion_requires_all_acknowledged_evidence() {
         diagnostic: None,
     };
     assert!(cleanup_acknowledged(&cleared, &conn));
-    for variant in 0..5 {
+    for variant in 0..6 {
         let mut uncertain = cleared.clone();
         match variant {
             0 => uncertain.phase = ModelPhase::Unknown,
             1 => uncertain.connection = Some(conn.clone()),
             2 => uncertain.credential.installed = true,
             3 => uncertain.credential.generation = Some(conn.generation),
-            _ => uncertain.credential.generation = None,
+            4 => uncertain.credential.generation = None,
+            _ => uncertain.credential.profile = CREDENTIAL_PROFILE,
         }
         assert!(
             !cleanup_acknowledged(&uncertain, &conn),

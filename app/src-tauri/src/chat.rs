@@ -1,7 +1,8 @@
-//! Native, memory-only conversations. No renderer paths, specs or transport authority.
+//! Native live conversations, with an optional host archive of settled text.
 use crate::{
     agent_folder::{AgentFolder, DocumentId},
     chat_cluster::{ChatPermission, ClusterChannel, ClusterWire, Refusal},
+    conversation_history::{ConversationHistory, Origin, SavedTurn},
     engine::run::{ParsedAgent, ResourceId},
     local_vm::{LocalVm, LocalVmStatus},
     runtime::types::RuntimeError,
@@ -93,6 +94,9 @@ pub struct ChatTurn {
     /// Sent only when true, so replies without it keep their exact shape.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub finished_before_stop: bool,
+    /// The host archive did not confirm saving this settled turn.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub history_save_failed: bool,
 }
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ChatVersion {
@@ -118,6 +122,9 @@ pub struct ChatSnapshot {
     /// reply was lost sees it move and knows that send was answered, even when it ended before
     /// any turn appeared and before a status read caught it working.
     pub attempts: u64,
+    /// At least one settled turn could not be confirmed saved in the host archive.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub history_save_failed: bool,
 }
 struct Entry {
     view: ChatSnapshot,
@@ -144,6 +151,7 @@ impl Entry {
                 kept_on_cluster: false,
                 read_only: false,
                 attempts: 0,
+                history_save_failed: false,
             },
             context: None,
             lease: None,
@@ -282,6 +290,7 @@ impl Planned {
 struct Context {
     source: Vec<u8>,
     binding: Binding,
+    archive_group: Uuid,
     agent: Planned,
     task: Planned,
     session: String,
@@ -342,15 +351,23 @@ pub struct ChatOwner(
     /// Places whose conversation the cap dropped while its cleanup left resources: said when
     /// that conversation is next shown.
     Mutex<HashSet<Key>>,
+    Option<Arc<ConversationHistory>>,
 );
 impl ChatOwner {
     pub fn new(runtime: tokio::runtime::Handle) -> Arc<Self> {
+        Self::with_history(runtime, None)
+    }
+    pub fn with_history(
+        runtime: tokio::runtime::Handle,
+        history: Option<Arc<ConversationHistory>>,
+    ) -> Arc<Self> {
         Arc::new(Self(
             Mutex::default(),
             runtime,
             AtomicU64::new(0),
             AtomicU64::new(0),
             Mutex::default(),
+            history,
         ))
     }
     /// The model this place's conversation last thought with, and whether on a cluster.
@@ -747,6 +764,7 @@ impl ChatOwner {
             finished: false,
             safe: send.is_some(),
             preflight: send.is_some(),
+            settled: None,
         };
         let started_at = unix_millis();
         self.1.spawn(async move {
@@ -770,6 +788,17 @@ impl ChatOwner {
             }
             if let Some(wire) = worker.wire.take() {
                 wire.close().await;
+            }
+            let mut history_save_failed = false;
+            if let (Ok(()), Some((origin, group, turn)), Some(history)) =
+                (&result, worker.settled.take(), owner.5.clone())
+            {
+                let document = id.0;
+                history_save_failed = !tokio::task::spawn_blocking(move || {
+                    history.save(document, origin, group, turn)
+                })
+                .await
+                .is_ok_and(|result| result.is_ok());
             }
             let mut entries = owner.0.lock().unwrap();
             // Retirement can remove and recreate the same document while this
@@ -845,6 +874,12 @@ impl ChatOwner {
             } else {
                 Some(worker.lease)
             };
+            if history_save_failed {
+                e.view.history_save_failed = true;
+                if let Some(turn) = e.newest_turn() {
+                    turn.history_save_failed = true;
+                }
+            }
             e.finish(worker.safe, result.is_ok() || refused);
             if e.forgotten {
                 let context = e.context.take();
@@ -873,6 +908,7 @@ struct Worker {
     finished: bool,
     safe: bool,
     preflight: bool,
+    settled: Option<(Origin, Uuid, SavedTurn)>,
 }
 impl Worker {
     fn state(&self, state: ChatState) {
@@ -1169,18 +1205,21 @@ impl Worker {
             // Preflight rejection must leave the preceding conversation usable.
             self.preflight = false;
             let mut earlier = Vec::new();
+            let mut archive_group = Uuid::new_v4();
             if fresh {
                 // A replaced cluster conversation's resources are deleted when the role allows.
                 if let Some(previous) = self.context.take() {
                     self.owner.clean_up(self.id.clone(), previous);
                 }
             } else if let Some(previous) = self.context.take() {
+                archive_group = previous.archive_group;
                 earlier = previous.earlier;
                 earlier.extend(previous.task.receipt);
             }
             self.context = Some(Context {
                 source,
                 binding,
+                archive_group,
                 agent,
                 task,
                 session,
@@ -1647,6 +1686,25 @@ impl Worker {
         if deleted && !c.stopping {
             return Err(ChatError::ContextUnavailable);
         }
+        // A terminal Task alone is not proof. Only archive after Session release and
+        // transcript agreement, and never at the follow-up check of the previous turn.
+        if !self.preflight && !deleted && user.is_some() && self.owner.5.is_some() {
+            if let Some(finished_at) = turn.finished_at {
+                let origin = match &c.binding {
+                    Binding::Local { installation, .. } => Origin::Local(*installation),
+                    Binding::Cluster { key, .. } => Origin::cluster(key),
+                };
+                self.settled = Some((
+                    origin,
+                    c.archive_group,
+                    SavedTurn {
+                        message: turn.message,
+                        answer: turn.answer.or_else(|| assistant.map(str::to_owned)),
+                        finished_at,
+                    },
+                ));
+            }
+        }
         self.state(ChatState::Ready);
         Ok(true)
     }
@@ -1817,6 +1875,7 @@ mod tests {
             finished: false,
             safe: true,
             preflight: true,
+            settled: None,
         };
         owner
             .0

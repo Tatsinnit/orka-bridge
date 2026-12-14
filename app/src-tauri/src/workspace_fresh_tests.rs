@@ -1131,7 +1131,7 @@ fn the_download_sizes_come_from_the_pinned_release() {
         (
             ImageTarget::WindowsAmd64,
             include_bytes!("../../../images/release/windows-amd64.json").as_slice(),
-            3_765_960_704,
+            1_802_436_608,
         ),
     ] {
         let (download, needed) = download_sizes(manifest).unwrap();

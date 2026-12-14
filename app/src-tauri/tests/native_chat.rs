@@ -1,6 +1,7 @@
 use bridge_engine::{
     agent_folder::DocumentId,
-    chat::{ChatError, ChatOwner, ChatSnapshot, ChatState},
+    chat::{ChatError, ChatOwner, ChatSnapshot, ChatState, Place},
+    conversation_history::{ConversationHistory, Surface},
 };
 use bridge_runtime_protocol::ChatMethod;
 use std::sync::Arc;
@@ -346,16 +347,135 @@ async fn replaced_agent_refuses_continuation_without_new_task() {
 async fn terminal_task_waits_for_session_release_and_current_transcript_ids() {
     let f = Fixture::new().await;
     f.guest.lock().unwrap().release = false;
-    let chat = owner();
+    let host = tempfile::tempdir().unwrap();
+    let archive = Arc::new(ConversationHistory::new(
+        Some(host.path().into()),
+        Surface::TryTask,
+    ));
+    let chat = ChatOwner::with_history(tokio::runtime::Handle::current(), Some(archive.clone()));
     let id = f.folder.document_id();
     chat.send(f.vm.clone(), f.folder.clone(), "Wait".into())
         .unwrap();
     until(&chat, id, |s| s.state == ChatState::WaitingForSession).await;
     assert!(f.vm.try_authoring().is_none());
     assert!(chat.new_conversation(id).is_err());
+    assert!(archive.saved(id, &Place::ThisComputer).unwrap().is_empty());
     f.guest.lock().unwrap().release = true;
-    ready(&chat, id).await;
+    let settled = ready(&chat, id).await;
     assert!(f.vm.try_authoring().is_some());
+    assert!(!settled.history_save_failed);
+    drop(chat);
+    drop(archive);
+    let reopened = Arc::new(ConversationHistory::new(
+        Some(host.path().into()),
+        Surface::TryTask,
+    ));
+    let chat = ChatOwner::with_history(tokio::runtime::Handle::current(), Some(reopened.clone()));
+    assert!(chat.status(id).versions.is_empty());
+    let saved = serde_json::to_value(reopened.saved(id, &Place::ThisComputer).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!([[{
+            "message": "Wait", "answer": "A real observed answer.", "finishedAt": settled.versions[0].turns[0].finished_at
+        }]])
+    );
+    // No replay, reattach, or reconnect is performed by reading saved history.
+    assert_eq!(f.guest.lock().unwrap().posts("tasks").len(), 1);
+}
+
+#[tokio::test]
+async fn fresh_workspace_keeps_saved_chat_separate_from_its_new_live_thread() {
+    let old = Fixture::new().await;
+    let fresh = Fixture::new().await;
+    let host = tempfile::tempdir().unwrap();
+    let archive = Arc::new(ConversationHistory::new(
+        Some(host.path().into()),
+        Surface::Chat,
+    ));
+    let chat = ChatOwner::with_history(tokio::runtime::Handle::current(), Some(archive.clone()));
+    let id = bridge_engine::navigator::CONVERSATION;
+    for (saved_agents, message) in [
+        ("old", "First"),
+        ("private saved agent summary", "Follow-up"),
+    ] {
+        chat.send_navigator(old.vm.clone(), saved_agents.into(), message.into())
+            .unwrap();
+        ready(&chat, id).await;
+    }
+    chat.retire_for_workspace_replacement();
+    assert!(chat.status(id).versions.is_empty());
+    chat.send_navigator(fresh.vm.clone(), "new".into(), "Fresh workspace".into())
+        .unwrap();
+    let live = ready(&chat, id).await;
+    assert_eq!(live.versions[0].turns.len(), 1);
+    let saved = serde_json::to_value(archive.saved(id, &Place::ThisComputer).unwrap()).unwrap();
+    assert_eq!(saved.as_array().unwrap().len(), 2);
+    assert_eq!(saved[0][0]["message"], "Fresh workspace");
+    assert_eq!(
+        saved[1].as_array().unwrap().len(),
+        2,
+        "no duplicate from preflight checking the old Session"
+    );
+    assert_eq!(saved[1][0]["message"], "First");
+    assert_eq!(saved[1][1]["message"], "Follow-up");
+    let bytes = std::fs::read_to_string(host.path().join("chat-history/turns-v1.json")).unwrap();
+    for not_saved in [
+        "private saved agent summary",
+        "bridge-nav-",
+        "copilot",
+        "callId",
+    ] {
+        assert!(
+            !bytes.contains(not_saved),
+            "history should not contain {not_saved}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn host_archive_failure_does_not_turn_a_settled_result_into_a_send_failure() {
+    let f = Fixture::new().await;
+    let host = tempfile::tempdir().unwrap();
+    let blocked = host.path().join("try-task-history");
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    let archive = Arc::new(ConversationHistory::new(
+        Some(host.path().into()),
+        Surface::TryTask,
+    ));
+    let chat = ChatOwner::with_history(tokio::runtime::Handle::current(), Some(archive.clone()));
+    let id = f.folder.document_id();
+    chat.send(
+        f.vm.clone(),
+        f.folder.clone(),
+        "Keep the live answer".into(),
+    )
+    .unwrap();
+    let settled = ready(&chat, id).await;
+    assert!(settled.history_save_failed);
+    assert_eq!(settled.error, None);
+    assert_eq!(
+        settled.versions[0].turns[0].answer.as_deref(),
+        Some("A real observed answer.")
+    );
+    assert_eq!(f.guest.lock().unwrap().posts("tasks").len(), 1);
+
+    // A later, successfully archived task must neither inherit the warning nor hide it
+    // on the earlier turn when the renderer first reads both at once.
+    std::fs::rename(blocked, host.path().join("unrelated-file")).unwrap();
+    chat.new_conversation(id).unwrap();
+    chat.send(f.vm.clone(), f.folder.clone(), "A later task".into())
+        .unwrap();
+    let settled = ready(&chat, id).await;
+    let turns: Vec<_> = settled.versions.iter().flat_map(|v| &v.turns).collect();
+    assert_eq!(turns.len(), 2);
+    assert!(settled.history_save_failed);
+    assert_eq!(
+        serde_json::to_value(turns[0]).unwrap()["historySaveFailed"],
+        true
+    );
+    assert!(!turns[1].history_save_failed);
+    let saved = serde_json::to_value(archive.saved(id, &Place::ThisComputer).unwrap()).unwrap();
+    assert_eq!(saved[0][0]["message"], "A later task");
 }
 
 // Stop retains observed evidence, and continuation requires both deletion and release.

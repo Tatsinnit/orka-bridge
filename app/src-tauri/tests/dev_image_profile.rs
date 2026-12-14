@@ -29,17 +29,17 @@ fn actual_app_binary_contains_the_local_image_selector_only_in_debug() {
     ))]
     for hash in if cfg!(windows) {
         [
-            "9d25627b1b5e6bd7952f18f18e8850f531794c8474e7f76aff29affd9a0d8e20",
-            "226cfa6e3f7ffc3cde467a3c8e9498aeb1db2aeac68e60c3f27e8f086528850c",
+            "33b5308f425ea6f6c80396e928b1746789db5455460b9e327f01af92e1078634",
+            "1959de8baae97c67c6a8cf6e2b25a1a024b00575a501816c07e264bc0db395e1",
             "4a44487bb3cfdc2be1d7697b8c71c97733d6ab2db62e6e6e8f1c6af9431ffd2e",
-            "2a05265fb7e7407e389fc7518ded27f876545cd50d2e14d994b2c9e9cf3fd414",
+            "0a58477cda941a0e2336084344a61074bc359aa62a9b3d0f602b32286d11b59c",
         ]
     } else {
         [
-            "2aec683295a0358a9a5b41b45e45db4ef2776ed9526d75bc7bc0d9d1b7c00c13",
-            "3d4379c1002febfb31b081b92805ffd542eca3ae5e9b65f007e20f1d8656b160",
+            "2f01709baa76c4d008fba0afe67713c8a3fe36f28d339d2de0d05b66de9ccf0b",
+            "61bab0bcf4b2b350fd4031ce90f46f7000c799dc6bb98891e498c9fa1a99dde8",
             "27f833e233753a0a601f3a6792dcd73e2f2c7c8bd30e00b837315c71c5996dcb",
-            "375394b72b6aeea1e6cc70e00cfba99d6269d0936ece451657449da1899dad93",
+            "257403b73004fa1105eacf8e4b08826f69550c863158eaac884063593dfab73a",
         ]
     } {
         let raw: Vec<u8> = (0..64)

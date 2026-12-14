@@ -1,6 +1,8 @@
 //! Revocable, single-descriptor guest capability. Wrappers never retain an FD.
+#[cfg(any(test, target_os = "macos"))]
+use std::io::{Read, Write};
 use std::{
-    io::{self, Read, Write},
+    io,
     net::Shutdown,
     os::unix::net::UnixStream,
     sync::{Arc, Condvar, Mutex},
@@ -29,10 +31,12 @@ struct CloseSignal {
     grace: Duration,
     origin: Option<Arc<Mutex<Option<Instant>>>>,
 }
+#[cfg(any(test, target_os = "macos"))]
 struct Scoped {
     slot: GuestSlot,
     socket: Option<Arc<UnixStream>>,
 }
+#[cfg(any(test, target_os = "macos"))]
 impl Drop for Scoped {
     fn drop(&mut self) {
         // Drop the scoped FD reference BEFORE notifying the final-close observer.
@@ -57,12 +61,14 @@ impl GuestSlot {
             }),
         }
     }
+    #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn channel(&self) -> Channel {
         Channel {
             slot: self.clone(),
             deadline: None,
         }
     }
+    #[cfg(any(test, target_os = "macos"))]
     fn acquire(&self) -> io::Result<Scoped> {
         let mut state = self.inner.state.lock().unwrap();
         if state.sealed {
@@ -137,10 +143,12 @@ impl GuestSlot {
         Ok(())
     }
 }
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) struct Channel {
     slot: GuestSlot,
     pub(crate) deadline: Option<Instant>,
 }
+#[cfg(any(test, target_os = "macos"))]
 impl Channel {
     fn budget(&self, seconds: u64) -> io::Result<Duration> {
         let budget = Duration::from_secs(seconds);
@@ -197,11 +205,13 @@ impl Channel {
         }
     }
 }
+#[cfg(any(test, target_os = "macos"))]
 impl Read for Channel {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.io(false, |mut s| s.read(bytes))
     }
 }
+#[cfg(any(test, target_os = "macos"))]
 impl Write for Channel {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.io(true, |mut s| s.write(bytes))
