@@ -66,6 +66,12 @@ describe('App workflow cache ownership', () => {
       }),
       expect.objectContaining({
         os: 'macos-15',
+        artifact: 'macos-arm64-release-checks',
+        suite: 'release-checks',
+        timeout: 45,
+      }),
+      expect.objectContaining({
+        os: 'macos-15',
         artifact: 'macos-arm64-model-fixtures-light',
         suite: 'model-fixtures',
         theme: 'light',

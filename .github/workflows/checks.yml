@@ -74,6 +74,7 @@ jobs:
           - os: macos-15
             artifact: macos-arm64-release-checks
             suite: release-checks
+            timeout: 45
             rust-cache: app-macos-15-release-rust-1.98.1
           # Lifecycle setup must not consume the longer model walk's budget.
           - os: macos-15
