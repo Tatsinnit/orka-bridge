@@ -391,6 +391,10 @@ fn upgrade_status(key: &str) -> serde_json::Value {
 }
 
 // Restore fixture-only presentation intent after old-page callbacks have gone away.
+// A reload cancels an in-flight IPC fetch and Tauri resends it by postMessage, so a
+// refresh still in flight at the next scene's reload would run as that scene's refresh.
+// The renderer therefore reloads for a new scene only after it has received the whole
+// reply to every refresh it sent.
 #[cfg(all(target_os = "macos", feature = "custom-protocol"))]
 const UPGRADE_INITIALIZE: &str = r#"
 const upgradeIntent = sessionStorage.getItem('bridge.fixture.upgradeIntent');
@@ -398,6 +402,33 @@ if (upgradeIntent === 'pending' || upgradeIntent === 'attempted') {
     localStorage.setItem('bridge.firstTest.v1', upgradeIntent);
     sessionStorage.removeItem('bridge.fixture.upgradeIntent');
 }
+const upgradeRefreshes = new Set();
+const upgradeFetch = window.fetch;
+window.fetch = function (input, init) {
+    const reply = upgradeFetch.call(window, input, init);
+    let refresh = false;
+    try {
+        const url = String(typeof input === 'string' ? input : input && input.url);
+        refresh = url.endsWith('/workspace_upgrade_status') && typeof init?.body === 'string' && JSON.parse(init.body)?.refresh === true;
+    } catch {}
+    if (refresh) {
+        const received = reply.then(response => response.clone().arrayBuffer()).then(() => {}, () => {});
+        upgradeRefreshes.add(received);
+        received.then(() => upgradeRefreshes.delete(received));
+    }
+    return reply;
+};
+window.__bridgeFixtureSceneReload = intent => {
+    const reloadWhenReceived = () => {
+        if (upgradeRefreshes.size) { Promise.all(upgradeRefreshes).then(reloadWhenReceived); return; }
+        setTimeout(() => {
+            if (upgradeRefreshes.size) { reloadWhenReceived(); return; }
+            sessionStorage.setItem('bridge.fixture.upgradeIntent', intent);
+            location.reload();
+        }, 0);
+    };
+    reloadWhenReceived();
+};
 "#;
 
 #[cfg(all(target_os = "macos", feature = "custom-protocol"))]
@@ -727,7 +758,7 @@ fn main() {
                                 connected.store(false, std::sync::atomic::Ordering::SeqCst);
                                 let intent = if manage { "attempted" } else { "pending" };
                                 invoke.message.webview()
-                                    .eval(format!("sessionStorage.setItem('bridge.fixture.upgradeIntent', '{intent}'); location.reload();"))
+                                    .eval(format!("window.__bridgeFixtureSceneReload('{intent}');"))
                                     .expect("fixture upgrade renderer reload");
                             }
                         }

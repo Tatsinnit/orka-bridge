@@ -372,6 +372,46 @@ assert.ok(savedConnectionCopy, 'read actual saved-connection copy from the rende
 assert.ok(mac.includes(`waitForNativeText(["${savedConnectionCopy}"])`), 'eligible-credential must wait for actual saved-connection copy');
 assert.ok(mac.includes(`!nativeTextExists("${savedConnectionCopy}")`), 'eligible-absent must reject saved-connection copy');
 assert.ok(fixtureSource.includes('match upgrade_refresh_bytes(key, refresh, &mut ack.1)'), 'Mac IPC must use the executable producer');
+// A new scene's reload must wait until the renderer has received every refresh reply,
+// or Tauri resends the cancelled refresh into that scene. Run the real init script.
+assert.ok(fixtureSource.includes(`.eval(format!("window.__bridgeFixtureSceneReload('{intent}');"))`), 'scene reload must go through the renderer receipt gate');
+assert.ok(!fixtureSource.includes("location.reload();\"))\n                                    .expect(\"fixture upgrade renderer reload\")"), 'scene reload must not bypass the gate');
+const upgradeInitialize = fixtureSource.match(/const UPGRADE_INITIALIZE: &str = r#"([\s\S]*?)"#;/)?.[1];
+assert.ok(upgradeInitialize, 'Mac fixture needs its renderer init script');
+{
+  const fetches = []; const timers = []; const reloads = []; const session = new Map();
+  const fetch = (input, init) => new Promise((resolve, reject) => fetches.push({ input, init, resolve, reject }));
+  const window = { fetch };
+  vm.runInNewContext(upgradeInitialize, {
+    window, setTimeout: callback => timers.push(callback), Promise,
+    sessionStorage: { getItem: key => session.get(key) ?? null, setItem: (key, value) => session.set(key, value), removeItem: key => session.delete(key) },
+    localStorage: { setItem() {} }, location: { reload: () => reloads.push(session.get('bridge.fixture.upgradeIntent')) },
+  });
+  const settle = async () => { for (let i = 0; i < 20; i++) { await Promise.resolve(); for (let n = timers.length; n > 0; n--) timers.shift()(); } };
+  let bodyReceived;
+  const body = new Promise(resolve => { bodyReceived = () => resolve(new ArrayBuffer(0)); });
+  const reply = { clone: () => ({ arrayBuffer: () => body }) };
+  const status = 'ipc://localhost/workspace_upgrade_status';
+  window.fetch(status, { method: 'POST', body: '{}' });
+  window.fetch('ipc://localhost/setup_status', { method: 'POST', body: '{"refresh":true}' });
+  window.__bridgeFixtureSceneReload('pending');
+  await settle();
+  assert.deepEqual(reloads, ['pending'], 'only a refresh reply may hold the scene reload');
+  window.fetch(status, { method: 'POST', body: '{"refresh":true}' });
+  window.fetch(status, { method: 'POST', body: '{"refresh":true}' });
+  window.__bridgeFixtureSceneReload('attempted');
+  await settle();
+  assert.deepEqual(reloads, ['pending'], 'a scene reload must wait for an outstanding refresh reply');
+  fetches[3].reject(new Error('aborted'));
+  await settle();
+  assert.deepEqual(reloads, ['pending'], 'a scene reload must wait for every outstanding refresh reply');
+  fetches[2].resolve(reply);
+  await settle();
+  assert.deepEqual(reloads, ['pending'], 'a scene reload must wait for the whole refresh reply, not its headers');
+  bodyReceived();
+  await settle();
+  assert.deepEqual(reloads, ['pending', 'attempted'], 'a scene reload must follow once every refresh reply has been received or failed');
+}
 // Compile and execute the real dependency-free Mac fixture metadata producer.
 // This is not a native renderer/SDK run: it checks rejection/read ordering only.
 const witnessProducer = fixtureSource.match(/fn upgrade_refresh_bytes\([\s\S]*?\n\}/)?.[0];
