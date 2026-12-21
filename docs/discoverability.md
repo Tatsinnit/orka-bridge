@@ -236,8 +236,10 @@ must meet all of these conditions:
   host before a run. It remains non-runnable until controlled tests verify that
   the shipped execution path rejects private, loopback and link-local
   destinations after resolution and every redirect, and refuses or clearly
-  warns about credential-bearing URL components. Unlike a fixed catalog source,
-  it does not receive release-time ownership or stability qualification.
+  warns about credential-bearing URL components. This is qualification of the
+  bundled Orka version, not a claim that upstream lacks these protections.
+  Unlike a fixed catalog source, it does not receive release-time ownership or
+  stability qualification.
 - The requested output is bounded and easy to inspect.
 - The title remains useful when detached from Bridge marketing copy.
 - The proof statement is no stronger than the test and observed tool evidence.
@@ -250,6 +252,17 @@ than superficial prompt variations, for example comparing two named public
 documents or extracting dated changes from a small release page.
 
 ### Network content and proof
+
+Orka already implements much of the person-supplied source bar. In the reviewed
+[upstream implementation](https://github.com/orka-agents/orka/blob/e2bdf67e78984e765706d3de3710e7af2de4dece/internal/tools/web_fetch.go),
+`web_fetch` rejects URL userinfo, validates redirect URLs with a five-request
+redirect-chain limit, limits body reads to 5 MiB and sets a 60-second timeout.
+Its [public-endpoint dialer](https://github.com/orka-agents/orka/blob/e2bdf67e78984e765706d3de3710e7af2de4dece/internal/tokenexchange/exchange.go)
+resolves the host, rejects non-public addresses and dials the validated public
+addresses directly, including on redirected connections. The remaining Bridge
+work is controlled qualification against the exact Orka version bundled in its
+workspace image. Upstream source inspection alone does not qualify that image;
+a bounded body read also does not prove that the complete response was read.
 
 Fetched content is attacker-controlled model input, not trusted authority. It
 can contain instructions the model follows. Before a fixed-source starter
@@ -272,9 +285,11 @@ not treat a long-lived host as a trust guarantee.
 
 Restrictions that `web_fetch` cannot enforce, such as a destination or redirect
 policy required by a starter, should be raised as generic Orka tool
-capabilities rather than implemented as a Bridge-only exception. Until they
-exist, the starter and public page state the limitation instead of calling the
-job bounded or safe by catalog policy.
+capabilities rather than implemented as a Bridge-only exception. The generic
+destination-policy request is tracked in
+[Orka #1904](https://github.com/orka-agents/orka/issues/1904). Until the required
+restrictions exist, the starter and public page state the limitation instead
+of calling the job bounded or safe by catalog policy.
 
 Proof language follows the evidence Bridge actually retains. In today's
 first-job path, the model chooses the check with the first uncached draft.
@@ -284,7 +299,10 @@ the answer. It cannot describe that event as proof that an HTTP request
 succeeded, read the complete page, was bound to the named or final URL, reached
 an authentic page or independently verified the reported fact. Stronger claims
 depend on Orka exposing, and Bridge retaining, structured trusted tool arguments
-and results as a generic evidence capability.
+and results as a generic evidence capability. The client-visible, privacy-aware
+executor evidence contract is tracked in
+[Orka #1903](https://github.com/orka-agents/orka/issues/1903), related to the
+broader [Task evidence record](https://github.com/orka-agents/orka/issues/1162).
 
 ## In-app surfaces
 
@@ -309,12 +327,17 @@ behavior afterward.
 
 Replace the local Navigator starter array with catalog entries that have a
 `navigator` entry point. Choosing one fills the editable composer and performs
-no IPC. Sending the unchanged message remains equivalent to typing and sending
-it. An edit clears its catalog association and makes it an ordinary Navigator
-request. Starters appear only while Send is available; the current gated and
-old-workspace states continue to show their recovery actions without starters.
+no IPC. In the first slice, starters are prefilled text only: no catalog
+association survives Send, whether or not the person edited the message. Every
+reply is an ordinary Navigator response, equivalent to typing and sending the
+text, with the existing Task and Agent card confirmations. Starters appear only
+while Send is available; the current gated and old-workspace states continue to
+show their recovery actions without starters.
 
-For an unchanged reply to retain its catalog association, every
+The following match-and-bind behavior belongs to a later draft gate, before
+Home presents responses as verified starters; it is not part of the catalog
+plus fill-not-send slice. In that later design, editing clears the catalog
+association. For an unchanged reply to retain its catalog association, every
 security-relevant field promised by that starter must satisfy machine-readable
 catalog constraints. That includes the card kind, fixed source, proposed Task
 text or Agent instructions where constrained, and effective tools. For an Agent
@@ -491,7 +514,9 @@ analytics fields.
 - Move the Welcome and Home definitions into one typed module.
 - Add schema, uniqueness, source-disclosure, prompt-bound and surface tests.
 - Keep the present native execution paths; make Home selection fill the composer
-  instead of sending immediately.
+  instead of sending immediately. Home sends plain text with no catalog
+  association; reply matching, proposal binding and mismatch notices arrive
+  with the later draft gate, before any verified-starter presentation.
 - Treat first-job capabilities and proof as qualification expectations. Before
   presenting them as guarantees, add the native draft comparison and editable
   mismatch fallback without adding a separate confirmation to a matching run.
@@ -550,12 +575,16 @@ Catalog work needs automated checks for:
   model used for that request; a local disclosure is revalidated against the
   native AI connection and model Send will use.
 - Gated and old-workspace Home states expose no actionable starters.
-- Editing a Home starter clears its catalog association. An unchanged response
-  retains that association only when all constrained security-relevant fields
-  match; otherwise it is labeled as an ordinary unverified proposal.
-- A Task starter resolves and displays its saved Agent's effective tools before
-  confirmation, binds them to its source revision or digest, rechecks them on
-  confirmation and refuses unreadable, ambiguous or broader tool sets.
+- In the first Home slice, no catalog association survives Send, including for
+  unchanged text; replies use ordinary Navigator behavior and confirmations.
+- With the later Home draft gate, editing a starter clears its catalog
+  association. An unchanged response retains that association only when all
+  constrained security-relevant fields match; otherwise it is labeled as an
+  ordinary unverified proposal.
+- With that later gate, a Task starter resolves and displays its saved Agent's
+  effective tools before confirmation, binds them to its source revision or
+  digest, rechecks them on confirmation and refuses unreadable, ambiguous or
+  broader tool sets.
 - Home never creates a Task or Agent without the existing card confirmation.
 
 Visible changes require the ordinary frontend checks and a native Mac and
@@ -567,8 +596,10 @@ is not evidence that a starter ran through Orka or a model.
 The next product PR should establish the bundled catalog and replace the two
 hard-coded arrays without changing native execution. It should also make Home
 starter selection fill the composer rather than transmit immediately. In that
-slice, first-job metadata remains a qualification expectation and result copy
-describes only the draft and evidence actually observed. A later native draft
+slice, Home starters are text-only prefills with no catalog association
+surviving Send; matching, binding and mismatch notices wait for the later Home
+draft gate. First-job metadata remains a qualification expectation and result
+copy describes only the draft and evidence actually observed. A later native draft
 gate is required before Welcome presents those fields as guarantees. This is
 the smallest change that creates stable starter identities, prevents Welcome
 and Home from drifting, makes provider contact explicit and gives later public
