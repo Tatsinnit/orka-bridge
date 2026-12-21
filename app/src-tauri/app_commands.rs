@@ -43,6 +43,8 @@ macro_rules! with_app_commands {
             overview_files,
             overview_agents,
             overview_places,
+            overview_activity,
+            overview_tool_calls,
             agent_selected,
             agent_create,
             agent_pick_repo,

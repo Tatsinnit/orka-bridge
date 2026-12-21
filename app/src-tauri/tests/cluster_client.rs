@@ -214,7 +214,17 @@ async fn places_snapshot_is_passive_and_selection_is_exact_and_revocable() {
     change_contexts(&fresh);
     session.reload().await.unwrap();
     assert_eq!(reply(session.places())["selectedKey"], Value::Null);
-    assert_eq!(reply(session.places())["places"], both["places"]);
+    // Reload keeps every place but withdraws the access each one had.
+    let mut reloaded = reply(session.places())["places"].clone();
+    let mut before = both["places"].clone();
+    for place in reloaded.as_array_mut().unwrap() {
+        assert_eq!(place["access"], "revoked");
+        place["access"] = Value::Null;
+    }
+    for place in before.as_array_mut().unwrap() {
+        place["access"] = Value::Null;
+    }
+    assert_eq!(reloaded, before);
 }
 
 #[tokio::test]
@@ -667,6 +677,60 @@ async fn overview_inventory_is_get_only_and_keeps_stale_after_reload_without_rec
         calls,
         "failed re-Use revokes inventory access"
     );
+}
+
+#[tokio::test]
+async fn overview_places_report_access_and_connection_for_send_polls() {
+    let api = Arc::new(ApiFixture::default());
+    let orka = Arc::new(OrkaFixture::default());
+    let cfg = config(&api.start(), json!({"token":"static-fixture"}));
+    let (session, fresh) = reading_session(cfg, &orka);
+    let context = id_of(&session.contexts().await.unwrap()[0]);
+    let target = id_of(&session.discover(&context).await.unwrap()[0]);
+    assert_eq!(
+        reply(session.use_target(&target, None).await)["status"],
+        "connected"
+    );
+    let first = reply(session.overview().await);
+    assert_eq!(first[0]["access"], "connected");
+    let connection = first[0]["connection"].as_u64().unwrap();
+    *orka.fail.lock().unwrap() = Some(failed(Check::Permissions, CheckResult::PermissionDenied));
+    let key = first[0]["key"].as_str().unwrap().to_owned();
+    let denied = reply(session.overview_one(&key).await);
+    assert_eq!(denied[0]["access"], "denied");
+    // A refusal starts a new revision, kept while the place is unreachable or readable again.
+    assert_ne!(denied[0]["connection"], connection);
+    let connection = denied[0]["connection"].as_u64().unwrap();
+    *orka.fail.lock().unwrap() = Some(AccessOutcome::Unavailable);
+    assert_eq!(
+        reply(session.overview().await)[0]["access"],
+        "denied",
+        "a refusal stands until a read succeeds"
+    );
+    *orka.fail.lock().unwrap() = None;
+    assert_eq!(reply(session.overview().await)[0]["access"], "connected");
+    *orka.fail.lock().unwrap() = Some(AccessOutcome::Unavailable);
+    let offline = reply(session.overview().await);
+    assert_eq!(offline[0]["access"], "disconnected");
+    assert_eq!(offline[0]["connection"], connection);
+    *orka.fail.lock().unwrap() = None;
+    assert_eq!(reply(session.overview().await)[0]["access"], "connected");
+    session.reload().await.unwrap();
+    assert_eq!(reply(session.places())["places"][0]["access"], "connected");
+    change_contexts(&fresh);
+    session.reload().await.unwrap();
+    let reloaded = reply(session.places());
+    assert_eq!(reloaded["places"][0]["access"], "revoked");
+    assert_eq!(reloaded["places"][0]["connection"], connection);
+    let context = id_of(&session.contexts().await.unwrap()[0]);
+    let target = id_of(&session.discover(&context).await.unwrap()[0]);
+    assert_eq!(
+        reply(session.use_target(&target, None).await)["status"],
+        "connected"
+    );
+    let again = reply(session.overview().await);
+    assert_eq!(again[0]["access"], "connected");
+    assert_ne!(again[0]["connection"], connection);
 }
 
 #[tokio::test]
@@ -1419,6 +1483,14 @@ struct OrkaFixture {
     slow_pages: Mutex<bool>,
     echo: Mutex<bool>,
     paged: Mutex<bool>,
+    // Activity: Task list pages addressed by cursor "p<N>", and tool-call pages in call order.
+    task_pages: Mutex<Vec<Value>>,
+    tool_pages: Mutex<Vec<Value>>,
+    tool_calls: Mutex<Vec<(String, u64)>>,
+    // Task item replies in read order; the Task with UID `uid-<name>` once they run out.
+    task_items: Mutex<std::collections::VecDeque<Result<Value, AccessOutcome>>>,
+    /// The bearer each event-page and item read sent, in order.
+    read_bearers: Mutex<Vec<String>>,
 }
 impl Default for OrkaFixture {
     fn default() -> Self {
@@ -1439,6 +1511,11 @@ impl Default for OrkaFixture {
             slow_pages: Mutex::new(false),
             echo: Mutex::new(false),
             paged: Mutex::new(false),
+            task_pages: Mutex::default(),
+            tool_pages: Mutex::default(),
+            tool_calls: Mutex::default(),
+            task_items: Mutex::default(),
+            read_bearers: Mutex::default(),
         }
     }
 }
@@ -1516,6 +1593,53 @@ impl OrkaRead for OrkaFixture {
                 }
                 OrkaResource::Agents => self.agents.lock().unwrap().clone().unwrap_or_else(|| json!({"items":[],"metadata":{}})),
                 OrkaResource::AgentInventory => inventory.unwrap(),
+                OrkaResource::Tasks => {
+                    let index = after.map_or(0, |a| a.trim_start_matches('p').parse().unwrap());
+                    let pages = self.task_pages.lock().unwrap();
+                    pages.get(index).cloned().unwrap_or_else(|| pages.last().cloned().unwrap_or(json!({"items":[],"metadata":{}})))
+                }
+            })
+        })
+    }
+    fn events<'a>(
+        &'a self,
+        _: &'a kube::Client,
+        _: &'a TargetBinding,
+        bearer: &'a str,
+        _: &'a str,
+        stream: EventStream<'a>,
+        after: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, AccessOutcome>> + Send + 'a>> {
+        Box::pin(async move {
+            self.read_bearers.lock().unwrap().push(bearer.into());
+            if self.rejected.lock().unwrap().iter().any(|b| b == bearer) {
+                return Err(failed(Check::Agents, CheckResult::AuthenticationRejected));
+            }
+            assert_eq!(stream.kind(), EventKind::TaskToolCalls);
+            assert_eq!(stream.types(), ["ToolCallCompleted", "ToolCallFailed"]);
+            let mut calls = self.tool_calls.lock().unwrap();
+            calls.push((stream.name().into(), after));
+            let pages = self.tool_pages.lock().unwrap();
+            Ok(pages[(calls.len() - 1).min(pages.len() - 1)].clone())
+        })
+    }
+    fn item<'a>(
+        &'a self,
+        _: &'a kube::Client,
+        _: &'a TargetBinding,
+        bearer: &'a str,
+        item: OrkaItem,
+        namespace: &'a str,
+        name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, AccessOutcome>> + Send + 'a>> {
+        Box::pin(async move {
+            self.read_bearers.lock().unwrap().push(bearer.into());
+            if self.rejected.lock().unwrap().iter().any(|b| b == bearer) {
+                return Err(failed(Check::Agents, CheckResult::AuthenticationRejected));
+            }
+            assert_eq!(item, OrkaItem::Task);
+            self.task_items.lock().unwrap().pop_front().unwrap_or_else(|| {
+                Ok(json!({"metadata":{"name":name,"namespace":namespace,"uid":format!("uid-{name}"),"creationTimestamp":"2026-01-01T00:00:00Z"}}))
             })
         })
     }
@@ -2742,4 +2866,510 @@ async fn use_deadline_is_unknown_at_the_provider_page_in_progress() {
     );
     let elapsed = start.elapsed().as_secs();
     assert!((29..33).contains(&elapsed), "{elapsed}s");
+}
+
+fn listed_task(name: &str, created: &str, status: Value) -> Value {
+    json!({"metadata":{"name":name,"namespace":"agents","uid":format!("uid-{name}"),"creationTimestamp":created},
+        "spec":{"agentRef":{"name":"reader"},"prompt":"x".repeat(2000)},"status":status})
+}
+async fn connected_activity_session(
+    api: &Arc<ApiFixture>,
+    orka: &Arc<OrkaFixture>,
+) -> (bridge_engine::clusters::commands::ClusterSession, Fresh) {
+    let (session, fresh) = reading_session(
+        config(&api.start(), json!({"token":"static-fixture"})),
+        orka,
+    );
+    let context = id_of(&session.contexts().await.unwrap()[0]);
+    let target = id_of(&session.discover(&context).await.unwrap()[0]);
+    assert_eq!(
+        reply(session.use_target(&target, None).await)["status"],
+        "connected"
+    );
+    session.overview().await;
+    (session, fresh)
+}
+
+#[tokio::test]
+async fn a_refused_inventory_read_starts_a_new_connection_revision() {
+    let api = Arc::new(ApiFixture::default());
+    let orka = Arc::new(OrkaFixture::default());
+    let (session, _) = connected_activity_session(&api, &orka).await;
+    let place = || reply(session.places())["places"][0].clone();
+    let first = place()["connection"].as_u64().unwrap();
+    let read = reply(bridge_engine::overview_activity::read(&session).await);
+    assert_eq!(read["places"][0]["connection"], first);
+
+    *orka.fail_at.lock().unwrap() = Some((
+        OrkaResource::AgentInventory,
+        failed(Check::Agents, CheckResult::PermissionDenied),
+    ));
+    session.overview().await;
+    let refused = place();
+    assert_eq!(refused["access"], "denied");
+    let second = refused["connection"].as_u64().unwrap();
+    assert_ne!(second, first);
+    // A refusal that continues keeps the revision it started.
+    session.overview().await;
+    assert_eq!(place()["connection"], second);
+
+    // Readable again on the same access: the revision stays, so rows read before the refusal
+    // (on `first`) stay dropped until Activity reads the place again.
+    *orka.fail_at.lock().unwrap() = None;
+    session.overview().await;
+    let recovered = place();
+    assert_eq!(recovered["access"], "connected");
+    assert_eq!(recovered["connection"], second);
+    let read = reply(bridge_engine::overview_activity::read(&session).await);
+    assert_eq!(read["places"][0]["state"], "complete");
+    assert_eq!(read["places"][0]["connection"], second);
+}
+
+#[tokio::test]
+async fn activity_reads_every_task_page_and_shows_newest_first() {
+    let api = Arc::new(ApiFixture::default());
+    let orka = Arc::new(OrkaFixture::default());
+    let (session, _) = connected_activity_session(&api, &orka).await;
+    let bound = json!({"name":"reader","namespace":"agents","uid":"agent-uid"});
+    *orka.task_pages.lock().unwrap() = vec![
+        json!({"items":[
+            listed_task("a-old", "2026-01-01T00:00:00Z", json!({"phase":"Succeeded","completionTime":"2026-01-01T00:05:00Z","agentExecutionBinding":{"agent":bound}})),
+            listed_task("bridge-task-0123456789abcdef0123456789abcdef", "2026-01-02T00:00:00Z", json!({"phase":"Failed","message":"model unavailable"})),
+        ],"metadata":{"continue":"p1"}}),
+        json!({"items":[
+            listed_task("z-running", "2026-01-03T00:00:00Z", json!({"phase":"Running","startTime":"2026-01-03T00:00:01Z","message":"working"})),
+            listed_task("m-renamed", "2026-01-02T12:00:00Z", json!({"phase":"Succeeded","agentExecutionBinding":{"agent":{"name":"other","namespace":"agents","uid":"x"}}})),
+        ],"metadata":{}}),
+    ];
+    let activity = reply(bridge_engine::overview_activity::read(&session).await);
+    let place = &activity["places"][0];
+    assert_eq!(place["state"], "complete");
+    assert!(place["observedAt"].is_u64());
+    let names: Vec<_> = place["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["task"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "z-running",
+            "m-renamed",
+            "bridge-task-0123456789abcdef0123456789abcdef",
+            "a-old"
+        ]
+    );
+    let entries = &place["entries"];
+    // The bound UID is kept only when it names the same Agent in the watched namespace.
+    assert_eq!(entries[3]["agentUid"], "agent-uid");
+    assert_eq!(entries[1]["agentUid"], Value::Null);
+    assert_eq!(entries[2]["test"], true);
+    assert_eq!(entries[2]["message"], "model unavailable");
+    // Messages are kept only for failed or cancelled runs, and Task specs never leave native.
+    assert_eq!(entries[0]["message"], Value::Null);
+    assert!(!activity.to_string().contains("prompt"));
+    let calls = orka.calls.lock().unwrap();
+    let tasks: Vec<_> = calls
+        .iter()
+        .filter(|c| c.0 == OrkaResource::Tasks)
+        .map(|c| c.3.clone())
+        .collect();
+    assert_eq!(tasks, [None, Some("p1".into())]);
+}
+
+#[tokio::test]
+async fn activity_reports_partial_denied_unavailable_and_disconnected_places() {
+    let api = Arc::new(ApiFixture::default());
+    let orka = Arc::new(OrkaFixture::default());
+    let (session, fresh) = connected_activity_session(&api, &orka).await;
+    // Endless pages stop at the read limit, keep the newest entries and say the list is partial.
+    let pages: Vec<_> = (0..12)
+        .map(|page| {
+            let items: Vec<_> = (0..20)
+                .map(|i| {
+                    listed_task(
+                        &format!("t-{page}-{i}"),
+                        &format!("2026-01-01T00:{page:02}:{i:02}Z"),
+                        json!({}),
+                    )
+                })
+                .collect();
+            json!({"items":items,"metadata":{"continue":format!("p{}", page + 1)}})
+        })
+        .collect();
+    *orka.task_pages.lock().unwrap() = pages;
+    let partial = reply(bridge_engine::overview_activity::read(&session).await);
+    assert_eq!(partial["places"][0]["state"], "partial");
+    assert_eq!(
+        partial["places"][0]["entries"].as_array().unwrap().len(),
+        50
+    );
+    assert_eq!(partial["places"][0]["entries"][0]["task"], "t-9-19");
+    assert_eq!(partial["places"][0]["entries"][0]["phase"], "pending");
+    assert_eq!(
+        orka.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.0 == OrkaResource::Tasks)
+            .count(),
+        10
+    );
+
+    for page in [
+        json!({"items":[{"metadata":{"name":"t","namespace":"other","uid":"u","creationTimestamp":"2026-01-01T00:00:00Z"}}],"metadata":{}}),
+        json!({"items":[{"metadata":{"name":"t","namespace":"agents","uid":"u"}}],"metadata":{}}),
+        json!({"items":[listed_task("t", "2026-01-01T00:00:00Z", json!({})), listed_task("t", "2026-01-01T00:00:00Z", json!({}))],"metadata":{}}),
+        json!({"items":[],"metadata":{"continue":"p0"}}),
+        json!({"items":null,"metadata":{}}),
+    ] {
+        *orka.task_pages.lock().unwrap() = vec![page];
+        let read = reply(bridge_engine::overview_activity::read(&session).await);
+        assert_eq!(read["places"][0]["state"], "unavailable");
+        assert_eq!(read["places"][0]["entries"], json!([]));
+    }
+
+    // Empty pages with fresh cursors stop at the page cap instead of reading until the timeout.
+    *orka.task_pages.lock().unwrap() = (0..30)
+        .map(|page| json!({"items":[],"metadata":{"continue":format!("p{}", page + 1)}}))
+        .collect();
+    let tasks_before = orka
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.0 == OrkaResource::Tasks)
+        .count();
+    let empty = reply(bridge_engine::overview_activity::read(&session).await);
+    assert_eq!(empty["places"][0]["state"], "partial");
+    assert_eq!(
+        orka.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.0 == OrkaResource::Tasks)
+            .count()
+            - tasks_before,
+        10
+    );
+
+    *orka.fail_at.lock().unwrap() = Some((
+        OrkaResource::Tasks,
+        failed(Check::Agents, CheckResult::PermissionDenied),
+    ));
+    let denied = reply(bridge_engine::overview_activity::read(&session).await);
+    assert_eq!(denied["places"][0]["state"], "denied");
+
+    // A place whose last inventory read failed is not read for activity.
+    *orka.fail_at.lock().unwrap() =
+        Some((OrkaResource::AgentInventory, AccessOutcome::Unavailable));
+    session.overview().await;
+    let before = orka.calls.lock().unwrap().len();
+    let stale = reply(bridge_engine::overview_activity::read(&session).await);
+    assert_eq!(stale["places"][0]["state"], "disconnected");
+    assert_eq!(orka.calls.lock().unwrap().len(), before);
+
+    // A refused inventory read reports the place as denied, and Reload revokes its access.
+    *orka.fail_at.lock().unwrap() = Some((
+        OrkaResource::AgentInventory,
+        failed(Check::Agents, CheckResult::PermissionDenied),
+    ));
+    session.overview().await;
+    let refused = reply(bridge_engine::overview_activity::read(&session).await);
+    assert_eq!(refused["places"][0]["state"], "denied");
+    // A network error after the refusal does not turn it back into a merely unreachable place.
+    *orka.fail_at.lock().unwrap() =
+        Some((OrkaResource::AgentInventory, AccessOutcome::Unavailable));
+    session.overview().await;
+    let still = reply(bridge_engine::overview_activity::read(&session).await);
+    assert_eq!(still["places"][0]["state"], "denied");
+    *orka.fail_at.lock().unwrap() = None;
+    // An unchanged reload keeps the access, and with it the refusal.
+    session.reload().await.unwrap();
+    let kept = reply(bridge_engine::overview_activity::read(&session).await);
+    assert_eq!(kept["places"][0]["state"], "denied");
+    change_contexts(&fresh);
+    session.reload().await.unwrap();
+    let revoked = reply(bridge_engine::overview_activity::read(&session).await);
+    assert_eq!(revoked["places"][0]["state"], "revoked");
+    assert_eq!(revoked["places"][0]["entries"], json!([]));
+    let old = revoked["places"][0]["connection"].as_u64().unwrap();
+
+    // Connecting again gives the place a new revision, even when its next read fails, so the
+    // frontend never shows the old connection's runs under it.
+    let context = id_of(&session.contexts().await.unwrap()[0]);
+    let target = id_of(&session.discover(&context).await.unwrap()[0]);
+    assert_eq!(
+        reply(session.use_target(&target, None).await)["status"],
+        "connected"
+    );
+    *orka.fail_at.lock().unwrap() =
+        Some((OrkaResource::AgentInventory, AccessOutcome::Unavailable));
+    session.overview().await;
+    let again = reply(bridge_engine::overview_activity::read(&session).await);
+    assert_eq!(again["places"][0]["state"], "disconnected");
+    assert_ne!(again["places"][0]["connection"].as_u64().unwrap(), old);
+}
+
+#[tokio::test]
+async fn tool_call_reads_renew_a_rejected_minted_token_once() {
+    let (_api, orka, session) = minted_then_rejected().await;
+    // The place is read once with the minted token, which Orka then rejects on a tool-call read.
+    let rejected = std::mem::take(&mut *orka.rejected.lock().unwrap());
+    assert!(!session.overview().await[0].stale);
+    *orka.rejected.lock().unwrap() = rejected;
+    let key = reply(session.places())["places"][0]["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    *orka.tool_pages.lock().unwrap() = vec![
+        json!({"namespace":"agents","streamType":"task","streamID":"run-1","afterSeq":0,"latestSeq":0,"events":[]}),
+    ];
+    let read = reply(
+        bridge_engine::overview_activity::tool_calls(&session, &key, "run-1", "uid-run-1").await,
+    );
+    assert_eq!(read["state"], "complete");
+    let sent = orka.read_bearers.lock().unwrap().clone();
+    assert_eq!(sent[..2], ["issued-fixture", "issued-fixture-2"]);
+    assert!(sent[2..].iter().all(|b| b == "issued-fixture-2"));
+    assert!(!session.places().access_lost);
+}
+
+#[tokio::test]
+async fn a_bearer_lost_on_a_tool_call_read_drops_the_place_and_asks_to_connect_again() {
+    let api = Arc::new(ApiFixture::default());
+    let orka = Arc::new(OrkaFixture::default());
+    let (session, _) = connected_activity_session(&api, &orka).await;
+    let key = reply(session.places())["places"][0]["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Orka rejects the kubeconfig token, which Bridge cannot renew.
+    orka.rejected.lock().unwrap().push("static-fixture".into());
+    let read = reply(
+        bridge_engine::overview_activity::tool_calls(&session, &key, "run-1", "uid-run-1").await,
+    );
+    assert_ne!(read["state"], "complete");
+    assert_eq!(reply(session.places())["places"][0]["access"], "revoked");
+    let calls = orka.calls.lock().unwrap().len();
+    let activity = reply(bridge_engine::overview_activity::read(&session).await);
+    assert_eq!(activity["places"][0]["state"], "revoked");
+    assert_eq!(activity["places"][0]["entries"], json!([]));
+    assert_eq!(orka.calls.lock().unwrap().len(), calls);
+}
+
+#[tokio::test]
+async fn activity_tool_calls_follow_the_filtered_cursor_and_reject_other_streams() {
+    let api = Arc::new(ApiFixture::default());
+    let orka = Arc::new(OrkaFixture::default());
+    let (session, _) = connected_activity_session(&api, &orka).await;
+    let key = reply(session.places())["places"][0]["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let event = |seq: u64, kind: &str, tool: &str| json!({"id":format!("e{seq}"),"namespace":"agents","streamType":"task","streamID":"run-1","seq":seq,"type":kind,"severity":"info","taskName":"run-1","toolName":tool,"createdAt":"2026-01-01T00:00:00.5Z"});
+    let page = |after: u64, latest: u64, events: Vec<Value>| json!({"namespace":"agents","streamType":"task","streamID":"run-1","afterSeq":after,"latestSeq":latest,"events":events});
+    let full: Vec<_> = (1..=200)
+        .map(|i| event(i * 2, "ToolCallCompleted", "web_fetch"))
+        .collect();
+    *orka.tool_pages.lock().unwrap() = vec![
+        page(0, 900, full.clone()),
+        page(400, 900, vec![event(401, "ToolCallFailed", "shell")]),
+    ];
+    let read = reply(
+        bridge_engine::overview_activity::tool_calls(&session, &key, "run-1", "uid-run-1").await,
+    );
+    // The first page already reaches the 200-call limit, so the list is partial.
+    assert_eq!(read["state"], "partial");
+    assert_eq!(read["calls"].as_array().unwrap().len(), 200);
+    assert_eq!(
+        read["calls"][0],
+        json!({"tool":"web_fetch","failed":false,"at":1767225600500u64})
+    );
+    assert_eq!(*orka.tool_calls.lock().unwrap(), [("run-1".to_string(), 0)]);
+
+    // A short page still continues from its last sequence number until an empty page or the
+    // stream's latest sequence; an event without a tool name makes the list partial.
+    orka.tool_calls.lock().unwrap().clear();
+    let mut unnamed = event(9, "ToolCallFailed", "x");
+    unnamed["toolName"] = Value::Null;
+    *orka.tool_pages.lock().unwrap() = vec![
+        page(
+            0,
+            900,
+            vec![
+                event(2, "ToolCallCompleted", "web_fetch"),
+                event(6, "ToolCallCompleted", "web_fetch"),
+            ],
+        ),
+        page(6, 900, vec![unnamed, event(11, "ToolCallFailed", "shell")]),
+        page(11, 900, vec![]),
+    ];
+    let read = reply(
+        bridge_engine::overview_activity::tool_calls(&session, &key, "run-1", "uid-run-1").await,
+    );
+    assert_eq!(read["state"], "partial");
+    let tools: Vec<_> = read["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["tool"].as_str().unwrap())
+        .collect();
+    assert_eq!(tools, ["web_fetch", "web_fetch", "shell"]);
+    assert_eq!(
+        *orka.tool_calls.lock().unwrap(),
+        [
+            ("run-1".to_string(), 0),
+            ("run-1".to_string(), 6),
+            ("run-1".to_string(), 11)
+        ]
+    );
+
+    orka.tool_calls.lock().unwrap().clear();
+    *orka.tool_pages.lock().unwrap() = vec![page(
+        0,
+        7,
+        vec![
+            event(3, "ToolCallCompleted", "web_fetch"),
+            event(7, "ToolCallFailed", "shell"),
+        ],
+    )];
+    let read = reply(
+        bridge_engine::overview_activity::tool_calls(&session, &key, "run-1", "uid-run-1").await,
+    );
+    assert_eq!(read["state"], "complete");
+    assert_eq!(read["calls"][1]["tool"], "shell");
+    assert_eq!(read["calls"][1]["failed"], true);
+
+    for bad in [
+        json!({"namespace":"agents","streamType":"task","streamID":"run-2","afterSeq":0,"latestSeq":9,"events":[]}),
+        page(
+            0,
+            9,
+            vec![
+                event(5, "ToolCallCompleted", "a"),
+                event(5, "ToolCallCompleted", "b"),
+            ],
+        ),
+        page(0, 9, vec![event(5, "ModelMessage", "a")]),
+        page(0, 4, vec![event(5, "ToolCallCompleted", "a")]),
+    ] {
+        *orka.tool_pages.lock().unwrap() = vec![bad];
+        let read = reply(
+            bridge_engine::overview_activity::tool_calls(&session, &key, "run-1", "uid-run-1")
+                .await,
+        );
+        assert_eq!(read["state"], "unavailable");
+        assert_eq!(read["calls"], json!([]));
+    }
+
+    orka.tool_calls.lock().unwrap().clear();
+    for name in ["", "../agents", "Run", "a/b", "tasks?x=1"] {
+        let read = reply(
+            bridge_engine::overview_activity::tool_calls(&session, &key, name, "uid-run-1").await,
+        );
+        assert_eq!(read["state"], "unavailable");
+    }
+    let unknown = reply(
+        bridge_engine::overview_activity::tool_calls(&session, "missing", "run-1", "uid-run-1")
+            .await,
+    );
+    assert_eq!(unknown["state"], "disconnected");
+    assert!(orka.tool_calls.lock().unwrap().is_empty());
+
+    // The row's Task was deleted and its name reused before the read: no events are read.
+    *orka.tool_pages.lock().unwrap() =
+        vec![page(0, 3, vec![event(3, "ToolCallCompleted", "web_fetch")])];
+    let task = |uid: &str| {
+        Ok(
+            json!({"metadata":{"name":"run-1","namespace":"agents","uid":uid,"creationTimestamp":"2026-01-01T00:00:00Z"}}),
+        )
+    };
+    *orka.task_items.lock().unwrap() = [task("uid-replacement")].into();
+    let read = reply(
+        bridge_engine::overview_activity::tool_calls(&session, &key, "run-1", "uid-run-1").await,
+    );
+    assert_eq!(read, json!({"state":"replaced","calls":[]}));
+    assert!(orka.tool_calls.lock().unwrap().is_empty());
+    // Replaced while its events were read: the events read are not reported as this run's.
+    *orka.task_items.lock().unwrap() = [task("uid-run-1"), task("uid-replacement")].into();
+    let read = reply(
+        bridge_engine::overview_activity::tool_calls(&session, &key, "run-1", "uid-run-1").await,
+    );
+    assert_eq!(read, json!({"state":"replaced","calls":[]}));
+    assert_eq!(*orka.tool_calls.lock().unwrap(), [("run-1".to_string(), 0)]);
+    // Unchanged before and after: the calls stand.
+    let read = reply(
+        bridge_engine::overview_activity::tool_calls(&session, &key, "run-1", "uid-run-1").await,
+    );
+    assert_eq!(read["state"], "complete");
+    assert_eq!(read["calls"][0]["tool"], "web_fetch");
+    // Orka keys events by the Task's name: calls recorded before this Task was created are an
+    // earlier Task's, and a Task without a creation time is not confirmed.
+    let created = |at: &str| {
+        Ok(
+            json!({"metadata":{"name":"run-1","namespace":"agents","uid":"uid-run-1","creationTimestamp":at}}),
+        )
+    };
+    *orka.task_items.lock().unwrap() = [
+        created("2026-01-02T00:00:00Z"),
+        created("2026-01-02T00:00:00Z"),
+    ]
+    .into();
+    let read = reply(
+        bridge_engine::overview_activity::tool_calls(&session, &key, "run-1", "uid-run-1").await,
+    );
+    assert_eq!(read, json!({"state":"complete","calls":[]}));
+    *orka.task_items.lock().unwrap() = [Ok(
+        json!({"metadata":{"name":"run-1","namespace":"agents","uid":"uid-run-1"}}),
+    )]
+    .into();
+    let read = reply(
+        bridge_engine::overview_activity::tool_calls(&session, &key, "run-1", "uid-run-1").await,
+    );
+    assert_eq!(read["state"], "unavailable");
+    let read =
+        reply(bridge_engine::overview_activity::tool_calls(&session, &key, "run-1", "").await);
+    assert_eq!(read["state"], "unavailable");
+    // A Task deleted before or during the read, with its name unused, is no longer this run.
+    for items in [
+        vec![Ok(Value::Null)],
+        vec![task("uid-run-1"), Ok(Value::Null)],
+    ] {
+        *orka.task_items.lock().unwrap() = items.into();
+        let read = reply(
+            bridge_engine::overview_activity::tool_calls(&session, &key, "run-1", "uid-run-1")
+                .await,
+        );
+        assert_eq!(read, json!({"state":"replaced","calls":[]}));
+    }
+    // Another Task's reply, a reply that echoes the bearer, and a refusal never confirm the run.
+    for (item, state) in [
+        (
+            Ok(json!({"metadata":{"name":"run-2","namespace":"agents","uid":"uid-run-1"}})),
+            "unavailable",
+        ),
+        (
+            Ok(json!({"metadata":{"name":"run-1","namespace":"other","uid":"uid-run-1"}})),
+            "unavailable",
+        ),
+        (
+            Ok(
+                json!({"metadata":{"name":"run-1","namespace":"agents","uid":"uid-run-1"},"note":"static-fixture"}),
+            ),
+            "unavailable",
+        ),
+        (
+            Err(failed(Check::Agents, CheckResult::PermissionDenied)),
+            "denied",
+        ),
+    ] {
+        *orka.task_items.lock().unwrap() = [item].into();
+        let read = reply(
+            bridge_engine::overview_activity::tool_calls(&session, &key, "run-1", "uid-run-1")
+                .await,
+        );
+        assert_eq!(read, json!({"state":state,"calls":[]}));
+    }
 }

@@ -1,9 +1,10 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Button } from '../components/Button';
-import { type LiveAgents, type Observation, type Places, type RunAgent, readAgents, readFiles, readPlaces, type SavedFiles, unavailableAgents } from './api';
+import { type LiveAgents, type Observation, type Place, type Places, type RunAgent, readAgents, readFiles, readPlaces, type SavedFiles, unavailableAgents } from './api';
 import { agentRows, buildCards, clusterGroups, type CompleteAgents, type Inputs, filteredLabel, isEmpty, summaryLabel } from './model';
 import { PlaceNotes } from './places';
 import { AgentListRow } from './card';
+import { RecentActivity } from './Activity';
 import { type AgentFocus, sendAgentCheck } from '../clusters/send-api';
 import './overview.css';
 import { rovingIndex, rovingKeyDown } from '../components/roving';
@@ -24,6 +25,8 @@ export type OverviewProps = {
 };
 const focusNotes = { present: 'Not shown in Overview yet.', gone: 'The original agent is no longer available. Your saved result is unchanged.', cannotCheck: 'Cannot check this agent. Your saved result is unchanged.' };
 const complete = (v?: LiveAgents): v is CompleteAgents => v?.state === 'complete' && v.installation !== null && v.observedAt !== null;
+/** A place a failed places read couldn't reach: stale, and no longer connected unless its access was already lost. */
+const unreached = (p: Place): Place => ({ ...p, stale: true, access: p.access === 'connected' ? 'disconnected' : p.access });
 const hasRunningSend = (value?: Places) => value?.places.some(p => p.agents.some(a => a.record?.verdict === 'running')) || value?.unobserved.some(a => a.verdict === 'running');
 export default function Overview({ onNewAgent, active, runBusy, localAiConnected, activeDocumentId, workspaceKey, onOpenDocument, onChatDocument, onRunDocument, onOpenExample, onChooseWorkspace, onCounts, onSavedCount, workspaceNote, localUnavailable, filesRevision = 0, placesRevision = 0, focus: navigationFocus, focusPending = false, onRetryFocus }: OverviewProps) {
   const aiReasonId = useId();
@@ -44,21 +47,32 @@ export default function Overview({ onNewAgent, active, runBusy, localAiConnected
   const [placeFilter, setPlaceFilter] = useState('all');
   const [nameFilter, setNameFilter] = useState('');
   const [reveal, setReveal] = useState<string>();
+  // Show agent from Recent activity: clear the filters and expand the agent's row, then focus its card once rendered.
+  const [shown, setShown] = useState<{ key: string }>();
+  useEffect(() => {
+    if (!shown) return;
+    const card = [...document.querySelectorAll<HTMLElement>('[data-card-key]')].find(node => node.dataset.cardKey === shown.key);
+    if (card) { card.focus(); card.scrollIntoView?.({ block: 'center' }); }
+  }, [shown]);
+  const showAgent = (key: string) => { setPlaceFilter('all'); setNameFilter(''); setReveal(key); setShown({ key }); };
   const [places, setPlaces] = useState<Places>();
   const [placeError, setPlaceError] = useState(false);
+  // Counts visits and checks, not Send polls, so Recent activity scans Tasks once per pass.
+  const [activityRevision, setActivityRevision] = useState(0);
   useEffect(() => {
     if (!active || focusPending || focus?.target) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    async function list() {
+    async function list(first: boolean) {
       const value = await readPlaces();
       if (cancelled) return;
       setPlaceError(!value);
-      setPlaces(previous => value ?? (previous && { ...previous, places: previous.places.map(p => ({ ...p, stale: true })) }));
+      setPlaces(previous => value ?? (previous && { ...previous, places: previous.places.map(unreached) }));
+      if (first) setActivityRevision(v => v + 1);
       // Poll known unfinished work; completion also invalidates a read that missed the initial checkpoint.
-      if (hasRunningSend(value)) timer = setTimeout(() => { void list(); }, 500);
+      if (hasRunningSend(value)) timer = setTimeout(() => { void list(false); }, 500);
     }
-    void list();
+    void list(true);
     return () => { cancelled = true; clearTimeout(timer); };
   }, [active, refresh, focusPending, focus?.target, placesRevision]);
   // See in Overview: refresh only the recorded destination, then focus the exact card (place key + UID, never a name).
@@ -99,7 +113,9 @@ export default function Overview({ onNewAgent, active, runBusy, localAiConnected
       if (target) setPlaceError(!value);
       const seen = value?.places.find(p => p.key === target?.key);
       // Other places were not queried by this refresh, so keep their cached freshness.
-      setPlaces(previous => value ?? (target && previous && { ...previous, places: previous.places.map(p => p.key === target.key ? { ...p, stale: true } : p) }) ?? previous);
+      setPlaces(previous => value ?? (target && previous && { ...previous, places: previous.places.map(p => p.key === target.key ? unreached(p) : p) }) ?? previous);
+      // A navigation is a new Overview pass for Recent activity; the scoped polls that follow are not.
+      if (navigate && target) setActivityRevision(v => v + 1);
       // Scoped reads include other places' cached records; only this destination or Send can keep them polling.
       if (target && (seen?.agents.some(a => a.record?.verdict === 'running') || value?.unobserved.some(a => a.id === sendId && a.verdict === 'running'))) timer = setTimeout(() => { void list(); }, 500);
       // Presence supersedes the initial check; polling still preserves disclosure and focus choices.
@@ -216,6 +232,9 @@ export default function Overview({ onNewAgent, active, runBusy, localAiConnected
     {empty ? <>
       <div className="card overview-empty"><h2>No agents yet</h2><p>Make an agent, or start from web-reader, the example that answers from a web page. Agents you test or send show up here, with their results in each place.</p>
         <div className="overview-card-actions">{onNewAgent && <Button kind="primary" size="large" onClick={onNewAgent}>New agent</Button>}<Button size="large" onClick={onOpenExample}>Open web-reader</Button></div></div>
-    </> : <div className={rows.length ? 'overview-list overview-table' : 'overview-list'}>{rows.map(row => <AgentListRow key={row.key} row={row} actions={actions} reveal={reveal} onToggle={() => setReveal(undefined)} />)}{!rows.length && built.cards.length > 0 && <p className="empty-state">No agents match these filters.</p>}</div>}
+    </> : <>
+      <div className={rows.length ? 'overview-list overview-table' : 'overview-list'}>{rows.map(row => <AgentListRow key={row.key} row={row} actions={actions} reveal={reveal} onToggle={() => setReveal(undefined)} />)}{!rows.length && built.cards.length > 0 && <p className="empty-state">No agents match these filters.</p>}</div>
+      <RecentActivity active={active} places={places} revision={activityRevision} onShowAgent={showAgent} onCheck={actions.onCheck} />
+    </>}
   </section>;
 }

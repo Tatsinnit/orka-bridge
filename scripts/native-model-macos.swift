@@ -522,7 +522,9 @@ for (width, height, size) in [(1280, 800, "wide"), (540, 640, "minimum")] {
         }
         _ = try capture("local-overview-ai-disconnected-expanded-run-\(size)", ["web-reader", "This computer", "Run tests"])
     } else {
-        _ = try capture("local-overview-ai-disconnected-expanded-\(size)", ["Your agents", "web-reader", "This computer", "Run tests"])
+        require(visibleButton("Run tests web-reader"), "Without connected AI, Overview must show local Run in view")
+        // Vision misreads the dimmed disabled label depending on the rest of the frame; its placement is checked above.
+        _ = try capture("local-overview-ai-disconnected-expanded-\(size)", ["Your agents", "web-reader", "This computer"])
     }
     setOverviewExpanded("web-reader", false)
 }
@@ -1247,6 +1249,13 @@ func waitForButton(_ label: String) {
     require(false, "Native Chat action did not become available: \(label)")
 }
 // Presence checks for state assertions; unlike enabledButton these include disabled controls.
+func visibleButton(_ label: String) -> Bool {
+    nativeElements().contains { element in
+        ["AXButton", "AXCheckBox"].contains(attribute(element, "AXRole") as? String ?? "")
+            && ["AXTitle", "AXDescription"].contains(where: { attribute(element, $0) as? String == label })
+            && nativeBounds(element).map { $0.width > 1 && $0.height > 1 && window()!.1.contains($0) } == true
+    }
+}
 // A fixture reload with something set up opens on Home; continue from Clusters as a person would.
 // Only a reload changes the page, so an optional reload that doesn't come leaves Clusters as it was.
 func reopenedOnHome(required: Bool = true) {
