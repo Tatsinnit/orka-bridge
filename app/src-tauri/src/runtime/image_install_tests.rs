@@ -71,8 +71,8 @@ fn factory_for(path: &std::path::Path, disk: &[u8], target: ImageTarget) -> Veri
         asset_base: "https://fixture.invalid/".into(),
         redirect_origins: vec![],
         limits: TransferLimits {
-            compressed_bytes: 8192,
-            disk_bytes: 1024 * 1024,
+            compressed_bytes: (compressed.len() as u64).max(8192),
+            disk_bytes: (disk.len() as u64).max(1024 * 1024),
             kernel_bytes: 8192,
             initrd_bytes: 8192,
         },
@@ -235,6 +235,79 @@ async fn mac_interrupted_clone_is_rehashed_and_reused_on_retry() {
         device_offset(&private),
         device_offset(&image.open_disk().unwrap())
     );
+}
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_copy_resumes_exactly_around_the_large_disk_threshold() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Each side of the 32 MiB switch to 1 MiB chunks, one ending in a partial final chunk.
+    for len in [
+        32 * 1024 * 1024 - 1,
+        32 * 1024 * 1024,
+        32 * 1024 * 1024 + 12_345,
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let disk: Vec<u8> = (0..len).map(|i| (i % 241) as u8 + 1).collect();
+        let image = factory_with_disk(temp.path(), &disk);
+        let path = temp.path().join("install");
+        let (root, lock) = owner(&path);
+        let mut target = InstallationImageTarget::from_owned_installation(
+            &root,
+            &lock,
+            Uuid::parse_str("12345678-1234-4234-8234-123456789abc").unwrap(),
+            ImageTarget::WindowsAmd64,
+            &image.image().identity().state_compatibility_id,
+            true,
+        );
+        let chunks = Arc::new(AtomicUsize::new(0));
+        let counted = chunks.clone();
+        target.point = Some(Arc::new(move |p| {
+            if p == "copy-chunk" && counted.fetch_add(1, Ordering::SeqCst) == 2 {
+                Err(ImageError::Cancelled)
+            } else {
+                Ok(())
+            }
+        }));
+        let (_sender, closed) = tokio::sync::watch::channel(false);
+        assert_eq!(
+            materialize_image(&image, &target, closed.clone(), |_| {})
+                .await
+                .err(),
+            Some(ImageError::Cancelled)
+        );
+        target.point = None;
+        let events = std::sync::Mutex::new(Vec::new());
+        let installed =
+            materialize_image(&image, &target, closed, |e| events.lock().unwrap().push(e))
+                .await
+                .unwrap();
+        assert_eq!(
+            std::fs::read(path.join(installed.disk_path())).unwrap(),
+            disk
+        );
+        let events = events.into_inner().unwrap();
+        let retained = events.iter().find_map(|e| match e {
+            ImageProgress::Retained { bytes, .. } => Some(*bytes),
+            _ => None,
+        });
+        assert!(
+            retained.is_some_and(|bytes| bytes > 0),
+            "{len}: {retained:?}"
+        );
+        let copied: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                ImageProgress::Materializing { bytes, total } => Some((*bytes, *total)),
+                _ => None,
+            })
+            .collect();
+        assert!(copied.windows(2).all(|w| w[0].0 <= w[1].0), "{len}");
+        assert!(copied.iter().all(|(bytes, total)| bytes <= total), "{len}");
+        assert!(
+            copied.last().is_some_and(|(bytes, total)| bytes == total),
+            "{len}"
+        );
+    }
 }
 #[path = "image_install_boundary_tests.rs"]
 mod boundary;

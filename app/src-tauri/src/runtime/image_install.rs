@@ -953,6 +953,16 @@ fn copy(
                 total,
             })
             .map_err(|_| ImageError::Cancelled)?;
+        #[cfg(windows)]
+        let mut buffer = vec![
+            0;
+            if bytes >= 32 * 1024 * 1024 {
+                1024 * 1024
+            } else {
+                65536
+            }
+        ];
+        #[cfg(not(windows))]
         let mut buffer = [0; 65536];
         loop {
             context.stop()?;

@@ -185,15 +185,53 @@ impl VerifiedWindowsInputs {
         self.check_runtime().map(|_| ())
     }
     fn check_runtime(&self) -> Result<Vec<File>, RuntimeError> {
+        let workers = std::thread::available_parallelism().map_or(1, usize::from);
+        self.check_runtime_with(workers)
+    }
+    fn check_runtime_with(&self, workers: usize) -> Result<Vec<File>, RuntimeError> {
         let names: BTreeSet<_> = self.inventory.iter().map(|r| r.name.clone()).collect();
         if names != inventory(&self.paths.runtime)? {
             return Err(invalid());
         }
-        self.inventory
-            .iter()
-            .map(|r| checked(&self.paths.runtime.join(&r.name), r.bytes, &r.sha256))
-            .collect()
+        let verify = |r: &FilePin| checked(&self.paths.runtime.join(&r.name), r.bytes, &r.sha256);
+        let workers = workers.min(6).min(self.inventory.len());
+        if workers <= 1 || self.inventory.len() < 16 {
+            return self.inventory.iter().map(verify).collect();
+        }
+        let mut jobs: Vec<_> = self.inventory.iter().enumerate().collect();
+        jobs.sort_unstable_by_key(|(_, row)| std::cmp::Reverse(row.bytes));
+        let mut batches = vec![(0u64, Vec::new()); workers];
+        for job in jobs {
+            let (size, batch) = batches
+                .iter_mut()
+                .min_by_key(|(size, batch)| (*size, batch.len()))
+                .ok_or_else(invalid)?;
+            *size = size.saturating_add(job.1.bytes);
+            batch.push(job);
+        }
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for (_, batch) in batches {
+                let task = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    batch
+                        .into_iter()
+                        .map(|(i, row)| (i, verify(row)))
+                        .collect::<Vec<_>>()
+                })?;
+                handles.push(task);
+            }
+            let mut results = Vec::with_capacity(self.inventory.len());
+            for handle in handles {
+                results.extend(handle.join().map_err(|_| invalid())?);
+            }
+            in_inventory_order(results)
+        })
     }
+}
+/// Files in inventory order, or the first failure in inventory order whatever the batching.
+fn in_inventory_order<T, E>(mut results: Vec<(usize, Result<T, E>)>) -> Result<Vec<T>, E> {
+    results.sort_unstable_by_key(|(i, _)| *i);
+    results.into_iter().map(|(_, result)| result).collect()
 }
 pub fn verify_windows_inputs(
     pin: &ReviewedWindowsPin,
@@ -448,5 +486,84 @@ mod prerequisite_tests {
                 "{hypervisor:?} / {firmware:?} / {feature:?}"
             );
         }
+    }
+}
+#[cfg(test)]
+mod runtime_check_tests {
+    use super::*;
+    fn pins(root: &Path, count: usize) -> Vec<FilePin> {
+        let mut pins = Vec::new();
+        for i in 0..count {
+            let name = match i {
+                0 => "bin/qemu-system-x86_64.exe".to_owned(),
+                1 => "bin/qemu-img.exe".to_owned(),
+                _ => format!("share/file-{i:02}.bin"),
+            };
+            // Varied sizes make the size-balanced batches differ from inventory order.
+            let data: Vec<u8> = (0..1 + (i * 7919) % 50_000)
+                .map(|b| (b + i) as u8)
+                .collect();
+            let path = root.join(&name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, &data).unwrap();
+            pins.push(FilePin {
+                name,
+                bytes: data.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(&data)),
+            });
+        }
+        pins
+    }
+    fn inputs(root: &Path, pins: &[FilePin]) -> VerifiedWindowsInputs {
+        VerifiedWindowsInputs {
+            paths: WindowsInputPaths {
+                runtime: root.to_owned(),
+                kernel: PathBuf::new(),
+                initrd: PathBuf::new(),
+                factory: PathBuf::new(),
+            },
+            inventory: pins.to_vec(),
+            _held: Vec::new(),
+        }
+    }
+    #[test]
+    fn batched_checks_return_every_retained_file_in_inventory_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let pins = pins(temp.path(), 40);
+        let inputs = inputs(temp.path(), &pins);
+        for workers in [1, 2, 4, 6, 64] {
+            let files = inputs.check_runtime_with(workers).unwrap();
+            let sizes: Vec<_> = files.iter().map(|f| f.metadata().unwrap().len()).collect();
+            let expected: Vec<_> = pins.iter().map(|p| p.bytes).collect();
+            assert_eq!(sizes, expected, "{workers} workers");
+        }
+    }
+    #[test]
+    fn a_bad_digest_in_any_batch_is_refused_at_every_worker_count() {
+        let temp = tempfile::tempdir().unwrap();
+        let pins = pins(temp.path(), 40);
+        for bad in [2, 17, 39] {
+            let mut changed = pins.clone();
+            changed[bad].sha256 = format!("{:x}", Sha256::digest(b"another file"));
+            let inputs = inputs(temp.path(), &changed);
+            for workers in [1, 2, 4, 6, 64] {
+                assert!(
+                    inputs.check_runtime_with(workers).is_err(),
+                    "file {bad} with {workers} workers"
+                );
+            }
+        }
+    }
+    #[test]
+    fn the_first_failure_in_inventory_order_is_the_one_reported() {
+        let results = vec![
+            (3, Err("third")),
+            (1, Ok(1)),
+            (2, Err("second")),
+            (0, Ok(0)),
+        ];
+        assert_eq!(in_inventory_order(results), Err("second"));
+        let results: Vec<(usize, Result<_, &str>)> = vec![(2, Ok(2)), (0, Ok(0)), (1, Ok(1))];
+        assert_eq!(in_inventory_order(results), Ok(vec![0, 1, 2]));
     }
 }
