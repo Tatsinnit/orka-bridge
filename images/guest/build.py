@@ -71,6 +71,12 @@ UNUSED_PACKAGES = (
     "python3-yaml", "qemu-utils", "reportbug", "screen", "ssh-import-id", "sudo", "tcpdump", "traceroute",
     "unattended-upgrades", "vim", "vim-common", "vim-runtime", "vim-tiny", "wget",
 )
+ARM64_UNUSED_PACKAGES = (
+    "binutils", "binutils-aarch64-linux-gnu", "binutils-common", "git", "git-man", "libbinutils", "libctf-nobfd0",
+    "libctf0", "liberror-perl", "libgprofng0", "libintl-perl", "libintl-xs-perl", "libmodule-find-perl",
+    "libperl5.36", "libproc-processtable-perl", "libsort-naturally-perl", "libterm-readkey-perl", "needrestart",
+    "perl", "perl-modules-5.36",
+)
 
 
 def encoded(value):
@@ -228,8 +234,23 @@ def customize_commands(packages, architecture):
     commands += [
         "run-command printf '#!/bin/sh\\nexit 101\\n' > /usr/sbin/policy-rc.d; chmod 755 /usr/sbin/policy-rc.d",
         "run-command DEBIAN_FRONTEND=noninteractive dpkg --force-confold -i /var/cache/bridge-packages/*.deb",
+    ]
+    unused = UNUSED_PACKAGES
+    if architecture == "arm64":
+        unused += ARM64_UNUSED_PACKAGES
+        kernel = VERSIONS["arm64Kernel"]
+        obsolete = ("linux-image-arm64", "linux-image-6.1.0-54-arm64")
+        require(kernel["package"] not in obsolete, "cannot purge the selected ARM kernel")
+        release = kernel["release"]
+        commands.append(
+            "run-command test -s /boot/initrd.img-" + release
+            + " && test -s /lib/modules/" + release + "/modules.dep"
+            + " && echo '" + kernel["kernelSha256"] + "  /boot/vmlinuz-" + release + "' | sha256sum -c -"
+            + " && DEBIAN_FRONTEND=noninteractive dpkg --purge " + " ".join(obsolete)
+        )
+    commands += [
         # sudo's pre-removal script refuses when root has no password unless told the removal is intended.
-        "run-command DEBIAN_FRONTEND=noninteractive SUDO_FORCE_REMOVE=yes dpkg --purge " + " ".join(UNUSED_PACKAGES),
+        "run-command DEBIAN_FRONTEND=noninteractive SUDO_FORCE_REMOVE=yes dpkg --purge " + " ".join(unused),
         "run-command rm /usr/sbin/policy-rc.d; rm -rf /var/cache/bridge-packages",
         "run-command " + UNREAD_PATHS,
         "run-command systemctl mask cloud-init-main.service cloud-init-network.service cloud-init.service cloud-init-local.service cloud-config.service cloud-final.service ssh.service ssh.socket serial-getty@.service getty@.service swap.target systemd-hibernate.service systemd-hybrid-sleep.service systemd-coredump.socket systemd-machine-id-commit.service systemd-suspend-then-hibernate.service",

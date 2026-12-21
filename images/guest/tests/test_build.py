@@ -280,16 +280,39 @@ class BuildTests(unittest.TestCase):
         self.assertIn("--removable --no-nvram", joined)
         self.assertNotIn("kind create", joined)
 
+    def test_only_arm64_retires_the_base_kernel_after_verifying_its_replacement(self):
+        kernel = self.api.VERSIONS["arm64Kernel"]
+        commands = self.api.customize_commands([], "arm64")
+        install = next(i for i, c in enumerate(commands) if "dpkg --force-confold -i" in c)
+        retire = next(i for i, c in enumerate(commands) if "dpkg --purge linux-image-arm64 " in c)
+        self.assertLess(install, retire)
+        self.assertLess(retire, next(i for i, c in enumerate(commands) if "update-initramfs" in c))
+        guard, packages = commands[retire].split(" && DEBIAN_FRONTEND=noninteractive dpkg --purge ")
+        self.assertIn("test -s /boot/initrd.img-" + kernel["release"], guard)
+        self.assertIn("test -s /lib/modules/" + kernel["release"] + "/modules.dep", guard)
+        self.assertIn(kernel["kernelSha256"] + "  /boot/vmlinuz-" + kernel["release"] + "' | sha256sum -c -", guard)
+        self.assertEqual(["linux-image-arm64", "linux-image-6.1.0-54-arm64"], packages.split())
+        self.assertNotIn(kernel["package"], packages.split())
+        self.assertNotIn("linux-image-", " ".join(self.api.customize_commands([], "amd64")))
+        with patch.dict(kernel, {"package": "linux-image-6.1.0-54-arm64"}):
+            with self.assertRaisesRegex(ValueError, "selected ARM kernel"):
+                self.api.customize_commands([], "arm64")
+
     def test_unused_base_packages_are_purged_before_the_initramfs_is_built(self):
-        purged = self.api.UNUSED_PACKAGES
-        self.assertEqual(sorted(set(purged)), list(purged))
+        common = self.api.UNUSED_PACKAGES
+        extra = self.api.ARM64_UNUSED_PACKAGES
+        self.assertEqual(sorted(set(common)), list(common))
+        self.assertEqual(sorted(set(extra)), list(extra))
+        self.assertTrue(set(common).isdisjoint(extra))
+        self.assertTrue({"git", "binutils-aarch64-linux-gnu", "needrestart", "perl"} <= set(extra))
         for kept in ("docker.io", "containerd", "runc", "tini", "jq", "python3", "python3-minimal", "python3.11",
                      "systemd", "udev", "iptables", "apparmor", "kmod", "util-linux", "e2fsprogs", "initramfs-tools",
-                     "grub-common", "grub-efi-amd64-bin", "grub-efi-arm64-bin", "dpkg", "apt", "ca-certificates"):
-            self.assertNotIn(kept, purged)
+                     "grub-common", "grub-efi-amd64-bin", "grub-efi-arm64-bin", "dpkg", "apt", "ca-certificates", "perl-base"):
+            self.assertNotIn(kept, common + extra)
         for architecture in ("amd64", "arm64"):
             with self.subTest(architecture=architecture):
                 commands = self.api.customize_commands([self.root / "docker.deb"], architecture)
+                purged = common + extra if architecture == "arm64" else common
                 purge = commands.index("run-command DEBIAN_FRONTEND=noninteractive SUDO_FORCE_REMOVE=yes dpkg --purge " + " ".join(purged))
                 install = next(i for i, c in enumerate(commands) if "dpkg --force-confold -i" in c)
                 # Purged under the same policy-rc.d as the install, so no maintainer script starts or stops a service.

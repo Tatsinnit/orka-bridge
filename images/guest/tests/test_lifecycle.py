@@ -6,6 +6,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from threading import Barrier, Event, Lock, Timer
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -59,6 +60,7 @@ class LifecycleTests(unittest.TestCase):
         self.journal_at = {}
         self.missing_images = set()
         # Failures the node's image tools give, in order: one per import, and per runtime probe.
+        self.import_lock = Lock()
         self.import_failures = []
         self.runtime_failures = 0
         self.explained = []
@@ -113,8 +115,10 @@ class LifecycleTests(unittest.TestCase):
         if 'version' in argv and 'ctr' in argv and self.runtime_failures:
             self.runtime_failures -= 1
             raise ValueError('command failed: docker exited 1: ctr: failed to dial "/run/containerd/containerd.sock": connection refused')
-        if 'import' in argv and self.import_failures:
-            raise self.import_failures.pop(0)
+        if 'import' in argv:
+            with self.import_lock:
+                if self.import_failures:
+                    raise self.import_failures.pop(0)
         if (self.state / 'bootstrap.json').exists():
             self.journal_at.setdefault(argv[1] if argv[0] == 'docker' else argv[-1], json.loads((self.state / 'bootstrap.json').read_bytes())['phase'])
         if argv[:2] == ['docker', 'load']:
@@ -544,6 +548,56 @@ class LifecycleTests(unittest.TestCase):
     def imports(self):
         return [a for a, _ in self.calls if 'import' in a]
 
+    def test_imports_overlap_but_install_waits_for_every_exact_image(self):
+        barrier = Barrier(3, timeout=5)
+        lock = Lock()
+        entered, verified = [], []
+        def execute(argv, **kwargs):
+            if 'import' in argv:
+                with lock:
+                    entered.append(kwargs['stdin'])
+                    first = len(entered) <= 3
+                if first:
+                    barrier.wait()
+            if 'install' in argv:
+                self.assertEqual(len(self.manifest['images']), len(verified))
+                self.assertEqual('cache-verified', self.journal()['phase'])
+            result = self.execute(argv, **kwargs)
+            if 'inspecti' in argv:
+                with lock:
+                    verified.append(argv[-1])
+            return result
+        with patch.object(self.api, 'execute', execute):
+            self.assertEqual('infrastructure-ready', self.api.bootstrap(self.lock, self.state)['phase'])
+        self.assertCountEqual(verified, [row['repository'] + '@' + row['manifestDigest'] for row in self.manifest['images']])
+
+    def test_failed_image_job_waits_for_the_other_running_job(self):
+        barrier = Barrier(2, timeout=5)
+        finished = Event()
+        def work(name):
+            barrier.wait()
+            if name == 'first':
+                raise ValueError('image refused')
+            finished.set()
+        with self.assertRaisesRegex(ValueError, 'image refused'):
+            self.api.run_image_jobs(['first', 'second'], work)
+        self.assertTrue(finished.is_set())
+
+    def test_a_failed_image_job_starts_no_queued_job(self):
+        barrier = Barrier(3, timeout=5)
+        release = Event()
+        started = []
+        def work(name):
+            started.append(name)
+            barrier.wait()
+            if name == 'first':
+                raise ValueError('image refused')
+            release.wait(5)
+        Timer(0.5, release.set).start()
+        with self.assertRaisesRegex(ValueError, 'image refused'):
+            self.api.run_image_jobs(['first', 'second', 'third', 'fourth'], work)
+        self.assertCountEqual(['first', 'second', 'third'], started)
+
     def test_the_full_path_waits_for_the_node_runtime_before_importing(self):
         self.runtime_failures = 4
         self.assertEqual('infrastructure-ready', self.api.bootstrap(self.lock, self.state)['phase'])
@@ -572,10 +626,17 @@ class LifecycleTests(unittest.TestCase):
 
     def test_an_image_that_never_imports_is_refused_with_the_nodes_reason(self):
         reason = 'command failed: docker exited 1: ctr: content digest sha256:abc: not found'
-        self.import_failures = [ValueError(reason)] * 3
+        attempts = []
+        def fail_one(argv, **kwargs):
+            if 'import' in argv and kwargs['stdin'].name == 'controller.oci.tar':
+                attempts.append(argv)
+                raise ValueError(reason)
+            return self.execute(argv, **kwargs)
+        patch.object(self.api, 'execute', fail_one).start()
         with patch('sys.stderr'), self.assertRaisesRegex(ValueError, r'^importing \S+ failed 3 times: ' + re.escape(reason) + '$'):
             self.api.bootstrap(self.lock, self.state)
-        self.assertEqual(3, len(self.imports()))
+        self.assertEqual(3, len(attempts))
+        self.assertFalse(any("install" in args for args, _ in self.calls))
         # Two pauses, each longer than the last, and the claim stays withdrawn for Try again.
         self.assertEqual(3 + 6, self.now)
         self.assertEqual('cluster-ready', self.journal()['phase'])
@@ -589,13 +650,15 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual('cluster-ready', self.journal()['phase'])
 
     def test_a_runtime_lost_after_a_failed_import_is_waited_for_again(self):
-        original = self.execute
+        injected = False
         def lost(argv, **kwargs):
-            if 'import' in argv and not self.imports():
+            nonlocal injected
+            if 'import' in argv and kwargs['stdin'].name == 'controller.oci.tar' and not injected:
+                injected = True
                 self.runtime_failures = 2
                 self.calls.append((argv, None))
                 raise ValueError('command failed: docker exited 1: ctr: connection reset')
-            return original(argv, **kwargs)
+            return self.execute(argv, **kwargs)
         patch.object(self.api, 'execute', lost).start()
         with patch('sys.stderr'):
             self.assertEqual('infrastructure-ready', self.api.bootstrap(self.lock, self.state)['phase'])
