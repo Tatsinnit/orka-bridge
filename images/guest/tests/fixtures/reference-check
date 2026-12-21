@@ -12,8 +12,8 @@ state=/var/lib/bridge
 [ "$(findmnt -rn -T /var/lib/docker -o TARGET)" = /var/lib/docker ]
 [ "$(findmnt -rn -T /var/lib/containerd -o TARGET)" = /var/lib/containerd ]
 [ "$(docker info --format '{{.DockerRootDir}}')" = /var/lib/bridge/docker ]
-ctr version >/dev/null
-ctr namespaces list >/dev/null
+systemctl is-active --quiet containerd.service
+[ -S /run/containerd/containerd.sock ]
 [ -d /var/lib/bridge/containerd/io.containerd.metadata.v1.bolt ]
 [ -c /dev/virtio-ports/ai.orka.bridge.control ]
 [ "$(stat -Lc %a /dev/virtio-ports/ai.orka.bridge.control)" = 600 ]

@@ -1,0 +1,96 @@
+{
+  "schemaVersion": "bridge-guest-ci-sources/v1",
+  "architecture": "amd64",
+  "files": [
+    {
+      "use": "package",
+      "name": "debian-base",
+      "version": "20261026-2643",
+      "path": "base/debian-12-genericcloud-amd64-20261026-2643.qcow2",
+      "url": "https://cloud.debian.org/images/cloud/bookworm/20261026-2643/debian-12-genericcloud-amd64-20261026-2643.qcow2",
+      "bytes": 349831168,
+      "sha256": "24036a8b79cbb11d809752c60f2f885b1a3b02b1d663faa0b648eb87bd7a256e"
+    },
+    {
+      "use": "package",
+      "name": "containerd",
+      "version": "1.6.20~ds1-1+deb12u3",
+      "path": "debs/containerd_1.6.20~ds1-1+deb12u3_amd64.deb",
+      "url": "https://snapshot.debian.org/file/e02e060cfddc39750c77c0be214518335f8b82f1/containerd_1.6.20~ds1-1%2Bdeb12u3_amd64.deb",
+      "bytes": 25903404,
+      "sha256": "8669d264eeb0fcdb4a0b1ba436ab88ec5dafde4a66e1278ec279d830db4c2216"
+    },
+    {
+      "use": "package",
+      "name": "docker.io",
+      "version": "20.10.24+dfsg1-1+deb12u1+b6",
+      "path": "debs/docker.io_20.10.24+dfsg1-1+deb12u1+b6_amd64.deb",
+      "url": "https://snapshot.debian.org/file/1aba04557d836d5f14c0d701b876d21d0df82b0f/docker.io_20.10.24%2Bdfsg1-1%2Bdeb12u1%2Bb6_amd64.deb",
+      "bytes": 36256664,
+      "sha256": "daf8ff8f7aa53e8533d38e386fcc2a11e8f3891210776fb78a84b98feb4eea0e"
+    },
+    {
+      "use": "package",
+      "name": "jq",
+      "version": "1.6-2.1+deb12u3",
+      "path": "debs/jq_1.6-2.1+deb12u3_amd64.deb",
+      "url": "https://snapshot.debian.org/file/d0e91f6f967992a3754f905777bbfc2b6695fdef/jq_1.6-2.1%2Bdeb12u3_amd64.deb",
+      "bytes": 64432,
+      "sha256": "c25f3fda201207ed98b1d63686f2d81b9dfeb99f1ab2d1d35fb3f7b6a1c107dc"
+    },
+    {
+      "use": "package",
+      "name": "libjq1",
+      "version": "1.6-2.1+deb12u3",
+      "path": "debs/libjq1_1.6-2.1+deb12u3_amd64.deb",
+      "url": "https://snapshot.debian.org/file/51996293168e288eab6bda49dce2fce58bc68de7/libjq1_1.6-2.1%2Bdeb12u3_amd64.deb",
+      "bytes": 136460,
+      "sha256": "5e9a7081ba10ce826f6d3d103aa9b912170c5adc836e2561000733571995dd5b"
+    },
+    {
+      "use": "package",
+      "name": "libonig5",
+      "version": "6.9.8-1",
+      "path": "debs/libonig5_6.9.8-1_amd64.deb",
+      "url": "https://snapshot.debian.org/file/bf3d28afb705a09d553f20a2d6ef929e0c9855c4/libonig5_6.9.8-1_amd64.deb",
+      "bytes": 187828,
+      "sha256": "59ecfce6d88c7c4b09496ce182b3b8303e8e8477664e009b16ae83a09cd12be7"
+    },
+    {
+      "use": "package",
+      "name": "runc",
+      "version": "1.1.5+ds1-1+deb12u1",
+      "path": "debs/runc_1.1.5+ds1-1+deb12u1_amd64.deb",
+      "url": "https://snapshot.debian.org/file/85fff0ba110dadd9ffa540c5d2a81e89023718dc/runc_1.1.5%2Bds1-1%2Bdeb12u1_amd64.deb",
+      "bytes": 2709960,
+      "sha256": "a00351f8c0318de0b424ecf5cd0fdb69880a89f3511cae4f6fff7de3e57881c5"
+    },
+    {
+      "use": "package",
+      "name": "tini",
+      "version": "0.19.0-1+b3",
+      "path": "debs/tini_0.19.0-1+b3_amd64.deb",
+      "url": "https://snapshot.debian.org/file/0a25fe1427245a7cc22be690e397578f1eef5f75/tini_0.19.0-1%2Bb3_amd64.deb",
+      "bytes": 267204,
+      "sha256": "7d1947665fa40e55f218fefad773dc6de66458d0b39eaa292cdcadfc7c996632"
+    },
+    {
+      "use": "tool",
+      "name": "kind",
+      "version": "v0.33.0",
+      "path": "tools/kind",
+      "url": "https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64",
+      "bytes": 10530942,
+      "sha256": "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d"
+    },
+    {
+      "use": "chart-fixture",
+      "name": "kmx-offline-3cb1-install",
+      "version": "eb872e8ba1ea5d28ba4640ef5004715eae2e35b4",
+      "path": "kmx/offline-3cb1-install.json",
+      "url": "https://raw.githubusercontent.com/kaimahi-agents/kaimahi/eb872e8ba1ea5d28ba4640ef5004715eae2e35b4/internal/kmx/app/testdata/offline-3cb1-install.json",
+      "bytes": 388566,
+      "sha256": "441d2b19a8bbec58c080b92adfa9eaa3daad64655c71acb978e83a83e689dc81"
+    }
+  ]
+}
