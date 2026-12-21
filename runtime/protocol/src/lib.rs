@@ -29,6 +29,17 @@ pub const MAX_CHUNK: usize = 32 * 1024;
 pub const STATE_BYTES: u64 = 34_359_738_368;
 /// Guest RAM allocated by every native launcher (6 GiB).
 pub const MEMORY_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+/// Fewest virtual CPUs a Windows guest gets; also the count when the host is unknown.
+pub const WINDOWS_MIN_CPUS: usize = 4;
+/// Most virtual CPUs a Windows guest gets, however many the host has.
+pub const WINDOWS_MAX_CPUS: usize = 6;
+
+/// Half the host's logical processors, kept between the Windows minimum and maximum.
+pub fn windows_guest_cpus(host_logical: Option<std::num::NonZeroUsize>) -> usize {
+    host_logical.map_or(WINDOWS_MIN_CPUS, |n| {
+        (n.get() / 2).clamp(WINDOWS_MIN_CPUS, WINDOWS_MAX_CPUS)
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

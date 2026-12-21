@@ -21,7 +21,9 @@ setup. The VM runs locally, but model requests go to Copilot over the internet.
 ## Prerequisites
 
 - Windows 10 or later on x64, or macOS 13 or later on Apple silicon.
-- The VM uses 6 GiB RAM and four virtual CPUs; leave memory for other apps.
+- The VM uses 6 GiB RAM and four virtual CPUs on a Mac. On Windows it gets half
+  the PC's logical processors, at least four and at most six. Leave memory for
+  other apps.
 - Windows: enable hardware virtualization and **Windows Hypervisor Platform**
   in **Turn Windows features on or off**; restart if asked. Ask your
   administrator if needed. Bridge uses WHPX, not WSL.

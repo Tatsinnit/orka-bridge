@@ -144,11 +144,14 @@ pub fn launch_argv(
         args.push(b);
     };
     pair("-L", qemu_path(&inputs.paths.runtime.join("share/qemu")));
+    let cpus =
+        bridge_runtime_protocol::windows_guest_cpus(std::thread::available_parallelism().ok())
+            .to_string();
     for (a, b) in [
         ("-machine", "pc-q35-11.0,usb=off"),
         ("-accel", "whpx"),
         ("-cpu", "host"),
-        ("-smp", "4"),
+        ("-smp", cpus.as_str()),
         ("-rtc", "base=utc"),
         ("-display", "none"),
         ("-vga", "none"),

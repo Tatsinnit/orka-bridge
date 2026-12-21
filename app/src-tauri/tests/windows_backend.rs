@@ -418,6 +418,11 @@ fn os_root_is_not_installation_uuid_and_launch_vector_is_fixed() {
     let strs: Vec<_> = args.iter().map(|x| x.to_str().unwrap()).collect();
     let value = |key| strs[strs.iter().position(|x| *x == key).unwrap() + 1];
     assert_eq!(value("-m"), "6144");
+    assert_eq!(
+        value("-smp"),
+        bridge_runtime_protocol::windows_guest_cpus(std::thread::available_parallelism().ok())
+            .to_string()
+    );
     assert_eq!(value("-append"), spec.image.command_line());
     assert_eq!(
         value("-serial"),
