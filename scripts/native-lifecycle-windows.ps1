@@ -260,7 +260,47 @@ function Test-NativeReady {
     try { $startup = $reader.ReadToEnd() } finally { $reader.Dispose() }
     return $startup.Contains('bridge-startup: ready')
 }
-function Start-Bridge {
+function Assert-BridgeRunning([string]$Stage) {
+    if ($script:app.HasExited) { throw "Bridge exited with code $($script:app.ExitCode) $Stage" }
+}
+# Tauri builds the configured window, including WebView2's environment and
+# controller, before the setup hook writes `ready`. With a new WebView2 profile
+# on a hosted runner that has taken 6-35 s; with an existing profile, under 1 s.
+# Native readiness and the first Clusters lookup share one launch budget, in
+# Wait-For's 100 ms attempts, so each phase reports its own failure without
+# extending the startup deadline.
+function Wait-NativeReady {
+    Write-StartupEvent 'native-ready-wait-begin'
+    $budget = $script:startupAttempts
+    while ($true) {
+        # Read the marker before the exit state, so a ready-then-exit launch fails here too.
+        $ready = Test-NativeReady
+        if ($script:app.HasExited) {
+            Write-StartupEvent 'native-ready-wait-failed'
+            Assert-BridgeRunning $(if ($ready) { 'after native startup was ready' } else { 'before native startup was ready' })
+        }
+        if ($ready) { break }
+        if ($script:startupAttempts -le 0) {
+            Write-StartupEvent 'native-ready-wait-failed'
+            throw "Native startup was not ready within the $($budget / 10) s launch budget"
+        }
+        Start-Sleep -Milliseconds 100
+        $script:startupAttempts--
+    }
+    Write-StartupEvent 'native-ready-wait-ended'
+}
+function Get-StartupAttempts { [Math]::Max(1, $script:startupAttempts) }
+function Find-BridgeFrame {
+    Assert-BridgeRunning 'before its main window appeared'
+    $h = [IntPtr]::Zero
+    # $null becomes an empty C# string; NullString passes a native null class.
+    while (($h = [NativeWalk]::FindWindowEx([IntPtr]::Zero, $h, [NullString]::Value, 'Bridge')) -ne [IntPtr]::Zero) {
+        [uint32]$owner = 0
+        [NativeWalk]::GetWindowThreadProcessId($h, [ref]$owner) | Out-Null
+        if ($owner -eq $script:app.Id -and [NativeWalk]::IsWindowVisible($h)) { return $h }
+    }
+}
+function Start-Bridge([int]$StartupAttempts = 100) {
     if ((Test-Path $selected) -or (Test-Path $vmData)) { throw 'Saved local selection or VM data appeared; refusing to resume a VM' }
     $script:window = $null
     $script:desktop = $null
@@ -271,22 +311,19 @@ function Start-Bridge {
     $script:startupLog = Join-Path $script:themeOutput "app-$([Guid]::NewGuid().ToString('N')).err.log"
     Write-StartupEvent 'launch-begin'
     $script:app = Start-Process $Executable -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $script:themeOutput "app-$([Guid]::NewGuid().ToString('N')).out.log") -RedirectStandardError $script:startupLog
+    # Cache the process handle now, so ExitCode stays readable after an early exit.
+    $null = $script:app.Handle
     Write-StartupEvent 'launch-returned'
     # Process.MainWindowHandle can select Tao's hidden event target. Identify
     # the real app frame by its configured title and this launch's process ID.
-    $script:hwnd = Wait-For 'Main native window did not appear' {
-        $h = [IntPtr]::Zero
-        # $null becomes an empty C# string; NullString passes a native null class.
-        while (($h = [NativeWalk]::FindWindowEx([IntPtr]::Zero, $h, [NullString]::Value, 'Bridge')) -ne [IntPtr]::Zero) {
-            [uint32]$owner = 0
-            [NativeWalk]::GetWindowThreadProcessId($h, [ref]$owner) | Out-Null
-            if ($owner -eq $script:app.Id -and [NativeWalk]::IsWindowVisible($h)) { return $h }
-        }
-    }
+    $script:hwnd = Wait-For 'Main native window did not appear' { Find-BridgeFrame }
     # This is first observation of the frame, not its producer-side creation time.
     Write-StartupEvent 'frame-observed'
+    $script:startupAttempts = $StartupAttempts
+    Wait-NativeReady
 }
 function Find-ReadyClusters {
+    Assert-BridgeRunning 'before Clusters appeared'
     if (!$script:window) {
         # Keep the original frame and control waits separate. Native setup proves
         # controller construction finished; the Clusters control, not page-load
@@ -432,11 +469,11 @@ try {
         New-Item -ItemType Directory -Force $script:themeOutput | Out-Null
         foreach ($name in $prior.Keys) { Set-ItemProperty $personalize $name ([int]($theme -eq 'light')) }
         Broadcast-Theme
-        Start-Bridge
+        Start-Bridge 600
         $script:originalPid = $script:app.Id
         Write-StartupEvent 'clusters-wait-begin'
         try {
-            $clusters = Wait-For 'Clusters button missing' { Find-ReadyClusters } 600
+            $clusters = Wait-For 'Clusters button missing' { Find-ReadyClusters } (Get-StartupAttempts)
             Write-StartupEvent 'clusters-found'
         } catch {
             Write-StartupEvent 'clusters-wait-failed'
@@ -646,7 +683,7 @@ assertions: []
         Press $commands[1]; Wait-Exit
         # Idle Close is terminal: this launch has no saved selection or native Ready.
         Start-Bridge
-        Wait-For 'Clusters button missing after idle relaunch' { Find-ReadyClusters } | Out-Null
+        Wait-For 'Clusters button missing after idle relaunch' { Find-ReadyClusters } (Get-StartupAttempts) | Out-Null
         [NativeWalk]::PostMessage($script:hwnd, 0x112, [IntPtr]0xf060, [IntPtr]::Zero) | Out-Null
         Wait-Exit
         $afterNoticeMarker = if (Test-Path $noticeMarker) { [Convert]::ToBase64String([IO.File]::ReadAllBytes($noticeMarker)) } else { $null }

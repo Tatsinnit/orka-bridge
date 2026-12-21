@@ -823,7 +823,7 @@ for (const intent of ['pending', 'attempted']) {
   const local = new Map([['bridge.firstTest.v1', intent === 'pending' ? 'attempted' : 'pending']]);
   const session = new Map([['bridge.fixture.upgradeIntent', intent]]);
   const storage = map => ({ getItem: key => map.get(key) ?? null, setItem: (key, value) => map.set(key, value), removeItem: key => map.delete(key) });
-  const context = { localStorage: storage(local), sessionStorage: storage(session) };
+  const context = { localStorage: storage(local), sessionStorage: storage(session), window: { fetch() {} } };
   vm.runInNewContext(upgradeBootstrap, context);
   assert.equal(local.get('bridge.firstTest.v1'), intent);
   assert.equal(session.has('bridge.fixture.upgradeIntent'), false);
