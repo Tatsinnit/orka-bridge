@@ -443,6 +443,33 @@ early endpoint sets from the host.
 This marker is not authority on its own: every run rechecks ownership, and a run that
 reuses the cluster rechecks its identity and health, not its caches or kmx's install checks.
 
+The lifecycle writes a root-owned, mode 0600 `/var/lib/bridge/cluster.json` under
+the bootstrap lock. A kind workspace without one, new or old, receives it only
+after kmx accepts the kubeconfig binding and credential mount and the node
+identity checks pass, on both the reuse and full paths. The lifecycle refuses an
+existing file that disagrees with the image profile or installation. Keep the
+descriptor with the workspace. It contains no credentials or command names.
+
+| Field | kind | k3s-host |
+| --- | --- | --- |
+| schemaVersion | bridge-cluster/v1 | bridge-cluster/v1 |
+| installationId | canonical lowercase UUID | canonical lowercase UUID |
+| backend | kind | k3s-host |
+| context | kind-bridge-`ID` | k3s-bridge-`ID` |
+| nodeName | bridge-`ID`-control-plane | bridge-`ID` |
+| kubeconfig | /var/lib/bridge/kubeconfig | /var/lib/bridge/kubeconfig |
+| runtimeSocket | /var/run/docker.sock | /run/k3s/containerd/containerd.sock |
+
+`ID` denotes the same UUID without hyphens. The serving guest starts before
+infrastructure setup, so it binds the descriptor on the first cluster operation
+and shares that binding across Run, Chat, model management and agent listing.
+Version checks need no cluster. Older desktop builds pass the installation's
+kind selector for Overview. The guest validates that selector and uses the bound
+context. It takes the accepted backend from the `engine` field of the image's own
+`inputs.json`, where omitting it means kind, and refuses a descriptor for any
+other backend. The k3s-host contract passes `KMX_CLUSTER_DESCRIPTOR` to kmx and omits
+Docker settings. The kind image still produces and accepts only the kind profile.
+
 The fsynced journal records identity-prepared, cluster-ready, cache-verified,
 orka-ready and infrastructure-ready observations. A nonblocking per-state lock
 serializes operations. Resume may start only exact journaled Docker IDs with the

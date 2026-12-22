@@ -439,11 +439,12 @@ fn serve_ready(
     installation: Uuid,
     ready: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Serving> {
+    let target = bridge_guest::cluster::Target::new(installation);
     let operations = diagnostics::context(
         diagnostics::Context::new("serve", "operations-store-init"),
         bridge_guest::engine::Operations::new(
             root.join("operations"),
-            bridge_guest::engine::GuestRunner::new(installation),
+            bridge_guest::engine::GuestRunner::new(target.clone()),
         ),
     )?;
     let staging = diagnostics::context(
@@ -455,7 +456,7 @@ fn serve_ready(
         operations,
         staging,
         bridge_guest::credentials::CredentialStore::default(),
-        model::ModelLifecycle::new(model::Kmx::new(installation)),
+        model::ModelLifecycle::new(model::Kmx::new(target)),
     ))
 }
 fn run(mode: &str) -> io::Result<()> {

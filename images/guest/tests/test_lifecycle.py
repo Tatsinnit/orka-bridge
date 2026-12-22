@@ -1,8 +1,10 @@
 import importlib
 import json
+import os
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -32,7 +34,7 @@ class LifecycleTests(unittest.TestCase):
         stage_bundle(self.value, source=self.root, out=self.bundle)
         self.lock = json.loads((self.bundle / 'inputs.json').read_bytes())
         self.state = self.root / 'state'
-        self.state.mkdir()
+        self.state.mkdir(mode=0o700)
         self.installation = str(uuid.uuid4())
         (self.state / 'identity.json').write_bytes(encoded({'schemaVersion': 'bridge-state/v1', 'installationId': self.installation}))
         self.calls = []
@@ -160,6 +162,124 @@ class LifecycleTests(unittest.TestCase):
                 raise self.orka_answer
             return self.orka_answer
         return ''
+
+    def test_cluster_descriptor_is_created_once_and_backfills_a_legacy_kind_workspace(self):
+        journal = self.api.bootstrap(self.lock, self.state)
+        path = self.state / 'cluster.json'
+        label = 'bridge-' + self.installation.replace('-', '')
+        self.assertEqual(json.loads(path.read_bytes()), {
+            'schemaVersion': 'bridge-cluster/v1', 'installationId': self.installation,
+            'backend': 'kind', 'context': 'kind-' + label, 'kubeconfig': str(self.state / 'kubeconfig'),
+            'runtimeSocket': '/var/run/docker.sock', 'nodeName': label + '-control-plane',
+        })
+        self.assertEqual(path.stat().st_mode & 0o7777, 0o600)
+        self.assertEqual(path.stat().st_uid, os.geteuid())
+        self.assertFalse(any('KMX_CLUSTER_DESCRIPTOR' in env for _, env in self.calls))
+        inode = path.stat().st_ino
+        self.api.resume(self.lock, self.state)
+        self.assertEqual(inode, path.stat().st_ino)
+        raw = path.read_bytes()
+        path.unlink()
+        self.calls.clear()
+        self.assertEqual(journal, self.api.resume(self.lock, self.state))
+        self.assertEqual(raw, path.read_bytes())
+        self.assertFalse(any('install' in args or 'load' in args for args, _ in self.calls))
+
+    def test_a_missing_descriptor_is_published_only_after_the_cluster_checks_pass(self):
+        path = self.state / 'cluster.json'
+        self.fail_command = 'up'
+        with self.assertRaisesRegex(ValueError, 'injected phase failure'):
+            self.api.bootstrap(self.lock, self.state)
+        self.assertFalse(path.exists())
+        self.fail_command = None
+        (self.state / 'cluster-create.intent').unlink()
+        self.api.bootstrap(self.lock, self.state)
+        path.unlink()
+        # A legacy workspace: neither the reuse path nor the full path gets past kmx's cluster step.
+        self.fail_command = 'up'
+        with self.assertRaisesRegex(ValueError, 'injected phase failure'):
+            self.api.resume(self.lock, self.state)
+        self.assertFalse(path.exists())
+        self.fail_command = None
+        published = []
+        original = self.api.publish_cluster
+        def publish(*args):
+            published.append(any(argv[0] == 'kmx' and 'up' in argv for argv, _ in self.calls))
+            original(*args)
+        self.calls.clear()
+        with patch.object(self.api, 'publish_cluster', publish):
+            self.api.resume(self.lock, self.state)
+            self.assertTrue(path.exists())
+            path.unlink()
+            self.calls.clear()
+            self.api.resume(self.lock, self.state)
+        self.assertEqual([True, True], published)
+        path.unlink()
+        # A node replaced during the cluster step is refused before the descriptor appears.
+        original_execute = self.execute
+        def replaced(argv, **kwargs):
+            result = original_execute(argv, **kwargs)
+            if argv[0] == 'kmx' and 'up' in argv:
+                self.node_id = 'b' * 64
+            return result
+        with patch.object(self.api, 'execute', replaced), self.assertRaisesRegex(ValueError, 'node identity changed'):
+            self.api.resume(self.lock, self.state)
+        self.assertFalse(path.exists())
+
+    def test_untrusted_cluster_descriptors_do_not_run_commands_or_replace_saved_state(self):
+        self.api.bootstrap(self.lock, self.state)
+        self.calls.clear()
+        journal = (self.state / 'bootstrap.json').read_bytes()
+        path = self.state / 'cluster.json'
+        raw = path.read_bytes()
+        data = json.loads(raw)
+        bad = [b'{}', b' ' * 4096 + raw, raw.decode().encode('utf-16'),
+               raw.replace(b'{', b'{"backend":"kind",', 1),
+               encoded(self.api.cluster_descriptor(self.state, self.installation, 'k3s-host'))]
+        for key in [*data, 'unknown']:
+            bad.append(encoded({**data, key: 'other'}))
+        for invalid in bad:
+            path.write_bytes(invalid)
+            with self.assertRaises(ValueError):
+                self.api.resume(self.lock, self.state)
+            self.assertEqual(path.read_bytes(), invalid)
+        self.assertEqual([], self.calls)
+        self.assertEqual(journal, (self.state / 'bootstrap.json').read_bytes())
+
+    def test_descriptor_refuses_unsafe_storage(self):
+        self.api.bootstrap(self.lock, self.state)
+        self.calls.clear()
+        path = self.state / 'cluster.json'
+        path.chmod(0o640)
+        with self.assertRaises(ValueError):
+            self.api.resume(self.lock, self.state)
+        path.chmod(0o600)
+        other = self.state / 'other'
+        os.link(path, other)
+        with self.assertRaises(ValueError):
+            self.api.resume(self.lock, self.state)
+        path.unlink()
+        path.symlink_to(other)
+        with self.assertRaises(OSError):
+            self.api.resume(self.lock, self.state)
+        self.assertEqual([], self.calls)
+        self.assertTrue(path.is_symlink())
+
+    def test_k3s_target_is_installation_scoped_and_has_no_kind_environment(self):
+        root = Path('/var/lib/bridge')
+        target = self.api.cluster_descriptor(root, self.installation, 'k3s-host')
+        label = 'bridge-' + self.installation.replace('-', '')
+        self.assertEqual(target, {
+            'schemaVersion': 'bridge-cluster/v1', 'installationId': self.installation,
+            'backend': 'k3s-host', 'context': 'k3s-' + label, 'kubeconfig': '/var/lib/bridge/kubeconfig',
+            'runtimeSocket': '/run/k3s/containerd/containerd.sock', 'nodeName': label,
+        })
+        env = self.api.environment(root, target)
+        self.assertEqual(env['KUBECONFIG'], '/var/lib/bridge/kubeconfig')
+        self.assertEqual(env['KMX_CLUSTER_DESCRIPTOR'], '/var/lib/bridge/cluster.json')
+        self.assertFalse({'KIND_CLUSTER', 'DOCKER_HOST', 'CONTAINER_ENGINE', 'KIND_EXPERIMENTAL_PROVIDER'} & env.keys())
+        with self.assertRaises(ValueError):
+            self.api.cluster_descriptor(root, self.installation, 'unknown')
 
     def test_only_exact_offline_routes_and_no_provider_or_shadow_installer(self):
         result = self.api.bootstrap(self.lock, self.state)

@@ -78,7 +78,7 @@ impl Orka {
         }
         let mut cleanup = Self {
             kubectl: self.kubectl.clone(),
-            context: self.context.clone(),
+            target: self.target.clone(),
             identity: CLEANUP_IDENTITY,
             rbac: false,
             token: None,

@@ -1,3 +1,4 @@
+use crate::cluster::{Backend, Cluster, Target};
 use bridge_runtime_protocol::*;
 
 const MODEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -21,38 +22,33 @@ pub trait Runner {
     fn execute(&mut self, command: &ModelCommand) -> Outcome;
 }
 pub struct Kmx {
-    installation: Uuid,
+    target: Target,
 }
 impl Kmx {
-    pub fn new(installation: Uuid) -> Self {
-        Self { installation }
+    pub fn new(target: Target) -> Self {
+        Self { target }
     }
-    fn command(&self, command: &ModelCommand) -> std::process::Command {
+    fn command(&self, command: &ModelCommand) -> std::io::Result<std::process::Command> {
         use std::{
             os::unix::process::CommandExt,
             process::{Command, Stdio},
         };
-        let cluster = format!("bridge-{}", self.installation.simple());
+        let cluster = self.target.get()?;
         let mut child = Command::new("/usr/local/bin/kmx");
         child
-            .args(argv(command, &cluster))
+            .args(argv(command, cluster))
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
             .env("HOME", "/root")
             .env("LANG", "C.UTF-8")
             .env("LC_ALL", "C")
-            .env("KUBECONFIG", "/var/lib/bridge/kubeconfig")
-            .env("KMX_HOME", "/var/lib/bridge/kmx")
-            .env("KIND_CLUSTER", cluster)
-            .env("CONTAINER_ENGINE", "docker")
-            .env("KIND_EXPERIMENTAL_PROVIDER", "docker")
-            .env("DOCKER_HOST", "unix:///var/run/docker.sock")
             .current_dir("/")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
-        child
+        cluster.kmx(&mut child, true);
+        Ok(child)
     }
 }
 pub struct ModelLifecycle<R = Kmx> {
@@ -67,7 +63,7 @@ pub struct ModelLifecycle<R = Kmx> {
 impl Runner for Kmx {
     fn execute(&mut self, command: &ModelCommand) -> Outcome {
         let start = std::time::Instant::now();
-        match self.command(command).spawn() {
+        match self.command(command).and_then(|mut child| child.spawn()) {
             Ok(child) => collected_reply(
                 command,
                 crate::engine::collect_diagnostic(child, MODEL_TIMEOUT),
@@ -132,12 +128,12 @@ fn collected_reply(command: &ModelCommand, collected: crate::engine::Collected) 
     }
     out
 }
-fn argv(command: &ModelCommand, cluster: &str) -> Vec<String> {
-    let mut args: Vec<String> = ["--container-engine=docker", "cluster", "orka", "model"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    args.insert(0, format!("--context=kind-{cluster}"));
+fn argv(command: &ModelCommand, cluster: &Cluster) -> Vec<String> {
+    let mut args = vec![format!("--context={}", cluster.context)];
+    if cluster.backend == Backend::Kind {
+        args.push("--container-engine=docker".into());
+    }
+    args.extend(["cluster", "orka", "model"].map(str::to_owned));
     match command {
         ModelCommand::Connect {
             generation,
@@ -505,8 +501,9 @@ mod tests {
     fn key_routes_bind_vendor_profile_and_reply_identity_through_disconnect() {
         for vendor in [ModelVendor::Openai, ModelVendor::Anthropic] {
             let command = key_command(vendor);
-            let args = argv(&command, "bridge-owned");
-            assert_eq!(args[0], "--context=kind-bridge-owned");
+            let target = Target::fixture(id(1), Backend::Kind);
+            let args = argv(&command, target.get().unwrap());
+            assert_eq!(args[0], format!("--context=kind-bridge-{}", id(1).simple()));
             for want in [
                 "--container-engine=docker",
                 "--namespace=orka-system",
@@ -1278,16 +1275,50 @@ mod tests {
         assert!(!parse_reply(&command(), 0, &[0xff]).success);
     }
     #[test]
-    fn production_command_targets_the_installation_cluster_and_restricted_guest_env() {
-        let installation = Uuid::parse_str("12345678-1234-4abc-8def-123456789abc").unwrap();
-        let kmx = Kmx::new(installation);
+    fn model_commands_bind_guest_descriptor_without_docker_on_k3s() {
+        let kmx = Kmx::new(Target::fixture(id(1), Backend::K3sHost));
         for action in [
             command(),
             ModelCommand::Disconnect {
                 connection: connection(),
             },
         ] {
-            let command = kmx.command(&action);
+            let command = kmx.command(&action).unwrap();
+            let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+            assert_eq!(args[0], format!("--context=k3s-bridge-{}", id(1).simple()));
+            assert_eq!(&args[1..4], ["cluster", "orka", "model"]);
+            assert!(!args.iter().any(|s| s.contains("docker")));
+            let env: std::collections::BTreeMap<_, _> = command
+                .get_envs()
+                .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap()))
+                .collect();
+            assert_eq!(
+                env["KMX_CLUSTER_DESCRIPTOR"],
+                "/var/lib/bridge/cluster.json"
+            );
+            assert_eq!(env["KUBECONFIG"], "/var/lib/bridge/kubeconfig");
+            for key in [
+                "DOCKER_HOST",
+                "CONTAINER_ENGINE",
+                "KIND_CLUSTER",
+                "KIND_EXPERIMENTAL_PROVIDER",
+            ] {
+                assert!(!env.contains_key(key));
+            }
+        }
+    }
+
+    #[test]
+    fn production_command_targets_the_installation_cluster_and_restricted_guest_env() {
+        let installation = Uuid::parse_str("12345678-1234-4abc-8def-123456789abc").unwrap();
+        let kmx = Kmx::new(Target::fixture(installation, Backend::Kind));
+        for action in [
+            command(),
+            ModelCommand::Disconnect {
+                connection: connection(),
+            },
+        ] {
+            let command = kmx.command(&action).unwrap();
             assert_eq!(command.get_program(), "/usr/local/bin/kmx");
             assert_eq!(command.get_current_dir(), Some(std::path::Path::new("/")));
             assert_eq!(
@@ -1320,11 +1351,16 @@ mod tests {
         let mut selection = selection();
         selection.model = "--odd-model/with:punctuation;id".into();
         assert!(selection.valid());
-        let kmx = Kmx::new(Uuid::parse_str("12345678-1234-4abc-8def-123456789abc").unwrap());
-        let cmd = kmx.command(&ModelCommand::Connect {
-            generation: id(1),
-            selection,
-        });
+        let kmx = Kmx::new(Target::fixture(
+            Uuid::parse_str("12345678-1234-4abc-8def-123456789abc").unwrap(),
+            Backend::Kind,
+        ));
+        let cmd = kmx
+            .command(&ModelCommand::Connect {
+                generation: id(1),
+                selection,
+            })
+            .unwrap();
         let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
         assert_eq!(
             args,
@@ -1347,6 +1383,7 @@ mod tests {
             kmx.command(&ModelCommand::Disconnect {
                 connection: connection()
             })
+            .unwrap()
             .get_args()
             .map(|s| s.to_str().unwrap())
             .collect::<Vec<_>>(),

@@ -1,6 +1,7 @@
 //! Guest-owned native Run transport: dedicated identity, in-memory bearer and
 //! loopback port-forward. Bearer and forward state stay in guest memory;
 //! only bounded API replies reach the host.
+use crate::cluster::Target;
 use bridge_runtime_protocol::*;
 use serde_json::{json, Value};
 use std::{
@@ -136,7 +137,7 @@ impl Drop for Forward {
 /// Deliberately not Debug: it holds the in-memory bearer.
 pub struct Orka {
     kubectl: PathBuf,
-    context: String,
+    pub(crate) target: Target,
     identity: &'static str,
     rbac: bool,
     token: Option<Token>,
@@ -145,19 +146,19 @@ pub struct Orka {
     client: Option<reqwest::blocking::Client>,
 }
 impl Orka {
-    pub fn new(installation: Uuid) -> Self {
-        Self::with_kubectl(installation, "/usr/local/bin/kubectl".into())
+    pub fn new(target: Target) -> Self {
+        Self::with_kubectl(target, "/usr/local/bin/kubectl".into())
     }
-    pub fn new_chat(installation: Uuid) -> Self {
+    pub fn new_chat(target: Target) -> Self {
         Self {
             identity: CHAT_IDENTITY,
-            ..Self::new(installation)
+            ..Self::new(target)
         }
     }
-    pub fn new_sessions(installation: Uuid) -> Self {
+    pub fn new_sessions(target: Target) -> Self {
         Self {
             identity: SESSIONS_IDENTITY,
-            ..Self::new(installation)
+            ..Self::new(target)
         }
     }
     pub fn execute_chat(&mut self, request: &ChatRequest) -> io::Result<EngineResult> {
@@ -184,11 +185,11 @@ impl Orka {
             has_diagnostics: false,
         })
     }
-    fn with_kubectl(installation: Uuid, kubectl: PathBuf) -> Self {
+    fn with_kubectl(target: Target, kubectl: PathBuf) -> Self {
         Self {
             kubectl,
             identity: IDENTITY,
-            context: format!("--context=kind-bridge-{}", installation.simple()),
+            target,
             rbac: false,
             token: None,
             previous_token: None,
@@ -196,29 +197,30 @@ impl Orka {
             client: None,
         }
     }
-    fn command(&self, args: &[&str]) -> Command {
+    fn command(&self, args: &[&str]) -> io::Result<Command> {
+        let cluster = self.target.get()?;
         let mut command = Command::new(&self.kubectl);
         command
-            .arg(&self.context)
+            .arg(format!("--context={}", cluster.context))
             .arg(format!("--namespace={ORKA_NAMESPACE}"))
             .args(args)
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .env("HOME", "/root")
-            .env("KUBECONFIG", "/var/lib/bridge/kubeconfig")
+            .env("KUBECONFIG", &cluster.kubeconfig)
             .env("LC_ALL", "C")
             .current_dir("/")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
-        command
+        Ok(command)
     }
     /// Bounded output (engine::collect); stdin is a small fixed manifest or null.
     fn run(&self, args: &[&str], input: Option<&[u8]>, deadline: Instant) -> io::Result<Vec<u8>> {
         if Instant::now() >= deadline {
             return Err(failed());
         }
-        let mut command = self.command(args);
+        let mut command = self.command(args)?;
         command.stdin(if input.is_some() {
             Stdio::piped()
         } else {
@@ -312,7 +314,7 @@ impl Orka {
                 "--address=127.0.0.1",
                 "svc/orka-api",
                 "0:api",
-            ])
+            ])?
             .stdin(Stdio::null())
             .spawn()?;
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
@@ -523,8 +525,11 @@ mod tests {
     };
     const TASK: &str = "bridge-task-0123456789abcdef0123456789abcdef";
     const RUN: &str = "bridge-run-0123456789abcdef0123456789abcdef";
-    fn installation() -> Uuid {
-        Uuid::parse_str("12345678-1234-4abc-8def-123456789abc").unwrap()
+    fn installation() -> Target {
+        Target::fixture(
+            Uuid::parse_str("12345678-1234-4abc-8def-123456789abc").unwrap(),
+            crate::cluster::Backend::Kind,
+        )
     }
     const CTX: &str = "--context=kind-bridge-1234567812344abc8def123456789abc";
     /// Canned replies: Some(raw HTTP response) or None to close after reading.
@@ -676,10 +681,29 @@ esac
     }
 
     #[test]
+    fn run_and_chat_bind_the_same_guest_cluster() {
+        let id = Uuid::new_v4();
+        let target = Target::fixture(id, crate::cluster::Backend::K3sHost);
+        for client in [
+            Orka::new(target.clone()),
+            Orka::new_chat(target.clone()),
+            Orka::new_sessions(target.clone()),
+        ] {
+            let command = client.command(&["version"]).unwrap();
+            let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+            assert_eq!(args[0], format!("--context=k3s-bridge-{}", id.simple()));
+            assert_eq!(args[1], "--namespace=orka-system");
+            assert!(command
+                .get_envs()
+                .any(|(k, v)| k == "KUBECONFIG" && v.unwrap() == "/var/lib/bridge/kubeconfig"));
+        }
+    }
+
+    #[test]
     fn production_uses_fixed_kubectl_context_and_kubeconfig() {
         let orka = Orka::new(installation());
         assert_eq!(orka.kubectl, Path::new("/usr/local/bin/kubectl"));
-        let command = orka.command(&["version"]);
+        let command = orka.command(&["version"]).unwrap();
         assert_eq!(command.get_program(), "/usr/local/bin/kubectl");
         let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(args, [CTX, "--namespace=orka-system", "version"]);

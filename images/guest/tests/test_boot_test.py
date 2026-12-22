@@ -95,13 +95,35 @@ class ReferenceTests(unittest.TestCase):
         import json
         import subprocess
         source = (Path(self.module('boot_test').__file__).with_name('tests') / 'fixtures/infrastructure-check').read_text()
-        names = {'HelmRefusal', 'failed_helm_probe', 'refusal_phase', 'require_orka_serving', 'require_service_success'}
+        names = {'checker_target', 'HelmRefusal', 'failed_helm_probe', 'refusal_phase', 'require_orka_serving', 'require_service_success'}
         nodes: list[ast.stmt] = [node for node in ast.parse(source).body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names]
         self.assertEqual(names, {node.name for node in nodes if isinstance(node, (ast.FunctionDef, ast.ClassDef))}, 'isolated fixed checker guards missing')
-        namespace = {'json': json, 'subprocess': subprocess}
+        namespace = {'json': json, 'subprocess': subprocess, 'lifecycle': self.module('lifecycle')}
         # Only fixed function/class definitions; never execute the guest's top-level actions.
         exec(compile(ast.Module(body=nodes, type_ignores=[]), '<isolated checker guards>', 'exec'), namespace)  # noqa: S102
         return namespace
+
+    def test_checker_binds_the_existing_guest_descriptor_before_selecting_context(self):
+        import tempfile
+        api = self.checker_helpers()
+        lifecycle = api['lifecycle']
+        installation = str(uuid.uuid4())
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            with self.assertRaisesRegex(ValueError, 'missing cluster descriptor'):
+                api['checker_target'](state, installation)
+            target = lifecycle.cluster_descriptor(state, installation, 'kind')
+            lifecycle.publish_cluster(state, target)
+            context, env = api['checker_target'](state, installation)
+            self.assertEqual(context, target['context'])
+            self.assertEqual(env['KUBECONFIG'], str(state / 'kubeconfig'))
+            self.assertEqual(env['KIND_CLUSTER'], context.removeprefix('kind-'))
+            self.assertEqual(env['DOCKER_HOST'], 'unix:///var/run/docker.sock')
+            with self.assertRaisesRegex(ValueError, 'invalid cluster descriptor'):
+                api['checker_target'](state, str(uuid.uuid4()))
+            lifecycle.publish_cluster(state, lifecycle.cluster_descriptor(state, installation, 'k3s-host'))
+            with self.assertRaisesRegex(ValueError, 'invalid cluster descriptor'):
+                api['checker_target'](state, installation)
 
     def test_checker_requires_successful_unit_and_specific_helm_refusal(self):
         import tempfile
