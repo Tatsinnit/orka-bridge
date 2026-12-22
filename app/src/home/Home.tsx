@@ -5,6 +5,7 @@ import { StatusIcon, StatusPill } from '../components/DesignSystem';
 import type { ChatSnapshot, ChatTurn } from '../designer/chat-api';
 import { type AgentEntry, listDocuments } from '../designer/documents-api';
 import { useTurn } from '../designer/use-turn';
+import { navigatorStarters } from '../starters/catalog';
 import AgentCard from './AgentCard';
 import { type Card, type ExplainCard, parseReply, sourceLabel } from './cards';
 import { type CardRecord, ConversationKey, selectConversationPlace, updateConversation, useConversation } from './conversation-store';
@@ -35,15 +36,6 @@ type Props = {
   switchTo?: { name: string; choose: () => void };
 };
 
-// Each starter asks for something the Navigator can do here: a task card, an agent card or an explanation. None asks for
-// what it can't set up yet (instructions.md), such as a repository monitor or a charter.
-const starters: { label: string; message: string }[] = [
-  { label: 'Create a task', message: 'Have an agent read https://go.dev/VERSION?m=text and tell me the latest Go release.' },
-  { label: 'Summarize releases', message: 'Make me an agent that reads a GitHub repository’s latest release page and sums up what changed in five bullet points.' },
-  { label: 'Set up an agent', message: 'Make me an agent that reads a web page I name and lists every date and deadline on it, with the sentence each came from.' },
-  { label: 'How tests work', message: 'How do an agent’s tests work, and how can a test show the agent really used its tools?' },
-  { label: 'Explain Orka to me', message: 'I’m new to Orka. What is a Task, and how is it different from an agent?' },
-];
 const vendors: Record<Exclude<ThinksWith['kind'], 'cluster'>, string> = { copilot: 'GitHub Copilot', openai: 'OpenAI', anthropic: 'Anthropic' };
 
 export default function Home(props: Props) {
@@ -281,7 +273,7 @@ function Navigator({ active, revision, gate, onOpenPage, onOpenAgent, onAgentCre
     {composer}
     <div className="nav-starters" role="group" aria-label="Or start with">
       <span className="muted">Or start with</span>
-      {starters.map(starter => <Button key={starter.label} type="button" kind="secondary" disabled={!!reason || thinking} onClick={() => { void send(starter.message); }}>{starter.label}</Button>)}
+      {navigatorStarters.map(starter => <Button key={starter.id} type="button" kind="secondary" disabled={!!reason || thinking} onClick={() => { setDraft(starter.message); field.current?.focus(); }}>{starter.label}</Button>)}
     </div>
   </>;
   const live = <>

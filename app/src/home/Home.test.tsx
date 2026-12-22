@@ -82,12 +82,21 @@ test('an empty conversation offers the message box and starters, and sends to th
   expect(await screen.findByText('Stopped. Nothing was created or changed.')).toBeTruthy();
 });
 
-test('a starter sends its question', async () => {
+test('a starter fills and focuses the composer without sending, then explicit Send uses the editable text', async () => {
   const user = userEvent.setup(); home();
   const starter = await screen.findByRole('button', { name: 'Explain Orka to me' });
   await waitFor(() => expect(starter.matches(':disabled')).toBe(false));
+  const before = calls.filter(call => call.command === 'navigator_send');
   await user.click(starter);
-  await waitFor(() => expect(calls.find(call => call.command === 'navigator_send')?.args.message).toBe('I’m new to Orka. What is a Task, and how is it different from an agent?'));
+  const field = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Message' });
+  expect(field.value).toBe('I’m new to Orka. What is a Task, and how is it different from an agent?');
+  expect(document.activeElement).toBe(field);
+  expect(calls.filter(call => call.command === 'navigator_send')).toEqual(before);
+  await user.type(field, ' Please keep it short.');
+  await user.click(screen.getByRole('button', { name: 'Send' }));
+  await waitFor(() => expect(calls.find(call => call.command === 'navigator_send')?.args).toEqual({
+    message: 'I’m new to Orka. What is a Task, and how is it different from an agent? Please keep it short.',
+  }));
 });
 
 test('a reply that failed says nothing changed and can be asked again', async () => {
@@ -738,12 +747,14 @@ test('an uncertain send keeps the message waiting and says to check again', asyn
   expect(screen.getByText('whats going on', { selector: '.nav-user' })).toBeTruthy();
 });
 
-test('a starter that fails behaves exactly as typing its text and sending', async () => {
+test('a selected starter that fails behaves exactly as typed text after explicit Send', async () => {
   nav.refuse = 'connection';
   const user = userEvent.setup(); home();
   const starter = await screen.findByRole('button', { name: 'Create a task' });
   await waitFor(() => expect(starter.matches(':disabled')).toBe(false));
   await user.click(starter);
+  expect(calls.some(call => call.command === 'navigator_send')).toBe(false);
+  await user.click(screen.getByRole('button', { name: 'Send' }));
   expect(await screen.findByRole('article', { name: 'Not sent' })).toBeTruthy();
   expect(screen.getByText('Have an agent read https://go.dev/VERSION?m=text and tell me the latest Go release.', { selector: '.nav-user' })).toBeTruthy();
   expect((screen.getByRole('textbox', { name: 'Message' }) as HTMLTextAreaElement).value).toBe('Have an agent read https://go.dev/VERSION?m=text and tell me the latest Go release.');
