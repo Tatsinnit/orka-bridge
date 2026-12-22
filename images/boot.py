@@ -7,6 +7,8 @@ from pathlib import Path
 from images.guest import lock
 from images.guest.boot_assets import initrd_compression, kernel_format
 from images.guest.boot_inspect import DRIVERS, ENDPOINT_TOOLS
+from images.guest.build import K3S_ROOTFS_FILES
+from images.guest.offline import NATIVE
 
 require, shape, matches = lock.require, lock.shape, lock.matches
 TOOL_VERSION = r"[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f]{1,4096}"
@@ -75,6 +77,45 @@ def verify_files(direct, architecture, kernel, initrd):
     require(initrd_compression(measured(initrd, direct["initrd"])) == direct["initrd"]["compression"], "initrd compression mismatch")
 
 
+def verify_staged_lock(inputs, staged, checksum):
+    """Bind the runtime lock the guest loads to the packaged component lock.
+
+    Staging rewrites paths and archive checksums, so the two locks' bytes differ; their input
+    identity, which covers the selected software and not storage, must not."""
+    require(isinstance(staged, dict), "K3s staged runtime lock not recorded")
+    # The builder writes compact sorted JSON with one newline, so the recorded value reproduces its bytes.
+    raw = json.dumps(staged, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+    require(hashlib.sha256(raw).hexdigest() == checksum, "K3s staged runtime lock bytes mismatch")
+    lock.validate_lock(staged, production=False)
+    require(lock.input_identity(staged) == lock.input_identity(inputs), "K3s staged runtime lock selects other inputs")
+
+
+def verify_k3s_recipe(inputs, tools, recipe, staged):
+    root = Path(lock.__file__).parent
+    files = {"/opt/bridge/guest/" + name: root / name for name in
+             ("versions.json", "k3s-versions.json", "lock.py", "cache.py", "k3s_host.py", "lifecycle.py")}
+    files.update({path: root / "rootfs" / name for path, name in K3S_ROOTFS_FILES.items()})
+    require(all(recipe.get(path) == lock.file_hash(source) for path, source in files.items()), "K3s guest recipe mismatch")
+    bundle = "/opt/bridge/bundle/"
+    require(matches(recipe.get(bundle + "inputs.json"), lock.HEX), "K3s staged runtime lock missing")
+    verify_staged_lock(inputs, staged, recipe[bundle + "inputs.json"])
+    selected = {"tools/" + n: n for n in lock.guest_tool_names(inputs)}
+    selected["k3s/k3s-airgap-images-" + inputs["architecture"] + ".tar.zst"] = "k3s-airgap"
+    selected["install.json"] = "kmx-offline-manifest"
+    require(all(recipe.get(bundle + path) == tools[name]["sha256"] for path, name in selected.items()),
+            "K3s staged tool mismatch")
+    # First boot follows the staged lock's own paths, so each must name a recorded file with the same hash.
+    staged_tools = {t["name"]: t for t in staged["tools"]}
+    archives = {c["name"]: c for c in staged["components"]}
+    images = (NATIVE - {"kind-node"}) | {c["name"] for c in lock.model_images(staged)}
+    require(all(staged_tools[name]["path"] == path for path, name in selected.items())
+            and recipe.get(bundle + staged_tools["orka-images"]["path"]) == tools["orka-images"]["sha256"]
+            and all(recipe.get(bundle + archives[name]["archive"]) == archives[name]["archiveSha256"] for name in images),
+            "K3s staged lock names an unrecorded file")
+    require(all(bundle + path not in recipe for path in ("tools/kind", "node.docker.tar", "components/kind-node.oci.tar")),
+            "K3s recipe contains kind payload")
+
+
 def consume(metadata, build_receipt, boot_receipt, kernel, initrd):
     # Parse and hash the same bounded bytes, preserving producer serialization.
     raw_build, raw_boot = {}, {}
@@ -109,6 +150,8 @@ def consume(metadata, build_receipt, boot_receipt, kernel, initrd):
     # build.py embeds the complete hash-bound producer record, including toolchain/ELF evidence.
     require(isinstance(runtime, dict), "invalid runtime provenance")
     require(isinstance(build.get("recipeFiles"), dict), "invalid build recipe provenance")
+    if lock.guest_engine(metadata["componentLock"]) == "k3s-host":
+        verify_k3s_recipe(metadata["componentLock"], selected, build["recipeFiles"], build.get("stagedLock"))
     require(runtime.get("schemaVersion") == "bridge-guest-binary/v1"
             and runtime.get("sourceCommit") == metadata["buildSourceCommit"]
             and all(selected.get(n, {}).get("version") == metadata["buildSourceCommit"] for n in ("bridge-guest", "bridge-guest-provenance"))

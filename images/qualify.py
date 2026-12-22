@@ -233,7 +233,7 @@ def archive_metadata(p, archive):
 
 def bind_metadata(p, metadata):
     from images import package
-    package.validate_metadata(metadata)
+    package.require_draft_engine(package.validate_metadata(metadata))
     for field, selected in (("buildSourceCommit", "sourceCommit"), ("imageId", "imageId"),
                             ("platform", "platform"), ("architecture", "architecture")):
         require(metadata[field] == p[selected], "metadata source/target mismatch")
@@ -288,6 +288,7 @@ def check_available(p, created=None):
 def draft(p, out, expected_sha):
     from images import package
     manifest = package.verify(out / "manifest.json", manifest_sha256=expected_sha)
+    package.require_draft_engine(manifest)
     direct = manifest["directBoot"]
     require(manifest["artifact"]["uncompressedSha256"] == p["payloadSha256"]
             and all(direct["provenance"][r + "Sha256"] == p[r + "Sha256"] for r in ("bootReceipt", "buildReceipt"))

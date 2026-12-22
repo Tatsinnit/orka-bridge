@@ -211,7 +211,11 @@ def stage_rootfs(lock, *, source, out):
             unit.chmod(0o644)
             hashes['/etc/systemd/system/' + unit.name] = file_hash(unit)
         (enabled / unit.name).symlink_to('../' + unit.name)
-    return {"rootfsStaged": True, "diskBuilt": False, "bootVerified": False, "publicationReady": False, "files": hashes}
+    result = {"rootfsStaged": True, "diskBuilt": False, "bootVerified": False, "publicationReady": False, "files": hashes}
+    if k3s:
+        # Staging rewrites paths and archive checksums, so packaging needs the runtime lock itself to check it.
+        result["stagedLock"] = load_lock(out / "opt/bridge/bundle/inputs.json")
+    return result
 
 
 def run(argv):
@@ -385,6 +389,8 @@ def build(lock, out, *, source):
               "recipeFiles": {"build.py": file_hash(Path(__file__)), "offline.py": file_hash(Path(__file__).with_name('offline.py')), "lock.py": file_hash(Path(__file__).with_name("lock.py")), **overlay["files"]},
               "payload": payload.name, "sha256": file_hash(payload), "fileBytes": payload.stat().st_size,
               "allocatedBytes": payload.stat().st_blocks * 512, "componentCacheVerified": False, "bootVerified": False, "publicationReady": False}
+    if "stagedLock" in overlay:
+        result["stagedLock"] = overlay["stagedLock"]
     pending = out / "build.json.partial"
     pending.write_bytes(encoded(result) + b"\n")
     pending.replace(out / "build.json")

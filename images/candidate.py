@@ -38,6 +38,40 @@ def load_policy():
     return p
 
 
+def rehearse_k3s(directories, out):
+    require(len(directories) == 2, "two local K3s package directories required")
+    destination = out.resolve()
+    require(not any(d.resolve() == destination.parent or d.resolve() in destination.parents for d in directories),
+            "receipt must be written outside the package directories")
+    targets = {}
+    common = None
+    for directory in directories:
+        require(directory.is_dir() and not directory.is_symlink(), "invalid local package directory")
+        path = directory / "manifest.json"
+        require(path.is_file() and not path.is_symlink(), "invalid local manifest")
+        checksum = q.file_hash(path)
+        manifest = package.verify(path, manifest_sha256=checksum)
+        require(package.image_engine(manifest) == "k3s-host", "local K3s packages required")
+        c = manifest["components"]
+        arch = manifest["target"]["architecture"]
+        kmx = package.guest.k3s_policy()["localKmx"][arch]
+        identity = {k: manifest[k] for k in ("imageId", "buildSourceCommit", "stateCompatibilityId")}
+        identity.update(orka=c["orka"], versionPolicySha256=c["versionPolicySha256"],
+                        kubernetes=c["kubernetes"], kmxRevision=kmx["revision"], kmxVersion=kmx["version"])
+        require(common is None or common == identity, "paired K3s build identity mismatch")
+        common = identity
+        target = manifest["target"]["platform"] + "-" + arch
+        require(target not in targets, "duplicate K3s target")
+        targets[target] = dict(manifestSha256=checksum, inputIdentity=c["inputIdentity"],
+                               defaultLaunch=manifest["defaultLaunch"], diskSha256=manifest["artifact"]["uncompressedSha256"],
+                               compressedBytes=manifest["artifact"]["compressedBytes"])
+    require(set(targets) == {"macos-arm64", "windows-amd64"}, "paired K3s targets required")
+    report = dict(schemaVersion="bridge-k3s-rehearsal/v1", publicationReady=False, bootVerified=False,
+                  identity=common, targets=targets)
+    with out.open("xb") as stream:
+        stream.write(package.canonical(report))
+
+
 def inventory(p):
     require(set(p["images"]) == {"macos-arm64", "windows-amd64"}, "paired images required")
     assets = {}
@@ -48,6 +82,7 @@ def inventory(p):
         path = MANIFESTS / (target + ".json")
         m = package.read_json(path, entry["manifestSha256"])
         package.validate_manifest(m)
+        package.require_draft_engine(m)
         profile = q.approved_profile(entry["profile"])
         require(m["buildSourceCommit"] == profile["sourceCommit"] == p["imageRelease"]["sourceCommit"]
                 and m["imageId"] == profile["imageId"]
@@ -397,14 +432,16 @@ def apps(out, tag):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("images", "public", "apps", "measure"))
+    parser.add_argument("command", choices=("images", "public", "apps", "measure", "rehearse-k3s"))
     parser.add_argument("--out", type=Path, required=True, help="new output path; no retry or clobber")
     parser.add_argument("--candidate-tag")
     parser.add_argument("--stage")
     parser.add_argument("--files", type=Path, nargs="*", default=[])
     args = parser.parse_args()
     try:
-        if args.command == "measure":
+        if args.command == "rehearse-k3s":
+            rehearse_k3s(args.files, args.out)
+        elif args.command == "measure":
             require(args.stage and len({f.name for f in args.files}) == len(args.files), "measurement needs stage and unique file names")
             receipt(args.stage, args.out.parent, {f.name: f for f in args.files}, report=args.out)
         elif args.command == "apps":

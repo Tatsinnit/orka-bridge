@@ -15,6 +15,7 @@ if __package__ in (None, ""):
 from images import boot
 from images.guest import lock as guest
 
+K3S_STATE = "bridge-k3s-host-v1"
 MAX_CHUNK = 1024 ** 3
 BLOCK = 1024 ** 2
 MAX_JSON = 8 * BLOCK
@@ -89,6 +90,42 @@ def components_valid(c):
     require(matches(kind["version"], VERSION) and c["kind"] == {k: kind[k] for k in ("version", "sha256")}, "kind identity mismatch")
 
 
+def version_policy(engine):
+    base = Path(guest.__file__).with_name("versions.json").read_bytes()
+    checksum = hashlib.sha256(base).hexdigest()
+    if engine == "kind":
+        return json.loads(base)["kubernetes"], checksum
+    policy = guest.k3s_policy()
+    bound = canonical({"versionsSha256": checksum, "k3s": policy})
+    return policy["version"], hashlib.sha256(bound).hexdigest()
+
+
+def image_engine(manifest):
+    c = manifest["components"]
+    state = manifest["stateCompatibilityId"]
+    tools = {t["name"]: t for t in c["tools"]}
+    if not {"k3s", "k3s-airgap"}.intersection(tools):
+        require(not state.startswith("bridge-k3s-") and "+k3s" not in c["kubernetes"]["version"],
+                "kind image cannot use K3s state or version")
+        return "kind"
+    require(state == K3S_STATE and c["inputSchemaVersion"] == "bridge-guest-inputs/v2",
+            "K3s requires isolated state and v2 inputs")
+    version, checksum = version_policy("k3s-host")
+    require(c["kubernetes"]["version"] == version and c["versionPolicySha256"] == checksum,
+            "K3s version policy mismatch")
+    require(c["kind"]["version"] == guest.VERSIONS["kind"] and c["orka"]["mode"] == "source"
+            and c["orka"]["identity"] == guest.VERSIONS["orkaSource"], "K3s source identity mismatch")
+    arch = manifest["target"]["architecture"]
+    guest.validate_source_offline(dict(c, architecture=arch, engine="k3s-host"))
+    model = guest.MODEL_IMAGES.get(guest.VERSIONS["sourceOfflineProfile"]["kmxSourceCommit"], {})
+    require(c["vekil"]["manifestDigest"] == model.get("vekil", {}).get(arch), "K3s model profile mismatch")
+    return "k3s-host"
+
+
+def require_draft_engine(manifest):
+    require(image_engine(manifest) == "kind", "K3s image cohort is local only")
+
+
 def validate_metadata(value):
     shape(value, ("imageId", "buildSourceCommit", *TARGET, "stateCompatibilityId", "transportProtocolMajor", "componentLock"))
     target = {key: value[key] for key in TARGET}
@@ -102,19 +139,21 @@ def validate_metadata(value):
     tools = sorted([{k: t[k] for k in ("name", "version", "sha256")} for t in lock["tools"]], key=lambda t: t["name"])
     kind = next(t for t in tools if t["name"] == "kind")
     vekil = next(t for t in lock["components"] if t["name"] == "vekil")
-    policy_bytes = Path(guest.__file__).with_name("versions.json").read_bytes()
+    kubernetes, policy_sha256 = version_policy(guest.guest_engine(lock))
     c = {"inputSchemaVersion": lock["schemaVersion"], "inputIdentity": guest.input_identity(lock),
          "canonicalLockSha256": hashlib.sha256(canonical(lock)).hexdigest(),
-         "versionPolicySha256": hashlib.sha256(policy_bytes).hexdigest(),
+         "versionPolicySha256": policy_sha256,
          "orka": {**{k: lock["orka"][k] for k in ("mode", "identity", "chartSha256")}, "sourceCommit": lock["sourceCommit"]},
          "kmxProfileSha256": lock["kmxProfileSha256"], "kind": {k: kind[k] for k in ("version", "sha256")},
-         "kubernetes": {"version": json.loads(policy_bytes)["kubernetes"], "provenance": "policy-declared"},
+         "kubernetes": {"version": kubernetes, "provenance": "policy-declared"},
          "vekil": {k: vekil[k] for k in ("manifestDigest", "configDigest")}, "tools": tools}
     components_valid(c)
-    return {"schemaVersion": "bridge-image/v2", "publicationReady": False,
-            "defaultLaunch": "uefi" if target["platform"] == "macos" else "linux-direct",
-            **{k: value[k] for k in ("imageId", "buildSourceCommit", "stateCompatibilityId")},
-            "target": target, "components": c, "layout": layout(target["format"])}
+    manifest = {"schemaVersion": "bridge-image/v2", "publicationReady": False,
+                "defaultLaunch": "uefi" if target["platform"] == "macos" else "linux-direct",
+                **{k: value[k] for k in ("imageId", "buildSourceCommit", "stateCompatibilityId")},
+                "target": target, "components": c, "layout": layout(target["format"])}
+    require(image_engine(manifest) == guest.guest_engine(lock), "guest engine mismatch")
+    return manifest
 
 
 def prefix(manifest):
@@ -194,6 +233,7 @@ def validate_manifest(m):
     require(matches(m["imageId"], ID) and ".." not in m["imageId"] and matches(m["stateCompatibilityId"], ID), "invalid image/state ID")
     require(matches(m["buildSourceCommit"], r"[0-9a-f]{40}"), "invalid build commit")
     target_valid(m["target"]); components_valid(m["components"])
+    image_engine(m)
     require(canonical(m["layout"]) == canonical(layout(m["target"]["format"])), "invalid H1 layout")
     a = m["artifact"]
     shape(a, ("role", "format", "compression", "uncompressedBytes", "uncompressedSha256", "compressedBytes", "compressedSha256", "chunks"))

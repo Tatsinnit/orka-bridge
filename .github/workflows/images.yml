@@ -36,9 +36,17 @@ jobs:
           /usr/bin/python3 -c 'import jsonschema'
       - name: Exercise hash-bound inputs with autocrlf enabled
         run: |
-          rm -- images/guest/versions.json images/guest/boot_assets.py images/guest/boot_inspect.py
-          git -c core.autocrlf=true checkout-index --force -- images/guest/versions.json images/guest/boot_assets.py images/guest/boot_inspect.py
-          git ls-files --eol -- images/guest/versions.json images/guest/boot_assets.py images/guest/boot_inspect.py
+          inputs=(
+            images/guest/{versions.json,boot_assets.py,boot_inspect.py,k3s-versions.json}
+            images/guest/{cache.py,lock.py,lifecycle.py,k3s_host.py}
+            images/guest/rootfs/{bridge-infrastructure-k3s.service,bridge-k3s*.service,k3s-*}
+          )
+          rm -- "${inputs[@]}"
+          git -c core.autocrlf=true checkout-index --force -- "${inputs[@]}"
+          git ls-files --eol -- "${inputs[@]}"
+          for path in "${inputs[@]}"; do
+            git show ":$path" | cmp - "$path"
+          done
       - name: Test without network
         run: sudo unshare --net sh -c 'PYTHONPATH=images /usr/bin/python3 -m unittest discover -s images -p "test_*.py" -v'
 

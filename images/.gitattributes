@@ -4,3 +4,11 @@ testdata/v2/*.json -text
 guest/versions.json text eol=lf
 guest/boot_assets.py text eol=lf
 guest/boot_inspect.py text eol=lf
+guest/k3s-versions.json text eol=lf
+guest/cache.py text eol=lf
+guest/lock.py text eol=lf
+guest/lifecycle.py text eol=lf
+guest/k3s_host.py text eol=lf
+guest/rootfs/bridge-infrastructure-k3s.service text eol=lf
+guest/rootfs/bridge-k3s*.service text eol=lf
+guest/rootfs/k3s-* text eol=lf
