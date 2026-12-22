@@ -242,11 +242,11 @@ def rolled_out(deployment, replicas):
             and all(status.get(key) == replicas for key in ('updatedReplicas', 'availableReplicas', 'readyReplicas')))
 
 
-def not_serving(kubectl, env, since, *, rollout=False):
+def not_serving(kubectl, env, since, *, rollout=False, workloads=WORKLOADS, probe_api=True):
     """Why CoreDNS or Orka is not yet serving since the node started, or None once it is."""
     step = 'Orka API'
     try:
-        for namespace, step in WORKLOADS:
+        for namespace, step in workloads:
             deployment = read_json(execute([*kubectl, '-n', namespace, 'get', 'deployment', step, '-o', 'json'], env=env, timeout=30))
             spec = deployment['spec']
             selector = spec['selector'].get('matchLabels') or {}
@@ -259,6 +259,8 @@ def not_serving(kubectl, env, since, *, rollout=False):
             # kmx checks this on every install; reuse skips kmx, so it checks the same status here.
             if rollout and not rolled_out(deployment, replicas):
                 return step + ' not rolled out'
+        if not probe_api:
+            return None
         step = 'Orka API'
         answer = read_json(execute([*kubectl, 'get', '--raw=' + ORKA_READYZ], env=env, timeout=30))
     except (ValueError, LookupError, TypeError, AttributeError, subprocess.SubprocessError) as error:
@@ -268,12 +270,24 @@ def not_serving(kubectl, env, since, *, rollout=False):
     return None if isinstance(answer, dict) and answer.get('status') == 'ok' else 'Orka API not ready'
 
 
-def wait_serving(kubectl, env, since):
+def prebound_serving_check(kubectl, env, since, *, rollout=False):
+    options = {'rollout': True} if rollout else {}
+    with ThreadPoolExecutor(max_workers=len(WORKLOADS)) as pool:
+        checks = [pool.submit(not_serving, kubectl, env, since, workloads=(target,), probe_api=False, **options)
+                  for target in WORKLOADS]
+        for check in checks:
+            if (reason := check.result()) is not None:
+                return reason
+    return not_serving(kubectl, env, since, workloads=())
+
+
+def wait_serving(kubectl, env, since, *, prebound=False):
     # Status written before the node last started is stale after a restart, as is kmx's rollout check.
     deadline = time.monotonic() + SERVING_SECONDS
-    while (reason := not_serving(kubectl, env, since)) is not None:
+    check = prebound_serving_check if prebound else not_serving
+    while (reason := check(kubectl, env, since)) is not None:
         require(time.monotonic() < deadline, 'infrastructure not serving since node start: ' + reason)
-        time.sleep(2)
+        time.sleep(0.25 if prebound and deadline - time.monotonic() > SERVING_SECONDS - 5 else 2)
 
 
 def exact_image(env, node, row, *, timeout=600, explain=False):
@@ -324,7 +338,7 @@ def run_image_jobs(items, operation):
         raise failure
 
 
-def import_image(env, node, name, archive, row):
+def import_image(env, node, name, archive, row, *, local=False):
     """Import one archive into the node and prove the exact image, trying again a bounded number of times.
 
     Importing the same archive again is harmless; it replaces nothing that is already exact. A
@@ -334,7 +348,8 @@ def import_image(env, node, name, archive, row):
             # The runtime answered before the first image; after a failure, wait for it again.
             if attempt > 1 and (reason := runtime_answers(env, node)) is not None:
                 raise ValueError('node runtime not answering: ' + reason)
-            execute(node_command(env, node, 'ctr', '--namespace', 'k8s.io', 'images', 'import', '--all-platforms', '--digests', '-', stream=True),
+            mode = ('--local', '--skip-digest-for-named') if local and attempt == 1 else ()
+            execute(node_command(env, node, 'ctr', '--namespace', 'k8s.io', 'images', 'import', '--all-platforms', '--digests', *mode, '-', stream=True),
                     env=env, stdin=archive, explain=True)
             if 'KMX_CLUSTER_DESCRIPTOR' in env:
                 for delay in (0.05, 0.15, 0.3, 0.5):
@@ -353,7 +368,7 @@ def import_image(env, node, name, archive, row):
             time.sleep(IMPORT_BACKOFF_SECONDS * attempt)
 
 
-def not_reusable(kubectl, env, since, node, images):
+def not_reusable(kubectl, env, since, node, images, *, prebound=False):
     """Why the journaled cluster is not yet serving as the last full run left it, or None once it is.
 
     Raises when the answer cannot change by waiting: kmx's Orka release is no longer deployed,
@@ -380,7 +395,8 @@ def not_reusable(kubectl, env, since, node, images):
     require(revisions and all(len(r) == 2 and matches(r[0], r'[1-9][0-9]{0,8}') for r in revisions), 'Orka release unknown')
     # As kmx reads it: the latest revision must be deployed, not failed, pending or superseded.
     require(max(revisions, key=lambda r: int(r[0]))[1] == 'deployed', 'Orka release not deployed')
-    if (reason := not_serving(kubectl, env, since, rollout=True)) is not None:
+    check = prebound_serving_check if prebound else not_serving
+    if (reason := check(kubectl, env, since, rollout=True)) is not None:
         return reason
     # Serving pods show the node's CRI is up, so a missing image is not still starting.
     run_image_jobs(images, lambda row: exact_image(env, node, row, timeout=5))
@@ -395,17 +411,26 @@ def reuse(kmx, mount, kubectl, env, manifest, images, journal):
     nodes = node_inventory(env, manifest)
     require([n['Id'] for n in nodes] == journal['nodeIds'] and nodes[0]['State']['Running'], 'cluster node unavailable')
     since = seconds(nodes[0]['State']['StartedAt'])
-    while (reason := not_reusable([*kubectl, REUSE_READ], env, since, journal['nodeIds'][0], images)) is not None:
+    prebound = 'KMX_CLUSTER_DESCRIPTOR' in env and manifest['profile'] == k3s_host().PREBOUND_PROFILE
+    while (reason := not_reusable([*kubectl, REUSE_READ], env, since, journal['nodeIds'][0], images, prebound=prebound)) is not None:
         require(time.monotonic() < deadline, 'not serving within ' + str(REUSE_SECONDS) + ' s: ' + reason)
-        time.sleep(2)
+        time.sleep(0.25 if prebound and deadline - time.monotonic() > REUSE_SECONDS - 10 else 2)
 
 
 def verified_inputs(lock):
     """Identity of the lock, executables, kmx manifest, chart and image evidence; not the large archives."""
     validate_lock(lock, production=False)
     tools = {t['name']: t for t in lock['tools']}
-    for name in (*guest_tool_names(lock), 'kmx-offline-manifest', 'orka-images'):
+    names = (*guest_tool_names(lock), 'kmx-offline-manifest', 'orka-images')
+
+    def verify(name):
         checked_file(BUNDLE, tools[name]['path'], tools[name]['sha256'])
+
+    if guest_engine(lock) == 'k3s-host':
+        run_image_jobs(names, verify)
+    else:
+        for name in names:
+            verify(name)
     manifest = read_json((BUNDLE / tools['kmx-offline-manifest']['path']).read_bytes())
     if guest_engine(lock) == 'k3s-host':
         validate_source_offline(lock, manifest)
@@ -427,6 +452,11 @@ def verified_inputs(lock):
 def verified_archives(lock, tools, manifest, components):
     """The archives only the full path loads or imports: the node and every application image."""
     archive = tools['k3s-airgap' if guest_engine(lock) == 'k3s-host' else 'kind-node-docker']
+    if guest_engine(lock) == 'k3s-host':
+        images = [components[r['component']] for r in manifest['images']] + list(model_images(lock))
+        checks = [(archive['path'], archive['sha256'])] + [(row['archive'], row['archiveSha256']) for row in images]
+        run_image_jobs(checks, lambda item: checked_file(BUNDLE, *item))
+        return
     checked_file(BUNDLE, archive['path'], archive['sha256'])
     for name in [r['component'] for r in manifest['images']]:
         checked_file(BUNDLE, components[name]['archive'], components[name]['archiveSha256'])
@@ -475,6 +505,11 @@ def initialize(lock, state, *, require_existing):
     if not reusable:
         verified_archives(lock, tools, manifest, components)
     engine = guest_engine(lock)
+    owned = bool(journal['nodeIds'])
+    prebound = engine == 'k3s-host' and manifest['profile'] == k3s_host().PREBOUND_PROFILE
+    binding = None
+    intent = state / 'cluster-create.intent'
+    needs_volumes = prebound and (not owned or os.path.lexists(intent) and not k3s_host().unclaimed_record(state))
     expected_cluster = cluster_descriptor(state, installation, engine)
     saved_cluster = existing_cluster(state, expected_cluster)
     cluster = saved_cluster or expected_cluster
@@ -482,9 +517,14 @@ def initialize(lock, state, *, require_existing):
     execute(['/usr/lib/bridge/check-state'], env=env)
     (state / 'kmx').mkdir(mode=0o700, exist_ok=True)
     if engine == 'k3s-host':
-        owned = bool(journal['nodeIds'])
         require(not owned or saved_cluster is not None, 'owned k3s descriptor missing')
-        require(owned or not os.path.lexists(state / 'cluster-create.intent'), 'uncertain k3s creation retained')
+        require(owned or not os.path.lexists(intent), 'uncertain k3s creation retained')
+        if prebound:
+            if owned and needs_volumes:
+                require(journal['phase'] in ('identity-prepared', 'cluster-ready')
+                        and k3s_host().private_file(intent, 4096) == encoded(dict(expected, nodeIds=journal['nodeIds'])),
+                        'invalid pending storage identity')
+            k3s_host().prebound_layout(state, cluster, new=needs_volumes)
         if not owned:
             reserve_cluster(state, journal)
         if saved_cluster is None:
@@ -496,11 +536,19 @@ def initialize(lock, state, *, require_existing):
         require(len(nodes) == 1 and nodes[0]['State']['Running'], 'cluster node unavailable')
         if owned:
             require([node['Id'] for node in nodes] == journal['nodeIds'], 'owned k3s node replaced')
+            if needs_volumes:
+                k3s_host().require_empty_storage(cluster, execute, env)
+            elif prebound:
+                binding = k3s_host().verify_volumes(state, cluster, execute, env)
+                require(binding is None or not reusable, 'local storage claims not recorded')
         else:
             journal['nodeIds'] = [nodes[0]['Id']]
+            if prebound:
+                k3s_host().write_private(intent, encoded(dict(expected, nodeIds=journal['nodeIds'])))
             save(state, journal)
-        execute(['kubectl', '--context', cluster['context'], '-n', 'kube-system', 'wait', '--for=create',
-                 'deployment/coredns', '--timeout=90s'], env=env, timeout=100)
+        if owned and not needs_volumes:
+            execute(['kubectl', '--context', cluster['context'], '-n', 'kube-system', 'wait', '--for=create',
+                     'deployment/coredns', '--timeout=90s'], env=env, timeout=100)
     else:
         nodes = node_inventory(env, manifest)
         ids = sorted(n['Id'] for n in nodes)
@@ -540,36 +588,86 @@ def initialize(lock, state, *, require_existing):
         execute(['docker', 'load', '--input', str(BUNDLE / tools['kind-node-docker']['path'])], env=env)
         if not journal['nodeIds']:
             reserve_cluster(state, journal)
-    execute([*kmx, 'up', '--step', 'cluster', '--offline-bundle', str(BUNDLE), *mount], env=env)
-    nodes = node_inventory(env, manifest)
-    require(len(nodes) == 1 and nodes[0]['State']['Running'], 'cluster node unavailable')
-    require(not journal['nodeIds'] or journal['nodeIds'] == [nodes[0]['Id']], 'node identity changed')
-    journal.update(nodeIds=[nodes[0]['Id']], phase='cluster-ready')
-    save(state, journal)
-    # The guest caches this descriptor, so it appears only once kmx and the node identity check have accepted the cluster.
-    if saved_cluster is None:
-        publish_cluster(state, cluster)
-    (state / 'cluster-create.intent').unlink(missing_ok=True)
-    if (reason := runtime_answers(env, journal['nodeIds'][0])) is not None:
-        raise ValueError('node runtime not answering: ' + reason)
+    fresh_k3s = engine == 'k3s-host' and not owned
 
-    def load(item):
-        name, row = item
-        import_image(env, journal['nodeIds'][0], name, BUNDLE / components[name]['archive'], row)
+    def wait_dns_deployment():
+        execute(['kubectl', '--context', context, '-n', 'kube-system', 'wait', '--for=create',
+                 'deployment/coredns', '--timeout=90s'], env=env, timeout=100)
 
-    images.sort(key=lambda item: (BUNDLE / components[item[0]]['archive']).stat().st_size, reverse=True)
-    run_image_jobs(images, load)
+    def verify_step(step):
+        execute([*kmx, 'up', '--step', step, '--offline-bundle', str(BUNDLE), *mount], env=env)
+
+    def verify_cluster():
+        if needs_volumes:
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                deployment = worker.submit(wait_dns_deployment)
+                verify_step('bridge-node')
+                deployment.result()
+        else:
+            if fresh_k3s:
+                wait_dns_deployment()
+            verify_step('cluster')
+        current = node_inventory(env, manifest)
+        require(len(current) == 1 and current[0]['State']['Running'], 'cluster node unavailable')
+        require(not journal['nodeIds'] or journal['nodeIds'] == [current[0]['Id']], 'node identity changed')
+        journal.update(nodeIds=[current[0]['Id']], phase='cluster-ready')
+        save(state, journal)
+        # The guest caches this descriptor, so it appears only once kmx and the node identity check have accepted the cluster.
+        if saved_cluster is None:
+            publish_cluster(state, cluster)
+        if not needs_volumes:
+            intent.unlink(missing_ok=True)
+
+    def populate(node):
+        if (reason := runtime_answers(env, node)) is not None:
+            raise ValueError('node runtime not answering: ' + reason)
+
+        def load(item):
+            name, row = item
+            import_image(env, node, name, BUNDLE / components[name]['archive'], row, local=fresh_k3s and prebound)
+
+        ordered = sorted(images, key=lambda item: (BUNDLE / components[item[0]]['archive']).stat().st_size, reverse=True)
+        run_image_jobs(ordered, load)
+
+    if fresh_k3s:
+        node = journal['nodeIds'][0]
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            imports = pool.submit(populate, node)
+            verify_cluster()
+            imports.result()
+    else:
+        verify_cluster()
+        node = journal['nodeIds'][0]
+        populate(node)
+    if fresh_k3s or needs_volumes:
+        run_image_jobs(images, lambda item: exact_image(env, node, item[1], timeout=10))
+    if needs_volumes:
+        binding = k3s_host().provision_volumes(state, cluster, execute, env)
+        intent.unlink()
     journal['phase'] = 'cache-verified'
     save(state, journal)
     execute([*kmx, 'orka', 'install', '--provider', '-', '--offline-bundle', str(BUNDLE)], env=env)
     journal['phase'] = 'orka-ready'
     save(state, journal)
-    execute([*kubectl, 'get', '--raw=/readyz'], env=env)
-    execute([*kubectl, '-n', 'kube-system', 'rollout', 'status', 'deployment/coredns', '--timeout=120s'], env=env)
-    execute([*kubectl, '-n', 'orka-system', 'wait', 'pvc', '--all', '--for=jsonpath={.status.phase}=Bound', '--timeout=120s'], env=env)
-    nodes = node_inventory(env, manifest)
+    health_check = [*kubectl, 'get', '--raw=/readyz']
+    dns_check = [*kubectl, '-n', 'kube-system', 'rollout', 'status', 'deployment/coredns', '--timeout=120s']
+    claim_check = [*kubectl, '-n', 'orka-system', 'wait', 'pvc', '--all', '--for=jsonpath={.status.phase}=Bound', '--timeout=120s']
+    if prebound:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            checks = [pool.submit(execute, command, env=env) for command in (health_check, dns_check, claim_check)]
+            inventory = pool.submit(node_inventory, env, manifest)
+            for check in checks:
+                check.result()
+            nodes = inventory.result()
+    else:
+        execute(health_check, env=env)
+        execute(dns_check, env=env)
+        execute(claim_check, env=env)
+        nodes = node_inventory(env, manifest)
     require([n['Id'] for n in nodes] == journal['nodeIds'] and nodes[0]['State']['Running'], 'cluster node unavailable')
-    wait_serving([*kubectl, '--request-timeout=10s'], env, seconds(nodes[0]['State']['StartedAt']))
+    if prebound:
+        k3s_host().verify_volumes(state, cluster, execute, env, created=binding)
+    wait_serving([*kubectl, '--request-timeout=10s'], env, seconds(nodes[0]['State']['StartedAt']), prebound=prebound)
     journal['phase'] = 'infrastructure-ready'
     save(state, journal)
     return journal

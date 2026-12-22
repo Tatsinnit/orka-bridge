@@ -1,4 +1,5 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
@@ -9,10 +10,10 @@ import uuid
 
 if __package__:
     from .cache import encoded
-    from .lock import checked_file, read_json, require
+    from .lock import PREBOUND_PROFILE, check_airgap_service, checked_file, read_json, require
 else:
     from cache import encoded
-    from lock import checked_file, read_json, require
+    from lock import PREBOUND_PROFILE, check_airgap_service, checked_file, read_json, require
 
 RUN = Path('/run/bridge')
 DATA = Path('/var/lib/rancher/k3s')
@@ -107,8 +108,32 @@ def verify_state(state, descriptor):
     return previous
 
 
+def configure_shutdown():
+    directory = DATA
+    device = directory.stat().st_dev
+    for name in ('agent', 'etc', 'kubelet.conf.d'):
+        directory /= name
+        directory.mkdir(mode=0o700, exist_ok=True)
+        meta = directory.lstat()
+        require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == os.geteuid() and not meta.st_mode & 0o022
+                and meta.st_dev == device, 'unsafe kubelet directory')
+    policy = directory / '20-bridge.conf'
+    defaults = directory / '00-k3s-defaults.conf'
+    require(set(directory.iterdir()) <= {policy, defaults}, 'unexpected kubelet configuration')
+    if os.path.lexists(defaults):
+        private_file(defaults, 65536)
+    data = encoded({'apiVersion': 'kubelet.config.k8s.io/v1beta1', 'kind': 'KubeletConfiguration',
+                    'shutdownGracePeriod': '10s', 'shutdownGracePeriodCriticalPods': '2s'})
+    if os.path.lexists(policy):
+        require(private_file(policy, 4096) == data, 'changed kubelet policy')
+    else:
+        write_private(policy, data)
+
+
 def start(state, descriptor, bundle, tool, owned, execute, env):
     source = checked_file(bundle, tool['path'], tool['sha256'])
+    unit = private_file(Path('/etc/systemd/system') / UNIT, 65536, public=True)
+    check_airgap_service(tool, unit, source.stat().st_size)
     if owned:
         previous = verify_state(state, descriptor)
     else:
@@ -130,6 +155,7 @@ def start(state, descriptor, bundle, tool, owned, execute, env):
     require(archive.samefile(source), 'incorrect k3s archive binding')
     execute(['mount', '-o', 'remount,bind,ro', str(archive)], env=env, timeout=10)
     write_private(RUN / 'k3s.env', ('K3S_NODE_NAME=' + descriptor['nodeName'] + '\n').encode())
+    configure_shutdown()
     execute(['systemctl', 'start', UNIT], env=env, timeout=180)
     config = RUN / 'k3s.yaml'
     private_file(config, 65536)
@@ -144,7 +170,7 @@ def start(state, descriptor, bundle, tool, owned, execute, env):
 
 def inventory(execute, env):
     descriptor = read_json(private_file(Path(env['KMX_CLUSTER_DESCRIPTOR']), 4096))
-    args = ['kubectl', '--context', descriptor['context'], '--request-timeout=5s', 'get', 'nodes', '-o', 'json']
+    args = ['kubectl', '--context', descriptor['context'], '--request-timeout=5s', 'get', '--raw=/api/v1/nodes?limit=2']
     current = BOOT.read_text().strip()
     deadline = time.monotonic() + 120
     while True:
@@ -152,8 +178,9 @@ def inventory(execute, env):
             response = execute(args, env=env, timeout=10)
         except ValueError:
             response = '{"items":[]}'
-        nodes = read_json(response)['items']
-        require(len(nodes) <= 1, 'unexpected k3s nodes')
+        listing = read_json(response)
+        nodes = listing['items']
+        require(not listing.get('metadata', {}).get('continue') and len(nodes) <= 1, 'unexpected k3s nodes')
         if nodes:
             node = nodes[0]
             metadata, status = node['metadata'], node['status']
@@ -167,7 +194,7 @@ def inventory(execute, env):
                 if len(ready) == 1 and ready[0]['status'] == 'True':
                     break
         require(time.monotonic() < deadline, 'k3s node not ready for this boot')
-        time.sleep(1)
+        time.sleep(0.2 if deadline - time.monotonic() > 110 else 1)
     uid = uuid.UUID(metadata['uid'])
     require(uid.int != 0, 'empty k3s node identity')
     ca = private_file(DATA / 'server/tls/server-ca.crt', 65536, public=True)
@@ -185,3 +212,179 @@ def image_tool(tool):
     require(tool == 'crictl', 'unknown runtime command')
     endpoint = 'unix://' + RUNTIME
     return ['k3s', 'crictl', '--runtime-endpoint', endpoint, '--image-endpoint', endpoint]
+
+
+VOLUMES = {
+    'orka-store-local': ('orka-api-store', '1Gi'),
+    'orka-publisher-local': ('orka-api-workspace-publisher', '2Gi'),
+}
+NAMESPACE = 'orka-system'
+OWNER = 65532
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def unclaimed(binding):
+    """Whether these volumes were created before Orka's claims bound them."""
+    return all(row['claim'] is None for row in binding['volumes'].values())
+
+
+def unclaimed_record(state):
+    record = state / 'local-pvs.json'
+    return os.path.lexists(record) and unclaimed(read_json(private_file(record, 4096)))
+
+
+def prebound_layout(state, cluster, *, new):
+    parent = state / 'local-pvs'
+    record = state / 'local-pvs.json'
+    root = state.lstat()
+    require(state.resolve() == state and stat.S_ISDIR(root.st_mode) and root.st_uid == os.geteuid()
+            and not root.st_mode & 0o022, 'unsafe local storage root')
+    if new:
+        require(not os.path.lexists(parent) and not os.path.lexists(record), 'unexpected local storage')
+        return None
+    metadata = parent.lstat()
+    require(stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == os.geteuid()
+            and stat.S_IMODE(metadata.st_mode) == 0o700 and metadata.st_dev == root.st_dev,
+            'unsafe local storage parent')
+    require(set(p.name for p in parent.iterdir()) == set(VOLUMES), 'unexpected local storage directories')
+    mounts = [line.split()[4] for line in Path('/proc/self/mountinfo').read_text().splitlines()]
+    require(not any(path == str(parent) or path.startswith(str(parent) + '/') for path in mounts),
+            'mounted local storage path')
+    saved = read_json(private_file(record, 4096))
+    require(set(saved) == {'installationId', 'volumes'} and saved['installationId'] == cluster['installationId']
+            and set(saved['volumes']) == set(VOLUMES), 'unexpected local storage identity')
+    for name, row in saved['volumes'].items():
+        folder = parent / name
+        meta = folder.lstat()
+        require(stat.S_ISDIR(meta.st_mode) and meta.st_dev == root.st_dev and meta.st_ino == row['inode']
+                and meta.st_uid == meta.st_gid == OWNER and stat.S_IMODE(meta.st_mode) in (0o700, 0o2770),
+                'unsafe retained local storage')
+        for field in ('volume', 'claim'):
+            if field == 'claim' and unclaimed(saved):
+                continue
+            require(str(uuid.UUID(row[field])) == row[field] and uuid.UUID(row[field]).int != 0,
+                    'invalid retained UID')
+    return saved
+
+
+def volume_spec(state, cluster, name):
+    claim, size = VOLUMES[name]
+    node = {'key': 'kubernetes.io/hostname', 'operator': 'In', 'values': [cluster['nodeName']]}
+    affinity = {'required': {'nodeSelectorTerms': [{'matchExpressions': [node]}]}}
+    return {'capacity': {'storage': size}, 'accessModes': ['ReadWriteOnce'], 'storageClassName': '',
+            'persistentVolumeReclaimPolicy': 'Retain', 'volumeMode': 'Filesystem',
+            'local': {'path': str(state / 'local-pvs' / name)}, 'nodeAffinity': affinity,
+            'claimRef': {'namespace': NAMESPACE, 'name': claim}}
+
+
+def require_empty_storage(cluster, execute, env):
+    kubectl = ['kubectl', '--context', cluster['context'], '--request-timeout=10s']
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        checks = [
+            pool.submit(execute, [*kubectl, *args, '--ignore-not-found', '-o', 'name'], env=env, timeout=15)
+            for name, (claim, _) in VOLUMES.items()
+            for args in (['get', 'pv', name], ['-n', NAMESPACE, 'get', 'pvc', claim])
+        ]
+        for check in checks:
+            require(not check.result().strip(), 'pre-existing storage resources')
+
+
+def provision_volumes(state, cluster, execute, env):
+    prebound_layout(state, cluster, new=True)
+    require_empty_storage(cluster, execute, env)
+    kubectl = ['kubectl', '--context', cluster['context'], '--request-timeout=10s']
+    parent = state / 'local-pvs'
+    parent.mkdir(mode=0o700)
+    sync_directory(state)
+    volumes = {}
+    for name in VOLUMES:
+        folder = parent / name
+        folder.mkdir(mode=0o700)
+        fd = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchown(fd, OWNER, OWNER)
+            inode = os.fstat(fd).st_ino
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        sync_directory(parent)
+        data = {'apiVersion': 'v1', 'kind': 'PersistentVolume', 'metadata': {'name': name,
+                'annotations': {'bridge.orka.ai/installation': cluster['installationId']}},
+                'spec': volume_spec(state, cluster, name)}
+        with tempfile.NamedTemporaryFile(dir=RUN) as source:
+            source.write(encoded(data))
+            source.flush()
+            response = read_json(execute([*kubectl, 'create', '-f', '-', '-o', 'json'],
+                                         env=env, stdin=source.name, timeout=15))
+        check_volume(response, data['spec'], cluster, name, None)
+        volumes[name] = {'inode': inode, 'volume': response['metadata']['uid'], 'claim': None}
+    binding = {'installationId': cluster['installationId'], 'volumes': volumes}
+    # Recorded before the install that claims them, so an interrupted first run can find these volumes again.
+    write_private(state / 'local-pvs.json', encoded(binding))
+    return binding
+
+
+def verify_unclaimed(state, cluster, execute, env, binding):
+    for name, row in binding['volumes'].items():
+        volume = read_json(execute(['kubectl', '--context', cluster['context'], '--request-timeout=10s', 'get', 'pv', name, '-o', 'json'],
+                                   env=env, timeout=15))
+        require(volume['metadata']['uid'] == row['volume'], 'local volume binding changed')
+        # An interrupted install may already have bound its claim; the check after install verifies that claim.
+        check_volume(volume, volume_spec(state, cluster, name), cluster, name, volume['spec']['claimRef'].get('uid'))
+
+
+def check_volume(volume, expected, cluster, name, claim_uid):
+    meta, spec = volume['metadata'], volume['spec']
+    require(volume['kind'] == 'PersistentVolume' and meta['name'] == name
+            and meta['annotations']['bridge.orka.ai/installation'] == cluster['installationId']
+            and not meta.get('deletionTimestamp'), 'foreign local volume')
+    require(not (set(spec) - set(expected)) and spec.get('storageClassName', '') == ''
+            and all(spec.get(k) == v for k, v in expected.items() if k not in ('claimRef', 'storageClassName')),
+            'incompatible local volume')
+    ref = spec['claimRef']
+    require(all(ref.get(k) == v for k, v in expected['claimRef'].items()) and ref.get('uid') == claim_uid,
+            'unexpected local claim reference')
+
+
+def verify_volumes(state, cluster, execute, env, created=None):
+    """Check the volumes and claims. Returns the binding when no claim is recorded yet; pass it as `created` after the install."""
+    binding = created or prebound_layout(state, cluster, new=False)
+    if created is None and unclaimed(binding):
+        verify_unclaimed(state, cluster, execute, env, binding)
+        return binding
+    kubectl = ['kubectl', '--context', cluster['context'], '--request-timeout=10s']
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        reads = {}
+        for name, (claim, _) in VOLUMES.items():
+            reads[name] = (
+                pool.submit(execute, [*kubectl, 'get', 'pv', name, '-o', 'json'], env=env, timeout=15),
+                pool.submit(execute, [*kubectl, '-n', NAMESPACE, 'get', 'pvc', claim, '-o', 'json'], env=env, timeout=15),
+            )
+        results = {name: (read_json(pv.result()), read_json(pvc.result())) for name, (pv, pvc) in reads.items()}
+    for name, (claim, capacity) in VOLUMES.items():
+        row = binding['volumes'][name]
+        pv, pvc = results[name]
+        meta, spec = pvc['metadata'], pvc['spec']
+        require(pvc['kind'] == 'PersistentVolumeClaim' and meta['namespace'] == NAMESPACE and meta['name'] == claim
+                and not meta.get('deletionTimestamp') and meta['annotations'].get('meta.helm.sh/release-name') == 'orka'
+                and meta['annotations'].get('meta.helm.sh/release-namespace') == NAMESPACE
+                and meta['labels'].get('app.kubernetes.io/managed-by') == 'Helm', 'foreign local claim')
+        require(pvc['status']['phase'] == pv['status']['phase'] == 'Bound' and spec['storageClassName'] == ''
+                and spec['accessModes'] == ['ReadWriteOnce'] and spec['volumeMode'] == 'Filesystem'
+                and spec['volumeName'] == name and spec['resources']['requests']['storage'] == capacity
+                and pv['metadata']['uid'] == row['volume'], 'local volume binding changed')
+        check_volume(pv, volume_spec(state, cluster, name), cluster, name, meta['uid'])
+        if created is not None:
+            row['claim'] = meta['uid']
+        require(row['claim'] == meta['uid'], 'local claim replaced')
+    if created is not None:
+        write_private(state / 'local-pvs.json', encoded(binding))
+        prebound_layout(state, cluster, new=False)
+    return None

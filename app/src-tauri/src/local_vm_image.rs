@@ -17,7 +17,8 @@ impl LocalEngine {
         if format!("{:x}", Sha256::digest(&profile.manifest)) != profile.pin.manifest_sha256 {
             return false;
         }
-        let Ok(m) = serde_json::from_slice::<serde_json::Value>(&profile.manifest) else {
+        let Ok(crate::runtime::manifest::Unique(m)) = serde_json::from_slice(&profile.manifest)
+        else {
             return false;
         };
         let (platform, arch) = match profile.pin.target {
@@ -54,26 +55,126 @@ impl LocalEngine {
                         .is_some_and(|v| !v.contains("+k3s"))
             }
             Self::K3s => {
-                let Ok(pins) = serde_json::from_slice::<serde_json::Value>(include_bytes!(
-                    "../../../images/guest/k3s-versions.json"
-                )) else {
+                let Some(pins) = k3s_pins() else {
                     return false;
                 };
-                let platform = &pins["platforms"][arch];
                 profile.state_compatibility_id == K3S_STATE
-                    && components["inputSchemaVersion"] == "bridge-guest-inputs/v2"
-                    && components["kubernetes"]["version"] == pins["version"]
-                    && components["kind"]["sha256"] == platform["kindSha256"]
-                    && tool("kind-node-docker").is_none()
-                    && ["k3s", "k3s-airgap"].iter().all(|name| {
-                        tool(name).is_some_and(|row| {
-                            row["version"] == pins["version"]
-                                && row["sha256"] == platform[*name]["sha256"]
-                        })
-                    })
+                    && k3s_components(components, arch, &pins)
             }
         }
     }
+}
+
+/// The checked-in policy pins no kmx build, so tests supply one on their own thread.
+fn k3s_pins() -> Option<serde_json::Value> {
+    #[cfg(test)]
+    if let Some(pins) = retention_tests::pins() {
+        return Some(pins);
+    }
+    let policy = include_bytes!("../../../images/guest/k3s-versions.json");
+    let crate::runtime::manifest::Unique(pins) = serde_json::from_slice(policy).ok()?;
+    Some(pins)
+}
+
+fn policy_digest(pins: &serde_json::Value) -> Option<String> {
+    let base = include_bytes!("../../../images/guest/versions.json");
+    let mut bound = serde_json::json!({
+        "versionsSha256":format!("{:x}", Sha256::digest(base)), "k3s":pins
+    });
+    bound.sort_all_objects();
+    let mut bytes = serde_json::to_vec(&bound).ok()?;
+    bytes.push(b'\n');
+    Some(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn k3s_components(c: &serde_json::Value, arch: &str, pins: &serde_json::Value) -> bool {
+    let Some(tools) = c["tools"].as_array() else {
+        return false;
+    };
+    let tool = |name: &str| tools.iter().find(|entry| entry["name"] == name);
+    let Some(archive) = tool("k3s-airgap") else {
+        return false;
+    };
+    let platform = &pins["platforms"][arch];
+    let upstream = &platform["k3s-airgap"]["sha256"];
+    let version = &pins["version"];
+    let Ok(crate::runtime::manifest::Unique(base)) =
+        serde_json::from_slice(include_bytes!("../../../images/guest/versions.json"))
+    else {
+        return false;
+    };
+    let Some(policy) = policy_digest(pins) else {
+        return false;
+    };
+    if c["inputSchemaVersion"] != "bridge-guest-inputs/v2"
+        || c["versionPolicySha256"] != policy
+        || c["orka"]["mode"] != "source"
+        || !base["orkaSource"].is_string()
+        || c["orka"]["identity"] != base["orkaSource"]
+        || !version.is_string()
+        || c["kubernetes"]["version"] != *version
+        || !platform["kindSha256"].is_string()
+        || c["kind"]["sha256"] != platform["kindSha256"]
+        || tool("kind-node-docker").is_some()
+        || !tool("k3s").is_some_and(|row| {
+            row["version"] == *version
+                && row["sha256"].is_string()
+                && row["sha256"] == platform["k3s"]["sha256"]
+        })
+        || !upstream.is_string()
+        || archive["version"] != *version
+        || !archive["sha256"].is_string()
+    {
+        return false;
+    }
+    let reduced = |key: &str| {
+        let selected = &platform[key];
+        selected["version"] == *version
+            && selected["upstreamSha256"] == *upstream
+            && selected["sha256"] == archive["sha256"]
+    };
+    let kmx = if archive["sha256"] == *upstream || reduced("localFour") {
+        let selected = &base["sourceOfflineProfile"];
+        if !selected["profileSha256"].is_string()
+            || c["kmxProfileSha256"] != selected["profileSha256"]
+            || !selected["chartSha256"].is_string()
+            || c["orka"]["chartSha256"] != selected["chartSha256"]
+            || !tool("orka-images").is_some_and(|row| {
+                row["sha256"].is_string() && row["sha256"] == selected["artifactsSha256"]
+            })
+        {
+            return false;
+        }
+        &pins["localKmx"][arch]
+    } else if reduced("localThree") {
+        let selected = &pins["prebound"];
+        if selected["profile"] != "orka-3cb1f0df-local-single-node-prebound/v1"
+            || !selected["profileSha256"].is_string()
+            || c["kmxProfileSha256"] != selected["profileSha256"]
+            || !selected["chartSha256"].is_string()
+            || c["orka"]["chartSha256"] != selected["chartSha256"]
+            || !tool("orka-images").is_some_and(|row| {
+                row["sha256"].is_string() && row["sha256"] == selected["artifactsSha256"]
+            })
+        {
+            return false;
+        }
+        &selected["kmx"][arch]
+    } else {
+        return false;
+    };
+    kmx["version"].is_string()
+        && kmx["revision"].as_str().is_some_and(|r| {
+            r.len() == 40
+                && r.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+        && kmx["revision"] != base["sourceOfflineProfile"]["kmxSourceCommit"]
+        && kmx["sha256"].is_string()
+        && kmx["sha256"] != platform["kindOnlyKmxSha256"]
+        && tool("kmx")
+            .is_some_and(|row| row["version"] == kmx["version"] && row["sha256"] == kmx["sha256"])
+        && tool("kmx-offline-manifest").is_some_and(|row| row["version"] == kmx["version"])
 }
 
 pub(super) fn for_engine(target: ImageTarget, engine: LocalEngine) -> Option<ReleaseImage> {
@@ -782,7 +883,7 @@ mod engine_catalog_tests {
                 }
                 tools.sort_by_key(|t| t["name"].as_str().unwrap().to_owned());
             });
-            assert!(LocalEngine::K3s.matches(&trial));
+            assert!(!LocalEngine::K3s.matches(&trial));
             assert!(!LocalEngine::Kind.matches(&trial));
             assert!(matches!(
                 trial.validate_host(&host),
@@ -806,6 +907,78 @@ mod engine_catalog_tests {
             });
             assert!(!LocalEngine::Kind.matches(&aliased));
             assert!(!LocalEngine::K3s.matches(&aliased));
+        }
+    }
+    #[test]
+    fn reduced_profiles_bind_airgap_and_kmx_to_the_same_platform() {
+        for arch in ["amd64", "arm64"] {
+            let mut pins: Value =
+                serde_json::from_slice(include_bytes!("../../../images/guest/k3s-versions.json"))
+                    .unwrap();
+            let kmx = json!({"version":"v1","revision":"3".repeat(40),"sha256":"b".repeat(64)});
+            pins["prebound"] = json!({
+                "profile":"orka-3cb1f0df-local-single-node-prebound/v1",
+                "profileSha256":"c".repeat(64),"chartSha256":"d".repeat(64),
+                "artifactsSha256":"e".repeat(64), "kmx":{arch:&kmx}
+            });
+            let platform = &pins["platforms"][arch];
+            let mut c = json!({
+              "inputSchemaVersion":"bridge-guest-inputs/v2",
+              "versionPolicySha256":policy_digest(&pins).unwrap(),
+              "kubernetes":{"version":pins["version"]},
+              "kind":{"sha256":platform["kindSha256"]},
+              "orka":{"mode":"source","identity":"3cb1f0df36705af9ff81cb8b4e8a0f8d36ee6eea","chartSha256":"d".repeat(64)},
+              "kmxProfileSha256":"c".repeat(64),
+              "tools":[
+                {"name":"k3s","sha256":platform["k3s"]["sha256"],"version":pins["version"]},
+                {"name":"k3s-airgap","sha256":platform["localThree"]["sha256"],"version":pins["version"]},
+                {"name":"kmx","sha256":kmx["sha256"],"version":kmx["version"]},
+                {"name":"kmx-offline-manifest","version":kmx["version"]},
+                {"name":"orka-images","sha256":"e".repeat(64)}
+              ]
+            });
+            assert!(k3s_components(&c, arch, &pins));
+            for field in [
+                "/kmxProfileSha256",
+                "/versionPolicySha256",
+                "/orka/chartSha256",
+                "/orka/identity",
+                "/tools/1/sha256",
+                "/tools/2/sha256",
+                "/tools/3/version",
+                "/tools/4/sha256",
+            ] {
+                let mut changed = c.clone();
+                *changed.pointer_mut(field).unwrap() = json!("0".repeat(64));
+                assert!(!k3s_components(&changed, arch, &pins), "{field}");
+            }
+            let foreign = if arch == "arm64" { "amd64" } else { "arm64" };
+            assert!(!k3s_components(&c, foreign, &pins));
+            for key in ["k3s-airgap", "localFour"] {
+                c["tools"][1]["sha256"] = pins["platforms"][arch][key]["sha256"].clone();
+                assert!(!k3s_components(&c, arch, &pins));
+                let mut stock = pins.clone();
+                stock["localKmx"][arch] = kmx.clone();
+                let mut stock_components = c.clone();
+                stock_components["versionPolicySha256"] = policy_digest(&stock).unwrap().into();
+                assert!(
+                    !k3s_components(&stock_components, arch, &stock),
+                    "{key}: prebound profile on a source-offline selection"
+                );
+                let base: Value =
+                    serde_json::from_slice(include_bytes!("../../../images/guest/versions.json"))
+                        .unwrap();
+                let source = &base["sourceOfflineProfile"];
+                stock_components["kmxProfileSha256"] = source["profileSha256"].clone();
+                stock_components["orka"]["chartSha256"] = source["chartSha256"].clone();
+                stock_components["tools"][4]["sha256"] = source["artifactsSha256"].clone();
+                assert!(k3s_components(&stock_components, arch, &stock));
+                for field in ["/kmxProfileSha256", "/orka/chartSha256", "/tools/4/sha256"] {
+                    let mut changed = stock_components.clone();
+                    *changed.pointer_mut(field).unwrap() = json!("0".repeat(64));
+                    assert!(!k3s_components(&changed, arch, &stock), "{key}: {field}");
+                }
+            }
         }
     }
 }

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import subprocess
+from threading import Barrier, Event, Lock
 import unittest
 import uuid
 from unittest.mock import patch
@@ -79,7 +80,7 @@ class K3sLifecycleTests(unittest.TestCase):
         install = kmx + ['orka', 'install', '--provider', '-', '--offline-bundle', str(h.bundle)]
         self.assertEqual(cmd.count(install), 1)
         self.assertEqual(sum(a[:2] == ['k3s', 'ctr'] and 'import' in a for a in cmd[:cmd.index(install)]), 7)
-        self.assertEqual(sum(a[:2] == ['k3s', 'crictl'] and 'inspecti' in a for a in cmd[:cmd.index(install)]), 7)
+        self.assertEqual(sum(a[:2] == ['k3s', 'crictl'] and 'inspecti' in a for a in cmd[:cmd.index(install)]), 14)
         self.assertEqual((h.state / 'cluster.json').stat().st_mode & 0o777, 0o600)
         h.calls.clear()
         self.assertEqual(lifecycle.resume(h.lock, h.state)['phase'], 'infrastructure-ready')
@@ -88,11 +89,91 @@ class K3sLifecycleTests(unittest.TestCase):
         self.assertEqual(sum('inspecti' in a for a, _ in h.calls), 7)
         self.assertTrue(any('secrets' in a for a, _ in h.calls))
 
+    def test_prebound_rollouts_overlap_then_require_api(self):
+        finished = set()
+        barrier = Barrier(len(lifecycle.WORKLOADS), timeout=5)
+
+        def read(*args, workloads, probe_api=True):
+            if not probe_api:
+                self.assertEqual(len(workloads), 1)
+                barrier.wait()
+                finished.add(workloads[0])
+                return None
+            self.assertEqual(workloads, ())
+            self.assertEqual(finished, set(lifecycle.WORKLOADS))
+            return 'Orka API not ready'
+
+        with patch.object(lifecycle, 'not_serving', read):
+            self.assertEqual(lifecycle.prebound_serving_check([], {}, 12), 'Orka API not ready')
+
+    def test_prebound_status_rejects_an_unready_workload(self):
+        def read(*args, workloads, probe_api=True):
+            self.assertFalse(probe_api)
+            return 'not ready' if workloads[0] == lifecycle.WORKLOADS[-1] else None
+
+        with patch.object(lifecycle, 'not_serving', read):
+            self.assertEqual(lifecycle.prebound_serving_check([], {}, 12), 'not ready')
+
     def test_arm64(self):
         self.check_first_launch('arm64')
 
     def test_amd64(self):
         self.check_first_launch('amd64')
+
+    def test_only_fresh_verified_node_imports_during_dns_and_kmx_checks(self):
+        h = self.setup_guest()
+        started = Event()
+        ready = Event()
+        inspected = []
+        original = lifecycle.execute
+
+        def execute(argv, **kwargs):
+            if 'import' in argv:
+                journal = json.loads((h.state / 'bootstrap.json').read_bytes())
+                self.assertEqual([h.node_id], journal['nodeIds'])
+                started.set()
+                self.assertTrue(ready.wait(5))
+            elif '--for=create' in argv:
+                self.assertTrue(started.wait(5))
+            elif 'up' in argv:
+                ready.set()
+            elif 'inspecti' in argv:
+                inspected.append(argv[-1])
+            elif 'install' in argv:
+                self.assertEqual(len(set(inspected)), 7)
+                self.assertTrue(all(inspected.count(key) == 2 for key in inspected))
+            return original(argv, **kwargs)
+
+        with patch.object(lifecycle, 'execute', execute):
+            self.assertEqual(lifecycle.bootstrap(h.lock, h.state)['phase'], 'infrastructure-ready')
+        self.assertTrue(started.is_set() and ready.is_set())
+
+    def test_delayed_identity_change_never_reaches_install(self):
+        h = self.setup_guest()
+        self.nodes.side_effect = [self.nodes.return_value, [dict(self.nodes.return_value[0], Id='c' * 64)]]
+        with self.assertRaisesRegex(ValueError, 'node identity changed'):
+            lifecycle.bootstrap(h.lock, h.state)
+        self.assertFalse(any('install' in argv for argv, _ in h.calls))
+        self.assertEqual([h.node_id], json.loads((h.state / 'bootstrap.json').read_bytes())['nodeIds'])
+
+    def test_post_import_drift_refuses_install(self):
+        h = self.setup_guest()
+        original = lifecycle.exact_image
+        inspected = set()
+        mutex = Lock()
+
+        def check(env, node, row, **kwargs):
+            result = original(env, node, row, **kwargs)
+            with mutex:
+                if row['manifestDigest'] in inspected:
+                    raise ValueError('image changed')
+                inspected.add(row['manifestDigest'])
+            return result
+
+        with patch.object(lifecycle, 'exact_image', check), self.assertRaisesRegex(ValueError, 'image changed'):
+            lifecycle.bootstrap(h.lock, h.state)
+        self.assertFalse(any('install' in argv for argv, _ in h.calls))
+        self.assertEqual(json.loads((h.state / 'bootstrap.json').read_bytes())['phase'], 'cluster-ready')
 
     def test_refuse_unready_node_before_kmx(self):
         h = self.setup_guest()
@@ -188,6 +269,57 @@ class HostBindingTests(unittest.TestCase):
         for name in ('iptables', 'ca-certificates', 'kmod', 'udev', 'tini', 'python3'):
             self.assertTrue(build.include_package({'engine': 'k3s-host'}, name))
 
+    def test_shutdown_policy_reuses_only_expected_configuration(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(host, 'DATA', Path(tmp)):
+            host.configure_shutdown()
+            directory = host.DATA / 'agent/etc/kubelet.conf.d'
+            policy = directory / '20-bridge.conf'
+            self.assertEqual(policy.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(policy.read_bytes()), {
+                'apiVersion': 'kubelet.config.k8s.io/v1beta1', 'kind': 'KubeletConfiguration',
+                'shutdownGracePeriod': '10s', 'shutdownGracePeriodCriticalPods': '2s'})
+            inode = policy.stat().st_ino
+            host.write_private(directory / '00-k3s-defaults.conf', b'{}')
+            host.configure_shutdown()
+            self.assertEqual(policy.stat().st_ino, inode)
+            other = directory / '99-other.conf'
+            host.write_private(other, b'{}')
+            with self.assertRaisesRegex(ValueError, 'unexpected kubelet'):
+                host.configure_shutdown()
+            other.unlink()
+            host.write_private(policy, b'{}')
+            with self.assertRaisesRegex(ValueError, 'changed kubelet'):
+                host.configure_shutdown()
+            self.assertEqual(policy.read_bytes(), b'{}')
+
+    def test_shutdown_policy_refuses_redirects_and_writable_directories(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(host, 'DATA', Path(tmp)):
+            target = host.DATA / 'other'
+            target.mkdir()
+            agent = host.DATA / 'agent'
+            agent.symlink_to(target, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, 'unsafe kubelet'):
+                host.configure_shutdown()
+            self.assertFalse(list(target.iterdir()))
+            agent.unlink()
+            agent.mkdir()
+            agent.chmod(0o777)
+            with self.assertRaisesRegex(ValueError, 'unsafe kubelet'):
+                host.configure_shutdown()
+
+    def test_package_reductions_are_only_for_arm64_k3s_and_follow_boot_install(self):
+        legacy = build.customize_commands([], 'arm64')
+        other = build.customize_commands([], 'amd64', k3s=True)
+        compact = build.customize_commands([], 'arm64', k3s=True)
+        for candidate in (legacy, other):
+            self.assertFalse(any('hwdb.d' in line or 'dpkg --audit' in line for line in candidate))
+        self.assertTrue(any('python3-protobuf' in line and 'dpkg --purge' in line for line in compact))
+        self.assertTrue(any('hwdb.d' in line for line in compact))
+        self.assertLess(compact.index('run-command update-grub'), next(
+            i for i, line in enumerate(compact) if 'find /usr/lib/grub/arm64-efi' in line))
+        self.assertIn('dpkg --audit', compact[-1])
+        self.assertFalse(any('copyright' in line or 'common-licenses' in line for line in compact))
+
     def test_existing_authority_verified_before_server_start(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp).resolve()
@@ -282,6 +414,11 @@ class HostBindingTests(unittest.TestCase):
         if owned:
             self.enterContext(patch.object(host, 'verify_state', return_value={
                 'current-context': descriptor['context'], 'clusters': config['clusters']}))
+        real = host.private_file
+        self.enterContext(patch.object(host, 'private_file', side_effect=lambda path, *a, **kw:
+                                       b'unit' if Path(path).name == host.UNIT else real(path, *a, **kw)))
+        self.enterContext(patch.object(host, 'check_airgap_service'))
+        self.enterContext(patch.object(host, 'configure_shutdown'))
         mounts = self.mounts(calls)
         def execute(argv, **kwargs):
             if argv[0] == 'systemctl':
@@ -324,8 +461,7 @@ class HostBindingTests(unittest.TestCase):
             state = self.layout(root)
             calls = []
             descriptor, run = self.start(root, state, owned=False, calls=calls)
-            with patch.object(host, 'private_file', wraps=host.private_file):
-                run()
+            run()
             archive = state / 'k3s/agent/images/k3s-airgap.tar'
             self.assertIn(['mount', '--bind', str(root / 'bundle/k3s-airgap.tar'), str(archive)], calls)
             self.assertIn(['mount', '-o', 'remount,bind,ro', str(archive)], calls)

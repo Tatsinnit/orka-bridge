@@ -470,6 +470,13 @@ context. It takes the accepted backend from the `engine` field of the image's ow
 other backend. The k3s-host contract passes `KMX_CLUSTER_DESCRIPTOR` to kmx and omits
 Docker settings. The kind image still produces and accepts only the kind profile.
 
+For a prebound K3s installation, the guest binds the creation intent to the
+installation, input and node identities before importing images. If an import
+is interrupted, the next boot can retry on that node while the intent matches
+and both the local paths and expected Kubernetes volumes and claims are absent.
+The guest checks the images before creating volumes. Partial storage without a
+verified binding is retained for manual recovery.
+
 The fsynced journal records identity-prepared, cluster-ready, cache-verified,
 orka-ready and infrastructure-ready observations. A nonblocking per-state lock
 serializes operations. Resume may start only exact journaled Docker IDs with the

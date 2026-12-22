@@ -18,6 +18,32 @@ const ENGINES: [LocalEngine; 2] = [LocalEngine::Kind, LocalEngine::K3s];
 
 thread_local! {
     static CATALOG: RefCell<Vec<(LocalEngine, ReleaseImage)>> = const { RefCell::new(Vec::new()) };
+    static PINS: RefCell<Option<Value>> = const { RefCell::new(None) };
+}
+
+pub(super) fn pins() -> Option<Value> {
+    PINS.with_borrow(Clone::clone)
+}
+
+/// The checked-in K3s policy plus one stand-in kmx build for each platform.
+struct PinnedKmx;
+impl PinnedKmx {
+    fn new() -> Self {
+        let mut pins: Value =
+            serde_json::from_slice(include_bytes!("../../../images/guest/k3s-versions.json"))
+                .unwrap();
+        for arch in ["amd64", "arm64"] {
+            pins["localKmx"][arch] =
+                json!({"version": "v1", "revision": "3".repeat(40), "sha256": "b".repeat(64)});
+        }
+        PINS.set(Some(pins));
+        Self
+    }
+}
+impl Drop for PinnedKmx {
+    fn drop(&mut self) {
+        PINS.take();
+    }
 }
 
 pub(super) fn catalog(target: ImageTarget, engine: LocalEngine) -> Option<ReleaseImage> {
@@ -56,8 +82,9 @@ fn verified(
     image_id: &str,
 ) -> VerifiedImageSet {
     fs::create_dir(path).unwrap();
-    let pins: Value =
-        serde_json::from_slice(include_bytes!("../../../images/guest/k3s-versions.json")).unwrap();
+    let pins = pins().unwrap();
+    let base: Value =
+        serde_json::from_slice(include_bytes!("../../../images/guest/versions.json")).unwrap();
     let arch = match target {
         ImageTarget::WindowsAmd64 => "amd64",
         ImageTarget::MacosArm64 => "arm64",
@@ -71,7 +98,14 @@ fn verified(
             return;
         }
         let platform = &pins["platforms"][arch];
+        let source = &base["sourceOfflineProfile"];
+        let kmx = &pins["localKmx"][arch];
         let components = &mut m["components"];
+        components["versionPolicySha256"] = policy_digest(&pins).unwrap().into();
+        components["kmxProfileSha256"] = source["profileSha256"].clone();
+        components["orka"]["mode"] = "source".into();
+        components["orka"]["identity"] = base["orkaSource"].clone();
+        components["orka"]["chartSha256"] = source["chartSha256"].clone();
         components["inputSchemaVersion"] = "bridge-guest-inputs/v2".into();
         components["kubernetes"]["version"] = pins["version"].clone();
         components["kind"]["sha256"] = platform["kindSha256"].clone();
@@ -79,10 +113,22 @@ fn verified(
         for tool in tools.iter_mut().filter(|t| t["name"] == "kind") {
             tool["sha256"] = platform["kindSha256"].clone();
         }
-        for name in ["k3s", "k3s-airgap"] {
-            tools.push(json!({
-                "name": name, "version": pins["version"], "sha256": platform[name]["sha256"]
-            }));
+        for (name, version, sha256) in [
+            ("k3s", &pins["version"], &platform["k3s"]["sha256"]),
+            (
+                "k3s-airgap",
+                &pins["version"],
+                &platform["k3s-airgap"]["sha256"],
+            ),
+            ("kmx", &kmx["version"], &kmx["sha256"]),
+            (
+                "kmx-offline-manifest",
+                &kmx["version"],
+                &json!("c".repeat(64)),
+            ),
+            ("orka-images", &kmx["version"], &source["artifactsSha256"]),
+        ] {
+            tools.push(json!({"name": name, "version": version, "sha256": sha256}));
         }
         tools.sort_by_key(|t| t["name"].as_str().unwrap().to_owned());
     })
@@ -107,6 +153,7 @@ fn profile(image: &VerifiedImageSet) -> ReleaseImage {
 /// An installation holding `retained`, opened by an app whose selected image is `selected`.
 struct Scene {
     _temp: tempfile::TempDir,
+    _pins: PinnedKmx,
     root: PathBuf,
     journal: Journal,
     retained: ReleaseImage,
@@ -115,6 +162,7 @@ struct Scene {
 impl Scene {
     fn new(target: ImageTarget, engine: LocalEngine) -> Self {
         let temp = tempfile::tempdir().unwrap();
+        let pins = PinnedKmx::new();
         let installed = verified(&temp.path().join("old"), target, engine, "retained-image");
         let retained = profile(&installed);
         let selected = profile(&verified(
@@ -149,6 +197,7 @@ impl Scene {
             .unwrap();
         Self {
             _temp: temp,
+            _pins: pins,
             root,
             journal,
             retained,
