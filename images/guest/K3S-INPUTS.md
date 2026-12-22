@@ -35,3 +35,50 @@ The builder stages these files beside the K3s unit and records their hashes in t
 3. K3s is killed. It restarts, readiness returns and the filter is back. Further kills use up the restart limit, and readiness reports failed.
 
 The Guest boot workflow runs it on every guest change. It installs no Orka or kmx, so it does not qualify a complete K3s guest. The host probe covers IPv4; for IPv6 the check verifies only that the rules are loaded. K3s picks its address from the default route, and the check keeps the default route that a NAT network supplies.
+
+## Reproduce the paired inputs
+
+Use CPython 3.14.2 with Zstandard 1.5.7. The proof includes the compression
+library version. Run the following from the checkout root with the stock
+airgap archives in `$ASSETS` and a new output directory for each architecture.
+
+```sh
+for arch in arm64 amd64
+do
+  for action in build verify
+  do
+    # Four images, then the three-image prebound selection.
+    for selection in "" --prebound
+    do
+      python3.14 images/guest/select_airgap.py "$action" $selection \
+        --arch "$arch" --assets "$ASSETS" --pins images/guest/k3s-versions.json \
+        --out "$OUTPUT/$arch"
+    done
+  done
+done
+```
+
+This was last run on 2026-12-22 on Linux amd64, with CPython 3.14.8 and Zstandard
+1.5.7, against the four-image (without `--prebound`) and three-image selections for
+both architectures. All four archives and proofs matched the pins in
+`k3s-versions.json`. A build with another Zstandard version records that version in
+the proof, so it cannot match. The Guest inputs workflow runs the selector on small
+synthetic archives, not on the published ones.
+
+Use the reviewed catalog digest from an independent source. The paired
+kmx test fixture can exercise the proposal format. It grants no install
+permission. Each identity file records the clean revision, version and
+SHA-256 of its corresponding Linux executable.
+
+```sh
+python3.14 images/guest/prebound_policy.py \
+  --catalog "$CATALOG" --catalog-sha256 "$REVIEWED_SHA256" \
+  --build arm64 "$INPUTS/kmx-arm64.json" "$INPUTS/kmx-arm64" \
+  --build amd64 "$INPUTS/kmx-amd64.json" "$INPUTS/kmx-amd64" \
+  --out "$OUTPUT/proposal.json"
+```
+
+The proposal does not modify the trusted policy. Review the release catalog,
+both binaries, Helm artifacts and platform image identities together before
+changing that policy. Rebuild the matching guest and requalify existing
+workspaces whenever one of these inputs changes.

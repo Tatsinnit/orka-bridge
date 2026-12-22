@@ -1,6 +1,7 @@
 import copy
 from pathlib import Path
 import tempfile
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -79,6 +80,32 @@ class K3sOfflineTests(unittest.TestCase):
                     self.assertEqual(mode, (out / path).stat().st_mode & 0o777)
                     self.assertEqual(tool(value, name)['sha256'], hashes[path])
                     self.assertEqual(hashes[path], policy.file_hash(out / path))
+
+    def test_bundled_client_is_pinned_to_k3s_and_requires_owned_config(self):
+        launcher = Path(policy.__file__).parent / 'rootfs/k3s-kubectl'
+        self.assertEqual(policy.file_hash(launcher), policy.K3S_KUBECTL_SHA256)
+        for env in ({}, {'KUBECONFIG': '/etc/rancher/k3s/k3s.yaml'}, {'KUBECONFIG': ''}):
+            self.assertEqual(subprocess.run(['/bin/sh', launcher], env=env, capture_output=True).returncode, 64)
+        for arch in ('arm64', 'amd64'):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                value, _, pins, config = k3s_inputs(root, arch)
+                prior = policy.input_identity(value)
+                client = tool(value, 'kubectl')
+                client.update(version='k3s-kubectl/' + config['version'], sha256=policy.file_hash(launcher))
+                (root / client['path']).write_bytes(launcher.read_bytes())
+                self.assertNotEqual(prior, policy.input_identity(value))
+                with patch.object(policy, 'MODEL_IMAGES', pins), patch.object(policy, 'k3s_policy', return_value=config):
+                    out = root / 'out'
+                    stage_bundle(value, source=root, out=out)
+                    staged = out / 'tools/kubectl'
+                    self.assertEqual(staged.read_bytes(), launcher.read_bytes())
+                    self.assertEqual(staged.stat().st_mode & 0o777, 0o755)
+                    for field, replacement in [('sha256', '1'*64), ('version', 'v0.0.1')]:
+                        changed = copy.deepcopy(value)
+                        tool(changed, 'kubectl')[field] = replacement
+                        with self.assertRaisesRegex(ValueError, 'K3s kubectl launcher'):
+                            policy.validate_lock(changed, production=False)
 
     def test_lock_accepts_runtime_provenance_and_pinned_builder_tools(self):
         for arch in ('arm64', 'amd64'):

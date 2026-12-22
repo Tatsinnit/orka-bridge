@@ -124,27 +124,85 @@ def k3s_policy():
     return read_json(Path(__file__).with_name("k3s-versions.json").read_bytes())
 
 
-def validate_k3s_tools(lock, tools):
-    required = {*guest_tool_names(lock), "kind", "k3s-airgap", "kmx-offline-manifest", "orka-images"}
+def airgap_selection(policy, arch, archive):
+    platform = policy["platforms"][arch]
+    require(archive["version"] == policy["version"], "K3s platform pins differ")
+    upstream = platform["k3s-airgap"]["sha256"]
+    if archive["sha256"] == upstream:
+        return None
+    selection = next((platform[name] for name in ("localFour", "localThree")
+                      if name in platform and archive["sha256"] == platform[name]["sha256"]), None)
+    require(selection is not None and selection["version"] == policy["version"]
+            and selection["upstreamSha256"] == upstream and selection["sha256"] == archive["sha256"],
+            "K3s platform pins differ")
+    return selection
+
+
+def airgap_service(policy, architecture, archive):
+    selection = airgap_selection(policy, architecture, archive)
+    if selection is None:
+        return "bridge-k3s.service"
+    if selection == policy["platforms"][architecture].get("localThree"):
+        return "bridge-k3s-prebound.service"
+    return "bridge-k3s-four.service"
+
+
+def check_airgap_service(archive, unit, size):
+    policy = k3s_policy()
+    for arch, platform in policy["platforms"].items():
+        if archive["sha256"] == platform["k3s-airgap"]["sha256"]:
+            return
+        if any(archive["sha256"] == platform.get(key, {}).get("sha256") for key in ("localFour", "localThree")):
+            selection = airgap_selection(policy, arch, archive)
+            require(selection is not None and selection["bytes"] == size
+                    and hashlib.sha256(unit).hexdigest() == selection["serviceSha256"],
+                    "K3s reduced archive requires the pinned service and size")
+            return
+    raise ValueError("unknown K3s archive")
+
+
+PREBOUND_PROFILE = "orka-3cb1f0df-local-single-node-prebound/v1"
+K3S_KUBECTL_SHA256 = "df4b4f131335d6aa477853ab2f47ac070da498f71303a15cf770884033ccdbae"
+
+
+def validate_k3s_tools(architecture, tools):
+    required = {"kmx", "k3s", "helm", "kubectl", "kind", "k3s-airgap", "kmx-offline-manifest", "orka-images"}
     build = {"bridge-guest", "bridge-guest-provenance", "qemu-img", "guestfish", "virt-resize",
              "virt-customize", "unmkinitramfs", "readelf", "dpkg-query"}
     require(required <= tools.keys() <= required | build, "K3s offline tool closure differs")
     policy = k3s_policy()
-    architecture = lock["architecture"]
     platform = policy["platforms"][architecture]
     require(tools["kind"]["sha256"] == platform["kindSha256"], "build-only kind binary differs")
-    for name in ("k3s", "k3s-airgap"):
-        require(tools[name]["version"] == policy["version"] and tools[name]["sha256"] == platform[name]["sha256"],
-                "K3s platform pins differ")
-    kmx = policy["localKmx"].get(architecture)
+    require(tools["k3s"]["version"] == policy["version"]
+            and tools["k3s"]["sha256"] == platform["k3s"]["sha256"], "K3s platform pins differ")
+    service = airgap_service(policy, architecture, tools["k3s-airgap"])
+    if service == "bridge-k3s-prebound.service":
+        selected = policy.get("prebound")
+        require(isinstance(selected, dict) and selected.get("profile") == PREBOUND_PROFILE,
+                "K3s local storage controller required for this profile")
+        shape(selected, ("profile", "profileSha256", "chartSha256", "artifactsSha256", "kmx"))
+        require(all(matches(selected[key], HEX) for key in ("profileSha256", "chartSha256", "artifactsSha256")),
+                "invalid prebound profile pins")
+        builds = selected["kmx"]
+        require(isinstance(builds, dict) and builds.keys() <= {"arm64", "amd64"},
+                "invalid prebound platforms")
+    else:
+        selected = VERSIONS["sourceOfflineProfile"]
+        require(selected["profile"] != PREBOUND_PROFILE, "prebound profile requires the matching K3s archive")
+        builds = policy["localKmx"]
+    client = tools["kubectl"]
+    if client["version"].startswith("k3s-kubectl/") or client["sha256"] == K3S_KUBECTL_SHA256:
+        require(client["version"] == "k3s-kubectl/" + policy["version"]
+                and client["sha256"] == K3S_KUBECTL_SHA256, "K3s kubectl launcher differs")
+    kmx = builds.get(architecture)
     require(kmx is not None, "no local K3s kmx build pinned for " + architecture)
     shape(kmx, ("revision", "version", "sha256"))
-    require(matches(kmx["revision"], r"[0-9a-f]{40}")
+    require(matches(kmx["sha256"], HEX) and matches(kmx["revision"], r"[0-9a-f]{40}")
             and kmx["revision"] != VERSIONS["sourceOfflineProfile"]["kmxSourceCommit"]
             and kmx["sha256"] != platform["kindOnlyKmxSha256"]
             and tools["kmx"]["version"] == tools["kmx-offline-manifest"]["version"] == kmx["version"]
             and tools["kmx"]["sha256"] == kmx["sha256"], "local K3s kmx pins differ")
-    return kmx["revision"]
+    return selected, kmx, service
 
 
 def input_identity(lock: dict) -> str:
@@ -188,14 +246,24 @@ def validate_source_offline(lock, manifest=None):
     """The selected source bundle must match reviewed pins, not its own assertions."""
     if lock['orka']['mode'] != 'source':
         return
-    selected = VERSIONS['sourceOfflineProfile']
     tools = {t['name']: t for t in lock['tools']}
     require({'kmx', 'orka-images', 'kmx-offline-manifest'} <= tools.keys(), 'source offline tools required')
+    if guest_engine(lock) == 'k3s-host':
+        selected, kmx, _ = validate_k3s_tools(lock['architecture'], tools)
+        revision = kmx['revision']
+    else:
+        selected = VERSIONS['sourceOfflineProfile']
+        revision = selected['kmxSourceCommit']
     require(lock['kmxProfileSha256'] == selected['profileSha256']
             and lock['orka']['chartSha256'] == selected['chartSha256']
             and tools['orka-images']['sha256'] == selected['artifactsSha256'], 'source offline profile pins differ')
-    revision = validate_k3s_tools(lock, tools) if guest_engine(lock) == 'k3s-host' else selected['kmxSourceCommit']
     if manifest is not None:
+        if selected['profile'] == PREBOUND_PROFILE:
+            flags = manifest['components']
+            require(guest_engine(lock) == 'k3s-host' and flags.get('agent-hosts') is False
+                    and flags.get('execution-workspace-dispatch') is False
+                    and flags.get('store') is True and flags.get('publisher') is True,
+                    'prebound storage component mismatch')
         require(manifest['profile'] == selected['profile']
                 and manifest['kmx']['revision'] == revision, 'source offline profile or kmx revision differs')
 

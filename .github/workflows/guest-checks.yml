@@ -24,3 +24,20 @@ jobs:
       - run: python3 --version
       - name: Verify local collector without networking
         run: sudo unshare --net sh -c 'PYTHONPATH=images python3 -m unittest discover -s images/guest/tests -t images -v'
+
+  airgap:
+    name: K3s archive selection (Python 3.14)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6
+        with:
+          python-version: '3.14'
+      - name: Round-trip and corrupt synthetic archives
+        run: |
+          # The tests skip where compression.zstd is missing, so prove it is here first.
+          python -c 'from compression import zstd; print("zstd", zstd.zstd_version)'
+          PYTHONPATH=images python -m unittest guest.tests.test_select_airgap -v

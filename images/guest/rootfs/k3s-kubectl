@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+[ "${KUBECONFIG-}" = /var/lib/bridge/kubeconfig ] || exit 64
+exec /opt/bridge/bundle/tools/k3s kubectl "$@"

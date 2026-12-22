@@ -95,6 +95,8 @@ def verify_k3s_recipe(inputs, tools, recipe, staged):
     files = {"/opt/bridge/guest/" + name: root / name for name in
              ("versions.json", "k3s-versions.json", "lock.py", "cache.py", "k3s_host.py", "lifecycle.py")}
     files.update({path: root / "rootfs" / name for path, name in K3S_ROOTFS_FILES.items()})
+    unit = lock.airgap_service(lock.k3s_policy(), inputs["architecture"], tools["k3s-airgap"])
+    files["/etc/systemd/system/bridge-k3s.service"] = root / "rootfs" / unit
     require(all(recipe.get(path) == lock.file_hash(source) for path, source in files.items()), "K3s guest recipe mismatch")
     bundle = "/opt/bridge/bundle/"
     require(matches(recipe.get(bundle + "inputs.json"), lock.HEX), "K3s staged runtime lock missing")

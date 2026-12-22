@@ -321,6 +321,28 @@ class BuildTests(unittest.TestCase):
                 self.assertLess(purge, next(i for i, c in enumerate(commands) if "update-initramfs" in c))
                 self.assertNotIn(" --force", commands[purge])
 
+    def test_arm64_k3s_purge_cleanup_and_audit_leave_other_builds_unchanged(self):
+        extra = self.api.K3S_ARM64_UNUSED
+        base = self.api.UNUSED_PACKAGES + self.api.ARM64_UNUSED_PACKAGES
+        self.assertEqual(sorted(set(extra)), list(extra))
+        self.assertTrue(set(extra).isdisjoint(base))
+        for kept in ("iptables", "kmod", "udev", "python3", "ca-certificates", "systemd", "dpkg", "grub-efi-arm64-bin"):
+            self.assertNotIn(kept, extra)
+        commands = self.api.customize_commands([], "arm64", k3s=True)
+        purge = commands.index("run-command DEBIAN_FRONTEND=noninteractive SUDO_FORCE_REMOVE=yes dpkg --purge " + " ".join(base + extra))
+        grub = next(i for i, c in enumerate(commands) if "update-grub" in c)
+        cleanup = [i for i, c in enumerate(commands) if "/usr/share/doc" in c or "hwdb" in c or "grub/arm64-efi" in c]
+        self.assertEqual(3, len(cleanup))
+        self.assertTrue(all(i > grub for i in cleanup))
+        self.assertEqual(len(commands) - 1, next(i for i, c in enumerate(commands) if "dpkg --audit" in c))
+        self.assertLess(purge, grub)
+        for architecture, kwargs in (("arm64", {}), ("amd64", {}), ("amd64", {"k3s": True})):
+            with self.subTest(architecture=architecture, **kwargs):
+                other = "\n".join(self.api.customize_commands([], architecture, **kwargs))
+                for marker in ("/usr/share/doc", "hwdb", "grub/arm64-efi", "dpkg --audit"):
+                    self.assertNotIn(marker, other)
+                self.assertEqual("\n".join(self.api.customize_commands([], architecture)), other)
+
     def test_free_space_is_discarded_on_the_root_filesystem(self):
         with patch.object(self.api, "run") as run:
             self.api.trim_free_space(Path("/build/os.raw"), "/dev/sda3")

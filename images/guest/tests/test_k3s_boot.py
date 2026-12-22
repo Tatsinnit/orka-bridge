@@ -58,6 +58,14 @@ class K3sBootTests(unittest.TestCase):
             policy = [line for line in (out / 'etc/rancher/k3s/registries.yaml').read_text().splitlines() if not line.startswith('#')]
             self.assertEqual(policy, ['mirrors:', '  "*":', '    endpoint:', '      - "https://127.0.0.1:1"'])
 
+    def test_every_k3s_unit_differs_from_the_stock_one_only_in_its_command(self):
+        rootfs = Path(build.__file__).with_name('rootfs')
+        def fixed(name):
+            return [line for line in (rootfs / name).read_text().splitlines() if not line.startswith('ExecStart=')]
+        for name in ('bridge-k3s-four.service', 'bridge-k3s-prebound.service'):
+            self.assertEqual(fixed('bridge-k3s.service'), fixed(name))
+            self.assertIn('--disable-default-registry-endpoint', (rootfs / name).read_text())
+
     def listeners(self, root, *, hooked=False, failing=''):
         log = root / 'log'
         log.unlink(missing_ok=True)

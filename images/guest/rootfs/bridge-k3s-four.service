@@ -1,0 +1,25 @@
+[Unit]
+Description=Bridge local Kubernetes
+Requires=bridge-state.service
+After=bridge-state.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=notify
+EnvironmentFile=/run/bridge/k3s.env
+ExecStartPre=/usr/lib/bridge/check-state
+ExecStartPre=/usr/lib/bridge/k3s-listeners
+ExecStart=/usr/local/bin/k3s server --write-kubeconfig=/run/bridge/k3s.yaml --write-kubeconfig-mode=0600 --disable=traefik,servicelb,metrics-server --disable-helm-controller --disable-default-registry-endpoint --kube-proxy-arg=iptables-min-sync-period=0s --kube-controller-manager-arg=pvclaimbinder-sync-period=1s
+Delegate=yes
+KillMode=control-group
+TimeoutStartSec=170
+TimeoutStopSec=75
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=1048576
+LimitCORE=0
+StandardOutput=null
+StandardError=null
+UMask=0022

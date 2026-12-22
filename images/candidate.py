@@ -54,9 +54,11 @@ def rehearse_k3s(directories, out):
         require(package.image_engine(manifest) == "k3s-host", "local K3s packages required")
         c = manifest["components"]
         arch = manifest["target"]["architecture"]
-        kmx = package.guest.k3s_policy()["localKmx"][arch]
+        _, kmx, service = package.guest.validate_k3s_tools(
+            arch, {row["name"]: row for row in c["tools"]})
         identity = {k: manifest[k] for k in ("imageId", "buildSourceCommit", "stateCompatibilityId")}
         identity.update(orka=c["orka"], versionPolicySha256=c["versionPolicySha256"],
+                        service=service, kmxProfileSha256=c["kmxProfileSha256"],
                         kubernetes=c["kubernetes"], kmxRevision=kmx["revision"], kmxVersion=kmx["version"])
         require(common is None or common == identity, "paired K3s build identity mismatch")
         common = identity

@@ -74,6 +74,85 @@ class K3sPackageTests(unittest.TestCase):
         manifest = package.create(BoundedStream(payload), meta, out, 17, **inputs)
         return out, manifest
 
+    def select_prebound(self, platform):
+        arch = self.meta[platform]["architecture"]
+        inputs = self.meta[platform]["componentLock"]
+        selected = self.pins.setdefault("prebound", dict(
+            profile=lock.PREBOUND_PROFILE, kmx={}, **{k: SYNTHETIC_PROFILE[k]
+                for k in ("profileSha256", "chartSha256", "artifactsSha256")}))
+        selected["kmx"][arch] = self.pins["localKmx"].pop(arch)
+        policy = self.pins["platforms"][arch]
+        data = b"prebound-" + arch.encode()
+        policy["localThree"].update(sha256=sha(data), bytes=len(data),
+                                    upstreamSha256=policy["k3s-airgap"]["sha256"])
+        row = tool(inputs, "k3s-airgap")
+        row["sha256"] = sha(data)
+        (self.root / platform / row["path"]).write_bytes(data)
+        receipt = self.root / platform / "install.json"
+        manifest = package.read_json(receipt)
+        manifest["profile"] = lock.PREBOUND_PROFILE
+        manifest["components"] = {"store": True, "publisher": True, "agent-hosts": False,
+                                  "execution-workspace-dispatch": False}
+        receipt.write_bytes(package.canonical(manifest))
+        tool(inputs, "kmx-offline-manifest")["sha256"] = sha(receipt.read_bytes())
+
+    def test_prebound_pair_has_its_own_profile_and_cannot_be_published(self):
+        kind = package.version_policy("kind")
+        for name in self.meta:
+            self.select_prebound(name)
+        dirs = []
+        for name in self.meta:
+            directory, manifest = self.make(name)
+            dirs.append(directory)
+            self.assertEqual(package.verify(directory / "manifest.json"), manifest)
+            with self.assertRaisesRegex(ValueError, "local only"):
+                package.require_draft_engine(manifest)
+        out = self.root / "pair.json"
+        candidate.rehearse_k3s(dirs, out)
+        result = package.read_json(out)
+        self.assertEqual("bridge-k3s-prebound.service", result["identity"]["service"])
+        self.assertFalse(result["publicationReady"])
+        self.assertEqual(kind, package.version_policy("kind"))
+        self.assertEqual(lock.VERSIONS["sourceOfflineProfile"], SYNTHETIC_PROFILE)
+
+    def test_prebound_on_just_one_target_is_not_a_pair(self):
+        self.select_prebound("macos")
+        dirs = [self.make(platform)[0] for platform in self.meta]
+        out = self.root / "pair.json"
+        with self.assertRaisesRegex(ValueError, "paired K3s build"):
+            candidate.rehearse_k3s(dirs, out)
+        self.assertFalse(out.exists())
+
+    def test_prebound_rejects_unrelated_tool_or_profile_even_if_stock_is_valid(self):
+        self.select_prebound("windows")
+        profile = self.pins["prebound"]
+        self.pins["localKmx"]["amd64"] = profile["kmx"]["amd64"].copy()
+        for key in ("chartSha256", "profileSha256", "artifactsSha256", "profile", "kmx"):
+            with self.subTest(key=key), patch.dict(profile, {key: {} if key == "kmx" else "9"*64}):
+                with self.assertRaises(ValueError):
+                    package.validate_metadata(self.meta["windows"])
+        package.validate_metadata(self.meta["windows"])
+
+    def test_reduced_archive_stages_exact_local_unit_in_both_packages(self):
+        for platform, arch in (("macos", "arm64"), ("windows", "amd64")):
+            with self.subTest(platform=platform):
+                inputs = self.meta[platform]["componentLock"]
+                chosen = tool(inputs, "k3s-airgap")
+                pins = self.pins["platforms"][arch]
+                old = pins["k3s-airgap"]
+                derivative = pins["localFour"]
+                data = b"local-test-" + arch.encode()
+                derivative.update(upstreamSha256=old["sha256"], sha256=sha(data), bytes=len(data))
+                (self.root / platform / chosen["path"]).write_bytes(data)
+                chosen["sha256"] = sha(data)
+                directory, manifest = self.make(platform)
+                service = directory.parent / "overlay/etc/systemd/system/bridge-k3s.service"
+                configured = Path(lock.__file__).with_name("rootfs") / "bridge-k3s-four.service"
+                self.assertEqual(service.read_bytes(), configured.read_bytes())
+                self.assertEqual(manifest, package.verify(directory / "manifest.json"))
+                with self.assertRaises(ValueError):
+                    package.require_draft_engine(manifest)
+
     def test_rehearsal_retains_frozen_contract_and_checks_both_payloads(self):
         schema = package.read_json(Path(package.__file__).with_name("manifest.schema.json"))
         dirs = []
@@ -149,11 +228,16 @@ class K3sPackageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "kind payload"):
             self.make("macos", lambda files: files.update({"/opt/bridge/bundle/node.docker.tar": "f" * 64}))
 
-    def test_refuses_recipe_without_the_guest_cache_or_the_staged_runtime_lock(self):
+    def test_refuses_missing_or_changed_cache_module_with_matching_receipts(self):
+        path = "/opt/bridge/guest/cache.py"
+        with self.assertRaisesRegex(ValueError, "guest recipe mismatch"):
+            self.make("windows", lambda files: files.pop(path))
+        with self.assertRaisesRegex(ValueError, "guest recipe mismatch"):
+            self.make("macos", lambda files: files.update({path: "e" * 64}))
+
+    def test_refuses_recipe_without_the_staged_runtime_lock(self):
         with self.assertRaisesRegex(ValueError, "runtime lock missing"):
             self.make("windows", lambda files: files.pop(STAGED_LOCK))
-        with self.assertRaisesRegex(ValueError, "guest recipe mismatch"):
-            self.make("macos", lambda files: files.pop("/opt/bridge/guest/cache.py"))
 
     def test_refuses_a_recipe_without_the_registry_or_listener_policy(self):
         for index, path in enumerate(("/etc/rancher/k3s/registries.yaml", "/usr/lib/bridge/k3s-listeners")):

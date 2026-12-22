@@ -12,8 +12,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if __package__ or TYPE_CHECKING:
+    from . import lock as guest_lock
     from .lock import (
         VERSIONS,
+        check_airgap_service,
         checked_file,
         file_hash,
         guest_engine,
@@ -24,8 +26,10 @@ if __package__ or TYPE_CHECKING:
     )
     from .offline import stage_bundle
 else:
+    import lock as guest_lock
     from lock import (
         VERSIONS,
+        check_airgap_service,
         checked_file,
         file_hash,
         guest_engine,
@@ -89,6 +93,13 @@ ARM64_UNUSED_PACKAGES = (
 )
 
 
+K3S_ARM64_UNUSED = (
+    "apt-utils", "criu", "curl", "gdisk", "less", "libcurl4", "libnet1", "libnewt0.52", "libnl-3-200",
+    "libpopt0", "libprotobuf-c1", "libprotobuf32", "libslang2", "lsb-release", "patch", "python-apt-common",
+    "python3-protobuf", "whiptail",
+)
+
+
 def encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
 
@@ -129,10 +140,10 @@ def verify_os_inputs(lock, *, source):
             "componentCacheVerified": False, "publicationReady": False}
 
 
-def stage_k3s_host(out):
-    """The K3s units, registry policy and listener filter; Docker's and Debian containerd's units are masked."""
+def stage_k3s_host(out, service="bridge-k3s.service"):
+    """The K3s units (`service` names the daemon's variant), registry policy and listener filter; Docker's and Debian containerd's units are masked."""
     hashes = {}
-    for dest, name in K3S_ROOTFS_FILES.items():
+    for dest, name in {**K3S_ROOTFS_FILES, "/etc/systemd/system/bridge-k3s.service": service}.items():
         target = out / dest.lstrip("/")
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(Path(__file__).with_name("rootfs") / name, target)
@@ -196,7 +207,9 @@ def stage_rootfs(lock, *, source, out):
         files = ('lifecycle.py', 'lock.py', 'cache.py', 'versions.json')
         if k3s:
             files += ('k3s_host.py', 'k3s-versions.json')
-            hashes.update(stage_k3s_host(out))
+            archive = next(t for t in load_lock(bundle / 'inputs.json')['tools'] if t['name'] == 'k3s-airgap')
+            hashes.update(stage_k3s_host(out, guest_lock.airgap_service(guest_lock.k3s_policy(), lock['architecture'], archive)))
+            check_airgap_service(archive, (out / 'etc/systemd/system/bridge-k3s.service').read_bytes(), (bundle / archive['path']).stat().st_size)
         for name in files:
             target = modules / name
             shutil.copyfile(Path(__file__).with_name(name), target)
@@ -269,7 +282,7 @@ def include_package(lock, name):
     return guest_engine(lock) == "kind" or name not in {"containerd", "docker.io", "runc"}
 
 
-def customize_commands(packages, architecture):
+def customize_commands(packages, architecture, *, k3s=False):
     target = "x86_64-efi" if architecture == "amd64" else "arm64-efi"
     commands = ["mkdir /var/cache/bridge-packages"]
     commands += ["upload " + str(p) + ":/var/cache/bridge-packages/" + p.name for p in packages]
@@ -280,6 +293,8 @@ def customize_commands(packages, architecture):
     unused = UNUSED_PACKAGES
     if architecture == "arm64":
         unused += ARM64_UNUSED_PACKAGES
+        if k3s:
+            unused += K3S_ARM64_UNUSED
         kernel = VERSIONS["arm64Kernel"]
         obsolete = ("linux-image-arm64", "linux-image-6.1.0-54-arm64")
         require(kernel["package"] not in obsolete, "cannot purge the selected ARM kernel")
@@ -302,6 +317,13 @@ def customize_commands(packages, architecture):
         "run-command grub-install --target=" + target + " --efi-directory=/boot/efi --removable --no-nvram",
         "run-command update-grub",
     ]
+    if k3s and architecture == "arm64":
+        commands += [
+            r"run-command find /usr/share/doc -type f \( -name 'changelog*.gz' -o -name 'NEWS*.gz' \) -delete",
+            "run-command find /usr/lib/udev/hwdb.d -type f -name '*.hwdb' -delete && rm -f /usr/lib/udev/hwdb.bin",
+            "run-command find /usr/lib/grub/arm64-efi -type f -delete",
+            "run-command dpkg --audit > /run/bridge-dpkg-audit && test ! -s /run/bridge-dpkg-audit",
+        ]
     return commands
 
 
@@ -372,7 +394,7 @@ def build(lock, out, *, source):
         run(["guestfish", "-a", raw, "-m", new_root, "write", "/etc/fstab", fstab.replace("\\n", "\n")])
         run(["guestfish", "-a", raw, "-i", "tar-in", stage / "rootfs.tar", "/"])
         commands = stage / "commands"
-        commands.write_text("\n".join(customize_commands(packages, lock["architecture"])) + "\n")
+        commands.write_text("\n".join(customize_commands(packages, lock["architecture"], k3s=guest_engine(lock) == "k3s-host")) + "\n")
         run(["virt-customize", "--no-network", "--format", "raw", "-a", raw, "--commands-from-file", commands])
     efi = "BOOTAA64.EFI" if lock["architecture"] == "arm64" else "BOOTX64.EFI"
     require(run(["guestfish", "--ro", "-a", raw, "-i", "is-file", "/boot/efi/EFI/BOOT/" + efi]) == "true", "missing removable EFI loader")
