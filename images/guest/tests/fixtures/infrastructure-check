@@ -20,8 +20,8 @@ class HelmRefusal(ValueError):
     pass
 
 
-def checker_target(state, installation):
-    expected = lifecycle.cluster_descriptor(state, installation, 'kind')
+def checker_target(state, installation, engine='kind'):
+    expected = lifecycle.cluster_descriptor(state, installation, engine)
     descriptor = lifecycle.existing_cluster(state, expected)
     lifecycle.require(descriptor is not None, 'missing cluster descriptor')
     return descriptor['context'], lifecycle.environment(state, descriptor)
@@ -61,28 +61,36 @@ try:
     seed = json.loads(Path('/run/bridge/reference.json').read_bytes())
     installation = json.loads((state / 'identity.json').read_bytes())['installationId']
     lifecycle.require(installation == seed['installationId'], 'reference installation mismatch')
+    lock = lifecycle.load_lock(lifecycle.BUNDLE / 'inputs.json')
+    engine = lifecycle.guest_engine(lock)
     if seed['caseId'] == 'interrupted':
         if seed['stateCreation'] == 'new':
+            class ImportInterrupted(RuntimeError):
+                pass
             original = lifecycle.execute
             def interrupted(args, **kwargs):
                 value = original(args, **kwargs)
                 if 'ctr' in args and 'import' in args:
-                    raise RuntimeError('fixed import interruption')
+                    raise ImportInterrupted('fixed import interruption')
                 return value
             lifecycle.execute = interrupted
             try:
-                lifecycle.bootstrap(lifecycle.load_lock(lifecycle.BUNDLE / 'inputs.json'), state)
+                lifecycle.bootstrap(lock, state)
                 raise AssertionError('interruption not exercised')
-            except RuntimeError:
+            except ImportInterrupted:
                 pass
+            finally:
+                lifecycle.execute = original
             journal = json.loads((state / 'bootstrap.json').read_bytes())
             assert journal['phase'] == 'cluster-ready' and len(journal['nodeIds']) == 1
-            print('BRIDGE_INFRA ' + json.dumps({'phase': journal['phase'], 'importInterrupted': True, 'nodeIds': journal['nodeIds']}), flush=True)
+            print('BRIDGE_INFRA ' + json.dumps({'phase': journal['phase'], 'importInterrupted': True, 'nodeIds': journal['nodeIds'], 'engine': engine}), flush=True)
             os.execv('/usr/lib/bridge/reference-check', ['reference-check'])
-        lifecycle.resume(lifecycle.load_lock(lifecycle.BUNDLE / 'inputs.json'), state)
+        lifecycle.resume(lock, state)
     journal = json.loads((state / 'bootstrap.json').read_bytes())
     assert journal['phase'] == 'infrastructure-ready', journal['phase']
-    context, env = checker_target(state, installation)
+    lifecycle.require(journal['installationId'] == installation and journal['inputIdentity'] == lifecycle.input_identity(lock),
+                      'reference journal mismatch')
+    context, env = checker_target(state, installation, engine)
     if seed['caseId'] != 'interrupted':
         require_service_success(env)
     kube = ['kubectl', '--context', context]
@@ -97,9 +105,21 @@ try:
     fingerprints = {'nodeUID': nodes[0]['metadata']['uid'], 'namespaceUID': get('get', 'namespace', 'orka-system')['metadata']['uid'],
                     'snapshotUID': secret['metadata']['uid'], 'snapshotDataSha256': hashlib.sha256(json.dumps(secret['data'], sort_keys=True).encode()).hexdigest(),
                     'nodeIds': journal['nodeIds']}
-    for path in ('/etc/kubernetes/pki/ca.crt', '/etc/kubernetes/pki/sa.pub', '/etc/kubernetes/pki/etcd/ca.crt'):
-        fingerprints[path] = command(['docker', 'exec', journal['nodeIds'][0], 'sha256sum', path]).decode().split()[0]
     manifest = json.loads((lifecycle.BUNDLE / 'install.json').read_bytes())
+    if engine == 'k3s-host':
+        current = lifecycle.node_inventory(env, manifest)
+        lifecycle.require(len(current) == 1 and journal['nodeIds'] == [current[0]['Id']], 'K3s node replaced')
+        host = lifecycle.k3s_host()
+        for name in ('server-ca.crt', 'client-ca.crt', 'request-header-ca.crt'):
+            ca = host.DATA / 'server/tls' / name
+            fingerprints[name] = hashlib.sha256(host.private_file(ca, 65536, public=True)).hexdigest()
+        keys = json.loads(command([*kube, 'get', '--raw=/openid/v1/jwks']))['keys']
+        lifecycle.require(isinstance(keys, list) and keys and all(key.get('kid') and key.get('kty') for key in keys),
+                          'missing K3s signing key evidence')
+        fingerprints['jwksSha256'] = hashlib.sha256(json.dumps(keys, sort_keys=True).encode()).hexdigest()
+    else:
+        for path in ('/etc/kubernetes/pki/ca.crt', '/etc/kubernetes/pki/sa.pub', '/etc/kubernetes/pki/etcd/ca.crt'):
+            fingerprints[path] = command(['docker', 'exec', journal['nodeIds'][0], 'sha256sum', path]).decode().split()[0]
     deployments = get('-n', 'orka-system', 'get', 'deployments')['items']
     arguments = [a for d in deployments for c in d['spec']['template']['spec']['containers'] for a in c.get('args', [])]
     for component, flag in (('ai-worker', '--ai-worker-image'), ('general-worker', '--general-worker-image'), ('session-loader', '--session-loader-image')):
@@ -109,6 +129,8 @@ try:
             values = [arguments[i + 1] for i, a in enumerate(arguments[:-1]) if a == flag]
         assert values == [row['repository'] + '@' + row['manifestDigest']], flag
     result = {'schemaVersion': 'bridge-infrastructure-test/v1', 'phase': journal['phase'], 'noProvider': True, 'fingerprints': fingerprints, 'workerFlagsVerified': True, 'orkaServing': True}
+    if engine == 'k3s-host':
+        result['engine'] = engine
     prior = Path('/dev/disk/by-id/virtio-bridge-prior')
     if prior.exists():
         mount = Path('/run/bridge/prior')
@@ -146,7 +168,7 @@ try:
             return original(args, **kwargs)
         lifecycle.execute = verify_refusal
         try:
-            lifecycle.resume(lifecycle.load_lock(lifecycle.BUNDLE / 'inputs.json'), state)
+            lifecycle.resume(lock, state)
             raise AssertionError('failed Helm release was accepted')
         except HelmRefusal:
             phase = refusal_phase(state)

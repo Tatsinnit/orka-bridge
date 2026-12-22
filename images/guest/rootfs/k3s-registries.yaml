@@ -1,0 +1,7 @@
+# Offline guest: images come only from the staged archives. K3s drops an empty
+# mirror entry, and containerd then falls back to the upstream registry. A closed
+# loopback endpoint with the default endpoint disabled refuses every registry.
+mirrors:
+  "*":
+    endpoint:
+      - "https://127.0.0.1:1"

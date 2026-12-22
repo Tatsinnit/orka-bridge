@@ -1,0 +1,29 @@
+#!/bin/sh
+# K3s listens on every address: the API server on 6443, the kubelet on 10250 and
+# NodePorts. Drop new connections on any link that is not loopback or the pod
+# network, before NodePort translation or forwarding, so nothing outside the guest
+# can open one. Replies to the guest's own traffic, DHCP and IPv6 link setup pass.
+# A failure here stops K3s from starting. Running it again replaces the same rules.
+set -eu
+
+load() {
+    command=$1 link=$2
+    "$command-restore" --wait --noflush <<RULES
+*mangle
+:BRIDGE-EXTERNAL - [0:0]
+-A BRIDGE-EXTERNAL -i lo -j RETURN
+-A BRIDGE-EXTERNAL -i cni0 -j RETURN
+-A BRIDGE-EXTERNAL -i flannel.1 -j RETURN
+-A BRIDGE-EXTERNAL -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+$link
+-A BRIDGE-EXTERNAL -j DROP
+COMMIT
+RULES
+    "$command" --wait -t mangle -C PREROUTING -j BRIDGE-EXTERNAL 2>/dev/null ||
+        "$command" --wait -t mangle -I PREROUTING -j BRIDGE-EXTERNAL
+}
+
+load iptables '-A BRIDGE-EXTERNAL -p udp --sport 67 --dport 68 -j RETURN'
+load ip6tables '-A BRIDGE-EXTERNAL -p ipv6-icmp --icmpv6-type router-advertisement -j RETURN
+-A BRIDGE-EXTERNAL -p ipv6-icmp --icmpv6-type neighbour-solicitation -j RETURN
+-A BRIDGE-EXTERNAL -p ipv6-icmp --icmpv6-type neighbour-advertisement -j RETURN'

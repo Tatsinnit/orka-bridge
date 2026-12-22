@@ -13,12 +13,12 @@ from typing import TYPE_CHECKING
 
 if __package__ or TYPE_CHECKING:
     from .build import STATE_BYTES, encoded, image_info, run
-    from .lock import file_hash, load_lock, matches, require
+    from .lock import file_hash, guest_engine, load_lock, matches, require
     from .reference_host import control_worker
     from .test_seed import write_seed
 else:
     from build import STATE_BYTES, encoded, image_info, run
-    from lock import file_hash, load_lock, matches, require
+    from lock import file_hash, guest_engine, load_lock, matches, require
     from reference_host import control_worker
     from test_seed import write_seed
 
@@ -49,40 +49,59 @@ def qemu_argv(root, installation_id, include_state):
     return args
 
 
-def parse_result(serial, installation_id):
+def parse_result(serial, installation_id, engine="kind"):
     lines = [line[len("BRIDGE_BASE "):] for line in serial.splitlines() if line.startswith("BRIDGE_BASE ")]
     require(len(lines) == 1, "missing or duplicate base result")
     result = json.loads(lines[0])
     require(result.get("schemaVersion") == "bridge-guest-base/v1" and result.get("installationId") == installation_id and result.get("stateUuid") == installation_id, "base installation mismatch")
     require(all(result.get(k) is True for k in ("sentinel", "stateBeforeDaemons", "machineIdBeforeSystemd", "controlPort")), "base assertions failed")
-    require(result.get("credentialsType") == "tmpfs" and result.get("dockerRoot") == "/var/lib/bridge/docker" and result.get("containerdRoot") == "/var/lib/bridge/containerd", "base storage mismatch")
+    require(engine in ("kind", "k3s-host") and result.get("engine", "kind") == engine, "base engine mismatch")
+    require(result.get("credentialsType") == "tmpfs", "base credential storage mismatch")
+    if engine == "k3s-host":
+        require("dockerRoot" not in result and result.get("k3sRoot") == "/var/lib/bridge/k3s"
+                and result.get("containerdRoot") == "/var/lib/bridge/k3s/agent/containerd"
+                and result.get("runtimeSocket") == "/run/k3s/containerd/containerd.sock"
+                and result.get("runtimeVerified") is True, "K3s storage or runtime mismatch")
+    else:
+        require(result.get("dockerRoot") == "/var/lib/bridge/docker"
+                and result.get("containerdRoot") == "/var/lib/bridge/containerd", "base storage mismatch")
     require(matches(result.get("machineId"), r"[0-9a-f]{32}"), "invalid machine identity")
     return result
 
 
-def instrument(image, case_name='base'):
-    commands = []
-    for name, target in (("reference-seed", "/etc/initramfs-tools/scripts/local-bottom/00-bridge-test"),
-                         ("reference-check", "/usr/lib/bridge/reference-check"),
-                         ("reference-check.service", "/etc/systemd/system/reference-check.service")):
+def instrument(image, case_name='base', engine='kind'):
+    require(engine in ('kind', 'k3s-host'), 'unknown reference engine')
+    entry = 'reference-check' if case_name == 'base' else 'infrastructure-check'
+    unit = entry + ('-k3s' if engine == 'k3s-host' else '') + '.service'
+    files = {'reference-seed': '/etc/initramfs-tools/scripts/local-bottom/00-bridge-test',
+             'reference-check': '/usr/lib/bridge/reference-check',
+             unit: '/etc/systemd/system/reference-check.service'}
+    if case_name != 'base':
+        files['infrastructure-check'] = '/usr/lib/bridge/infrastructure-check'
+    if case_name == 'offline-tasks':
+        files['task-check.py'] = '/usr/lib/bridge/task-check.py'
+    commands, extra = [], ''
+    if engine == 'k3s-host':
+        files['k3s-network.conf'] = '/etc/systemd/network/80-bridge.network.d/reference.conf'
+        commands += ['--mkdir', '/etc/systemd/network/80-bridge.network.d']
+        # With a resolver configured, time sync would look up its servers and count as attempted traffic.
+        extra = 'ln -sf /dev/null /etc/systemd/system/systemd-timesyncd.service; '
+    for name, target in files.items():
         commands += ["--upload", str(FIXTURES / name) + ":" + target]
     if case_name != 'base':
-        for name, target in (('infrastructure-check', '/usr/lib/bridge/infrastructure-check'), ('infrastructure-check.service', '/etc/systemd/system/reference-check.service')):
-            commands += ['--upload', str(FIXTURES / name) + ':' + target]
-    if case_name == 'offline-tasks':
-        commands += ['--upload', str(FIXTURES / 'task-check.py') + ':/usr/lib/bridge/task-check.py']
-    extra = 'chmod 755 /usr/lib/bridge/infrastructure-check; ' if case_name != 'base' else ''
-    if case_name in ('base', 'interrupted'):
+        extra += 'chmod 755 /usr/lib/bridge/infrastructure-check; '
+    if case_name == 'interrupted' or (case_name == 'base' and engine == 'kind'):
         extra += 'ln -sf /dev/null /etc/systemd/system/bridge-infrastructure.service; '
     run(["virt-customize", "--no-network", "-a", image, *commands, "--run-command",
          extra + "chmod 755 /etc/initramfs-tools/scripts/local-bottom/00-bridge-test /usr/lib/bridge/reference-check; chmod 644 /etc/systemd/system/reference-check.service; systemctl enable reference-check.service; update-initramfs -u -k all"])
+    return tuple(files)
 
 
-def boot_case(factory, root, installation_id, mode, state=None, missing=False, copy_state=False, *, case_name='base', fixture=None, prior=None):
+def boot_case(factory, root, installation_id, mode, state=None, missing=False, copy_state=False, *, case_name='base', fixture=None, prior=None, engine='kind'):
     require(mode != "new" or state is None and not missing, "new authority requires exclusive state creation")
     root.mkdir()
     run(['qemu-img', 'create', '-f', 'qcow2', '-F', 'qcow2', '-b', factory.resolve(), root / 'os.qcow2'])
-    instrument(root / "os.qcow2", case_name)
+    hooks = instrument(root / "os.qcow2", case_name, engine)
     if state is None and not missing:
         run(["qemu-img", "create", "-f", "qcow2", root / "state.qcow2", str(STATE_BYTES)])
     elif state is not None:
@@ -97,11 +116,6 @@ def boot_case(factory, root, installation_id, mode, state=None, missing=False, c
         (root / "efi.fd").symlink_to(efi_source.resolve())
     else:
         shutil.copyfile(efi_source, root / "efi.fd")
-    hooks = ['reference-seed', 'reference-check', 'reference-check.service']
-    if case_name != 'base':
-        hooks += ['infrastructure-check', 'infrastructure-check.service']
-    if case_name == 'offline-tasks':
-        hooks += ['task-check.py']
     before = {"baseSha256": file_hash(factory), "instrumentedSha256": file_hash(root / "os.qcow2"),
               "seedSha256": file_hash(root / "seed.iso"), "seed": seed, "efiBeforeSha256": file_hash(root / "efi.fd"),
               "testHookSha256": {p: file_hash(FIXTURES / p) for p in hooks},
@@ -110,9 +124,9 @@ def boot_case(factory, root, installation_id, mode, state=None, missing=False, c
     boot = {"installationId": installation_id, "generation": 1, "bootNonce": str(uuid.uuid4()), "stateCreation": mode,
             "stateFsUuid": installation_id, "stateBytes": STATE_BYTES, "hostUtc": int(time.time())}
     frames, errors, stop = [], [], threading.Event()
-    timeout = 180 if case_name == 'base' else 900
+    timeout = 1500 if engine == 'k3s-host' else 180 if case_name == 'base' else 900
     argv = qemu_argv(root, installation_id, not missing)
-    if case_name != 'base':
+    if case_name != 'base' or engine == 'k3s-host':
         argv += ['-object', 'filter-dump,id=trace,netdev=net,file=' + option_path(root / 'network.pcap')]
     if prior is not None:
         argv += ['-drive', 'if=none,id=prior,format=qcow2,readonly=on,file=' + option_path(prior.resolve()), '-device', 'virtio-blk-pci,drive=prior,serial=bridge-prior']
@@ -142,6 +156,7 @@ def boot_case(factory, root, installation_id, mode, state=None, missing=False, c
 
 def base(image, lock_path, out):
     lock = load_lock(lock_path)
+    engine = guest_engine(lock)
     require(lock["architecture"] == "amd64", "this reference runner requires amd64 KVM")
     require(Path("/dev/kvm").exists(), "KVM is required")
     require(not out.exists() and not out.is_symlink(), "output must not already exist")
@@ -152,21 +167,31 @@ def base(image, lock_path, out):
     require(image_info(image)["virtual-size"] == 16 * 1024**3, "wrong OS capacity")
     out.mkdir()
     installation = str(uuid.uuid4())
-    first = boot_case(image, out / "new", installation, "new")
-    a = parse_result(first.pop("serial"), installation)
-    second = boot_case(image, out / "replacement", installation, "existing", out / "new/state.qcow2")
-    b = parse_result(second.pop("serial"), installation)
+    first = boot_case(image, out / "new", installation, "new", engine=engine)
+    a = parse_result(first.pop("serial"), installation, engine)
+    second = boot_case(image, out / "replacement", installation, "existing", out / "new/state.qcow2", engine=engine)
+    b = parse_result(second.pop("serial"), installation, engine)
     require(a["machineId"] == b["machineId"], "OS replacement changed machine identity")
+    if engine == 'k3s-host':
+        if __package__ or TYPE_CHECKING:
+            from .infrastructure_test import network_evidence
+        else:
+            from infrastructure_test import network_evidence
+        for case, name in ((first, 'new'), (second, 'replacement')):
+            traffic = network_evidence(out / name / 'network.pcap')
+            require(not traffic['externalIpv4TcpPackets'] and not traffic['externalIpv4Packets'] and not traffic['externalIpv6Packets']
+                    and not traffic['dnsQueries'], 'K3s base attempted external traffic')
+            case['network'] = traffic
     for case in (first, second):
         require(len(case["runtimeFrames"]) == 6 and case["runtimeFrames"][-1]["body"]["body"]["op"] == "ready", "native runtime handoff incomplete")
-    absent = boot_case(image, out / "missing", installation, "existing", missing=True)
+    absent = boot_case(image, out / "missing", installation, "existing", missing=True, engine=engine)
     missing_serial = absent.pop("serial")
     require("BRIDGE_EARLY_ERROR native endpoint refused" in missing_serial and "systemd[1]" not in missing_serial and "BRIDGE_BASE" not in missing_serial, "missing-state case did not refuse before services")
-    mismatch = boot_case(image, out / "mismatch", str(uuid.uuid4()), "existing", out / "replacement/state.qcow2", copy_state=True)
+    mismatch = boot_case(image, out / "mismatch", str(uuid.uuid4()), "existing", out / "replacement/state.qcow2", copy_state=True, engine=engine)
     mismatch_serial = mismatch.pop("serial")
     require("BRIDGE_EARLY_ERROR native endpoint refused" in mismatch_serial and "systemd[1]" not in mismatch_serial and "BRIDGE_BASE" not in mismatch_serial, "UUID mismatch did not refuse before services")
     run(["qemu-img", "compare", out / "replacement/state.qcow2", out / "mismatch/state.qcow2"])
-    blank = boot_case(image, out / "blank-existing", installation, "existing")
+    blank = boot_case(image, out / "blank-existing", installation, "existing", engine=engine)
     blank_serial = blank.pop("serial")
     require("BRIDGE_EARLY_ERROR native endpoint refused" in blank_serial and "systemd[1]" not in blank_serial, "blank existing state did not refuse")
     empty = out / "expected-empty.qcow2"

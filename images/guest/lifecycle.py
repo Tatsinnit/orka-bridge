@@ -20,6 +20,8 @@ if __package__ or TYPE_CHECKING:
     from .cache import encoded
     from .lock import (
         checked_file,
+        guest_engine,
+        guest_tool_names,
         input_identity,
         load_lock,
         matches,
@@ -27,11 +29,14 @@ if __package__ or TYPE_CHECKING:
         read_json,
         require,
         validate_lock,
+        validate_source_offline,
     )
 else:
     from cache import encoded
     from lock import (
         checked_file,
+        guest_engine,
+        guest_tool_names,
         input_identity,
         load_lock,
         matches,
@@ -39,6 +44,7 @@ else:
         read_json,
         require,
         validate_lock,
+        validate_source_offline,
     )
 
 BUNDLE = Path('/opt/bridge/bundle')
@@ -180,7 +186,23 @@ def environment(state, descriptor):
     return env
 
 
+def k3s_host():
+    if __package__:
+        from . import k3s_host as host
+    else:
+        import k3s_host as host
+    return host
+
+
+def node_command(env, node, tool, *args, stream=False):
+    if 'KMX_CLUSTER_DESCRIPTOR' in env:
+        return [*k3s_host().image_tool(tool), *args]
+    return ['docker', 'exec', *(['-i'] if stream else []), node, tool, *args]
+
+
 def node_inventory(env, manifest):
+    if 'KMX_CLUSTER_DESCRIPTOR' in env:
+        return k3s_host().inventory(execute, env)
     ids = execute(['docker', 'ps', '-a', '--no-trunc', '--filter', 'label=io.x-k8s.kind.cluster=' + env['KIND_CLUSTER'], '--format', '{{.ID}}'], env=env).splitlines()
     require(len(ids) <= 1 and all(matches(id_, r'[0-9a-f]{64}') for id_ in ids), 'unexpected node inventory')
     if not ids:
@@ -257,7 +279,7 @@ def wait_serving(kubectl, env, since):
 def exact_image(env, node, row, *, timeout=600, explain=False):
     reference = row['repository'] + '@' + row['manifestDigest']
     # The normalized archive must supply this exact reference; no fallback tag.
-    status = json.loads(execute(['docker', 'exec', node, 'crictl', 'inspecti', '-o', 'json', reference], env=env, timeout=timeout, explain=explain))['status']
+    status = json.loads(execute(node_command(env, node, 'crictl', 'inspecti', '-o', 'json', reference), env=env, timeout=timeout, explain=explain))['status']
     require(status['id'] == row['configDigest'] and reference in status['repoDigests'], 'exact CRI image unavailable')
 
 
@@ -269,8 +291,8 @@ def runtime_answers(env, node):
     deadline = time.monotonic() + RUNTIME_SECONDS
     while True:
         try:
-            execute(['docker', 'exec', node, 'ctr', '--namespace', 'k8s.io', 'version'], env=env, timeout=30, explain=True)
-            execute(['docker', 'exec', node, 'crictl', 'info'], env=env, timeout=30, explain=True)
+            execute(node_command(env, node, 'ctr', '--namespace', 'k8s.io', 'version'), env=env, timeout=30, explain=True)
+            execute(node_command(env, node, 'crictl', 'info'), env=env, timeout=30, explain=True)
             return None
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             reason = str(error) if type(error) is ValueError else type(error).__name__
@@ -312,8 +334,15 @@ def import_image(env, node, name, archive, row):
             # The runtime answered before the first image; after a failure, wait for it again.
             if attempt > 1 and (reason := runtime_answers(env, node)) is not None:
                 raise ValueError('node runtime not answering: ' + reason)
-            execute(['docker', 'exec', '-i', node, 'ctr', '--namespace', 'k8s.io', 'images', 'import', '--all-platforms', '--digests', '-'],
+            execute(node_command(env, node, 'ctr', '--namespace', 'k8s.io', 'images', 'import', '--all-platforms', '--digests', '-', stream=True),
                     env=env, stdin=archive, explain=True)
+            if 'KMX_CLUSTER_DESCRIPTOR' in env:
+                for delay in (0.05, 0.15, 0.3, 0.5):
+                    try:
+                        exact_image(env, node, row, timeout=5, explain=True)
+                        return
+                    except (ValueError, subprocess.TimeoutExpired):
+                        time.sleep(delay)
             exact_image(env, node, row, explain=True)
             return
         except (ValueError, LookupError, TypeError, OSError, subprocess.SubprocessError) as error:
@@ -375,9 +404,11 @@ def verified_inputs(lock):
     """Identity of the lock, executables, kmx manifest, chart and image evidence; not the large archives."""
     validate_lock(lock, production=False)
     tools = {t['name']: t for t in lock['tools']}
-    for name in ('kind', 'kmx', 'kubectl', 'helm', 'kmx-offline-manifest', 'orka-images'):
+    for name in (*guest_tool_names(lock), 'kmx-offline-manifest', 'orka-images'):
         checked_file(BUNDLE, tools[name]['path'], tools[name]['sha256'])
     manifest = read_json((BUNDLE / tools['kmx-offline-manifest']['path']).read_bytes())
+    if guest_engine(lock) == 'k3s-host':
+        validate_source_offline(lock, manifest)
     require(manifest['profileSha256'] == lock['kmxProfileSha256'] and manifest['kmx']['sha256'] == tools['kmx']['sha256'], 'bundle identity mismatch')
     components = {c['name']: c for c in lock['components']}
     for name, row in [('kind-node', manifest['node'])] + [(r['component'], r) for r in manifest['images']]:
@@ -395,8 +426,8 @@ def verified_inputs(lock):
 
 def verified_archives(lock, tools, manifest, components):
     """The archives only the full path loads or imports: the node and every application image."""
-    # The node ships once, as the Docker-save archive that docker load reads.
-    checked_file(BUNDLE, tools['kind-node-docker']['path'], tools['kind-node-docker']['sha256'])
+    archive = tools['k3s-airgap' if guest_engine(lock) == 'k3s-host' else 'kind-node-docker']
+    checked_file(BUNDLE, archive['path'], archive['sha256'])
     for name in [r['component'] for r in manifest['images']]:
         checked_file(BUNDLE, components[name]['archive'], components[name]['archiveSha256'])
     for component in model_images(lock):
@@ -411,6 +442,15 @@ def bootstrap(lock: dict, state: Path) -> dict:
 def resume(lock: dict, state: Path) -> dict:
     with operation_lock(state):
         return initialize(lock, state, require_existing=True)
+
+
+def reserve_cluster(state, journal):
+    fd = os.open(state / 'cluster-create.intent', os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    save(state, journal)
 
 
 def initialize(lock, state, *, require_existing):
@@ -434,24 +474,46 @@ def initialize(lock, state, *, require_existing):
     reusable = journal['phase'] == 'infrastructure-ready'
     if not reusable:
         verified_archives(lock, tools, manifest, components)
-    expected_cluster = cluster_descriptor(state, installation, 'kind')
+    engine = guest_engine(lock)
+    expected_cluster = cluster_descriptor(state, installation, engine)
     saved_cluster = existing_cluster(state, expected_cluster)
     cluster = saved_cluster or expected_cluster
     env = environment(state, cluster)
     execute(['/usr/lib/bridge/check-state'], env=env)
     (state / 'kmx').mkdir(mode=0o700, exist_ok=True)
-    nodes = node_inventory(env, manifest)
-    ids = sorted(n['Id'] for n in nodes)
-    if journal['nodeIds']:
-        require(ids == sorted(journal['nodeIds']), 'owned node identity missing or replaced')
+    if engine == 'k3s-host':
+        owned = bool(journal['nodeIds'])
+        require(not owned or saved_cluster is not None, 'owned k3s descriptor missing')
+        require(owned or not os.path.lexists(state / 'cluster-create.intent'), 'uncertain k3s creation retained')
+        if not owned:
+            reserve_cluster(state, journal)
+        if saved_cluster is None:
+            # K3s startup and kmx read the target from this file, so it cannot wait for their checks as kind's does.
+            publish_cluster(state, cluster)
+            saved_cluster = cluster
+        k3s_host().start(state, cluster, BUNDLE, tools['k3s-airgap'], owned, execute, env)
+        nodes = node_inventory(env, manifest)
+        require(len(nodes) == 1 and nodes[0]['State']['Running'], 'cluster node unavailable')
+        if owned:
+            require([node['Id'] for node in nodes] == journal['nodeIds'], 'owned k3s node replaced')
+        else:
+            journal['nodeIds'] = [nodes[0]['Id']]
+            save(state, journal)
+        execute(['kubectl', '--context', cluster['context'], '-n', 'kube-system', 'wait', '--for=create',
+                 'deployment/coredns', '--timeout=90s'], env=env, timeout=100)
     else:
-        require(not nodes, 'unjournaled cluster retained; manual recovery required')
-        require(not (state / 'cluster-create.intent').exists(), 'uncertain cluster creation retained; manual recovery required')
-    if not journal_path.exists():
-        save(state, journal)
-    for node in nodes:
-        if not node['State']['Running']:
-            execute(['docker', 'start', node['Id']], env=env)
+        nodes = node_inventory(env, manifest)
+        ids = sorted(n['Id'] for n in nodes)
+        if journal['nodeIds']:
+            require(ids == sorted(journal['nodeIds']), 'owned node identity missing or replaced')
+        else:
+            require(not nodes, 'unjournaled cluster retained; manual recovery required')
+            require(not (state / 'cluster-create.intent').exists(), 'uncertain cluster creation retained; manual recovery required')
+        if not journal_path.exists():
+            save(state, journal)
+        for node in nodes:
+            if not node['State']['Running']:
+                execute(['docker', 'start', node['Id']], env=env)
     context = cluster['context']
     kmx = ['kmx', '--context', context, 'cluster']
     kubectl = ['kubectl', '--context', context]
@@ -474,12 +536,10 @@ def initialize(lock, state, *, require_existing):
         journal['phase'] = 'cluster-ready'
         save(state, journal)
         verified_archives(lock, tools, manifest, components)
-    execute(['docker', 'load', '--input', str(BUNDLE / tools['kind-node-docker']['path'])], env=env)
-    if not journal['nodeIds']:
-        fd = os.open(state / 'cluster-create.intent', os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-        os.fsync(fd)
-        os.close(fd)
-        save(state, journal)  # Flush the directory containing the durable creation intent.
+    if engine == 'kind':
+        execute(['docker', 'load', '--input', str(BUNDLE / tools['kind-node-docker']['path'])], env=env)
+        if not journal['nodeIds']:
+            reserve_cluster(state, journal)
     execute([*kmx, 'up', '--step', 'cluster', '--offline-bundle', str(BUNDLE), *mount], env=env)
     nodes = node_inventory(env, manifest)
     require(len(nodes) == 1 and nodes[0]['State']['Running'], 'cluster node unavailable')

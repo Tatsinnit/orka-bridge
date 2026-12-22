@@ -1,5 +1,5 @@
 #!/bin/sh
-set -eux
+set -eu
 trap 'rc=$?; if [ "$rc" != 0 ]; then echo BRIDGE_TEST_FAILURE > /dev/ttyS0; sync; systemctl poweroff; fi' EXIT
 /usr/lib/bridge/check-state
 for attempt in $(seq 1 50); do [ -S /run/bridge/kmx.sock ] && break; sleep 0.1; done
@@ -9,23 +9,54 @@ mode=$(jq -r .stateCreation /run/bridge/boot.json)
 machine=$(cat /etc/machine-id)
 state=/var/lib/bridge
 [ "$(blkid -s UUID -o value /dev/disk/by-id/virtio-bridge-state)" = "$id" ]
-[ "$(findmnt -rn -T /var/lib/docker -o TARGET)" = /var/lib/docker ]
-[ "$(findmnt -rn -T /var/lib/containerd -o TARGET)" = /var/lib/containerd ]
-[ "$(docker info --format '{{.DockerRootDir}}')" = /var/lib/bridge/docker ]
-systemctl is-active --quiet containerd.service
-[ -S /run/containerd/containerd.sock ]
-[ -d /var/lib/bridge/containerd/io.containerd.metadata.v1.bolt ]
+engine=kind
+if [ -f /opt/bridge/bundle/inputs.json ]; then
+    engine=$(jq -er 'if has("engine") then .engine else "kind" end' /opt/bridge/bundle/inputs.json)
+fi
+case "$engine" in
+kind)
+    [ "$(findmnt -rn -T /var/lib/docker -o TARGET)" = /var/lib/docker ]
+    [ "$(findmnt -rn -T /var/lib/containerd -o TARGET)" = /var/lib/containerd ]
+    [ "$(docker info --format '{{.DockerRootDir}}')" = /var/lib/bridge/docker ]
+    systemctl is-active --quiet containerd.service
+    [ -S /run/containerd/containerd.sock ]
+    [ -d /var/lib/bridge/containerd/io.containerd.metadata.v1.bolt ]
+    daemons="docker containerd"
+    storage='{"dockerRoot":"/var/lib/bridge/docker","containerdRoot":"/var/lib/bridge/containerd"}'
+    ;;
+k3s-host)
+    for unit in docker.service docker.socket containerd.service; do
+        [ "$(systemctl show -p LoadState --value "$unit")" = masked ]
+        [ "$(systemctl show -p ActiveState --value "$unit")" = inactive ]
+    done
+    [ "$(systemctl show -p LoadState --value bridge-infrastructure.service)" = masked ] || systemctl is-active --quiet bridge-infrastructure.service
+    systemctl is-active --quiet bridge-k3s.service
+    for target in /var/lib/rancher/k3s /var/lib/kubelet /etc/rancher/node; do
+        [ "$(findmnt -rn -M "$target" -o UUID)" = "$id" ]
+        [ "$(stat -Lc '%d:%i' "$target")" = "$(stat -Lc '%d:%i' "$state/${target##*/}")" ]
+    done
+    [ -s "$state/k3s/server/db/state.db" ]
+    [ -s "$state/k3s/agent/containerd/io.containerd.metadata.v1.bolt/meta.db" ]
+    socket=/run/k3s/containerd/containerd.sock
+    [ -S "$socket" ] && [ ! -L "$socket" ] && [ "$(stat -c %u "$socket")" = 0 ] || exit 1
+    k3s ctr --address "$socket" --namespace k8s.io version >/dev/null
+    k3s crictl --runtime-endpoint "unix://$socket" --image-endpoint "unix://$socket" info >/dev/null
+    daemons=bridge-k3s
+    storage='{"engine":"k3s-host","k3sRoot":"/var/lib/bridge/k3s","containerdRoot":"/var/lib/bridge/k3s/agent/containerd","runtimeSocket":"/run/k3s/containerd/containerd.sock","runtimeVerified":true}'
+    ;;
+*) exit 1 ;;
+esac
 [ -c /dev/virtio-ports/ai.orka.bridge.control ]
 [ "$(stat -Lc %a /dev/virtio-ports/ai.orka.bridge.control)" = 600 ]
 [ "$(cat /proc/1/comm)" = systemd ]
 [ "$(jq -r .pid1 /run/bridge/early.json)" != systemd ]
 [ "$(jq -r .machineId /run/bridge/early.json)" = "$machine" ]
 early=$(jq -r .uptime /run/bridge/early.json)
-for daemon in docker containerd; do
+for daemon in $daemons; do
     start=$(systemctl show -p ExecMainStartTimestampMonotonic --value "$daemon.service")
     jq -en --argjson start "$start" --argjson early "$early" '$start >= ($early * 1000000)' >/dev/null
 done
 if [ "$mode" = new ]; then printf '%s\n' "$machine" > "$state/reference-sentinel"; fi
 [ "$(cat "$state/reference-sentinel")" = "$machine" ]
-jq -cn --arg id "$id" --arg machine "$machine" '{schemaVersion:"bridge-guest-base/v1",installationId:$id,stateUuid:$id,machineId:$machine,sentinel:true,stateBeforeDaemons:true,machineIdBeforeSystemd:true,credentialsType:"tmpfs",dockerRoot:"/var/lib/bridge/docker",containerdRoot:"/var/lib/bridge/containerd",controlPort:true}' > /run/bridge/result.json
+jq -cn --arg id "$id" --arg machine "$machine" --argjson storage "$storage" '$storage + {schemaVersion:"bridge-guest-base/v1",installationId:$id,stateUuid:$id,machineId:$machine,sentinel:true,stateBeforeDaemons:true,machineIdBeforeSystemd:true,credentialsType:"tmpfs",controlPort:true}' > /run/bridge/result.json
 printf 'BRIDGE_BASE %s\n' "$(cat /run/bridge/result.json)" > /dev/ttyS0

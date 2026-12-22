@@ -1,0 +1,139 @@
+#!/usr/bin/python3
+"""Fixed disposable K3s host check; never installed in factory output."""
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, '/opt/bridge/guest')
+import k3s_host
+import lifecycle
+
+STATE = Path('/var/lib/bridge')
+UNIT = 'bridge-k3s.service'
+FILTER = ('PREROUTING', '-j', 'BRIDGE-EXTERNAL')
+CHECK_PORT = '/dev/virtio-ports/ai.orka.bridge.k3s-check'
+# An address needs no DNS, so a pull that leaves the guest shows up even with no resolver.
+MISSING = ('docker.io/library/bridge-missing:1', 'ghcr.io/bridge-missing/image:1', 'registry.k8s.io/bridge-missing:1',
+           'mcr.microsoft.com/bridge-missing:1', '203.0.113.1:5000/bridge-missing:1')
+
+
+def target():
+    installation = json.loads((STATE / 'identity.json').read_bytes())['installationId']
+    cluster = lifecycle.cluster_descriptor(STATE, installation, 'k3s-host')
+    return installation, cluster, lifecycle.environment(STATE, cluster)
+
+
+def start():
+    installation, cluster, env = target()
+    lifecycle.publish_cluster(STATE, cluster)
+    pin = k3s_host.read_json(Path('/opt/bridge/guest/k3s-versions.json').read_bytes())['platforms']['amd64']['k3s-airgap']
+    k3s_host.start(STATE, cluster, lifecycle.BUNDLE, {'path': 'k3s/' + pin['asset'], 'sha256': pin['sha256']}, False, lifecycle.execute, env)
+    nodes = lifecycle.node_inventory(env, None)
+    # Orka is not part of this check: the journal records only that the unit's own run finished.
+    lifecycle.save(STATE, {'schemaVersion': 'bridge-infrastructure/v1', 'installationId': installation,
+                           'inputIdentity': '0' * 64, 'phase': 'infrastructure-ready', 'nodeIds': [nodes[0]['Id']]})
+
+
+def unit():
+    shown = subprocess.run(['systemctl', 'show', UNIT, '--property=ActiveState,NRestarts,Result'], capture_output=True, text=True, check=True, timeout=20)
+    return dict(line.split('=', 1) for line in shown.stdout.splitlines())
+
+
+def wait_for(state, seconds, *, restarts=0):
+    deadline = time.monotonic() + seconds
+    while True:
+        shown = unit()
+        if shown['ActiveState'] == state and int(shown['NRestarts']) >= restarts:
+            return shown
+        assert time.monotonic() < deadline, 'K3s unit not ' + state + ': ' + json.dumps(shown)
+        time.sleep(0.5)
+
+
+def kill():
+    subprocess.run(['systemctl', 'kill', '--kill-who=main', '--signal=KILL', UNIT], check=True, timeout=20)
+
+
+def coredns(kubectl, env):
+    # CoreDNS turns Ready only when a pod reaches the API server through the pod network.
+    lifecycle.execute([*kubectl, '-n', 'kube-system', 'wait', '--for=create', 'deployment/coredns', '--timeout=90s'], env=env, timeout=100)
+    lifecycle.execute([*kubectl, '-n', 'kube-system', 'rollout', 'status', 'deployment/coredns', '--timeout=240s'], env=env, timeout=250)
+
+
+def node_addresses(kubectl, env):
+    # One per address family, once the kubelet and the cloud controller have written them.
+    deadline = time.monotonic() + 60
+    while True:
+        addresses = lifecycle.execute([*kubectl, 'get', 'nodes', '-o', 'jsonpath={.items[0].status.addresses[?(@.type=="InternalIP")].address}'], env=env, timeout=20).split()
+        if addresses:
+            return addresses
+        assert time.monotonic() < deadline, 'K3s node has no address'
+        time.sleep(1)
+
+
+def refused_pulls(env):
+    refused = {}
+    for image in MISSING:
+        pull = subprocess.run([*k3s_host.image_tool('crictl'), 'pull', image], env=env, capture_output=True, text=True, timeout=120, check=False)
+        assert pull.returncode != 0, 'missing image pulled: ' + image
+        assert 'https://127.0.0.1:1/' in pull.stderr, 'pull not refused by the registry policy: ' + image + ': ' + pull.stderr[-600:]
+        refused[image] = pull.stderr.strip()[-300:]
+    return refused
+
+
+def local_listeners(addresses):
+    for address in addresses:
+        for port in (6443, 10250):
+            with socket.create_connection((address, port), timeout=5):
+                pass
+
+
+def verify():
+    with open(CHECK_PORT, 'r+b', buffering=0) as port:
+        def report(step, **values):
+            port.write(json.dumps({'step': step, **values}).encode() + b'\n')
+
+        def proceed():
+            line = b''
+            while not line.endswith(b'\n'):
+                line += port.read(1) or b''
+            assert line == b'go\n', 'unexpected host reply'
+
+        try:
+            shown = subprocess.run(['systemctl', 'is-active', 'bridge-infrastructure.service'], capture_output=True, text=True, check=False, timeout=20)
+            assert shown.stdout.strip() == 'active', 'infrastructure unit ' + shown.stdout.strip()
+            _, cluster, env = target()
+            kubectl = ['kubectl', '--context', cluster['context']]
+            coredns(kubectl, env)
+            addresses = node_addresses(kubectl, env)
+            local_listeners(addresses)
+            report('running', refusedPulls=refused_pulls(env), nodeAddresses=addresses)
+            proceed()
+            subprocess.run(['iptables', '--wait', '-t', 'mangle', '-D', *FILTER], check=True, timeout=20)
+            report('unfiltered')
+            proceed()
+            # The unit reloads the filter on every start, so the restart itself must bring it back.
+            kill()
+            shown = wait_for('active', 200, restarts=1)
+            for command in ('iptables', 'ip6tables'):
+                subprocess.run([command, '--wait', '-t', 'mangle', '-C', *FILTER], check=True, timeout=20)
+            report('restarted', unit=shown)
+            proceed()
+            kill()
+            wait_for('active', 200, restarts=2)
+            kill()
+            shown = wait_for('failed', 60)
+            infrastructure = subprocess.run(['systemctl', 'is-active', 'bridge-infrastructure.service'], capture_output=True, text=True, check=False, timeout=20)
+            report('failed', unit=shown, infrastructureUnit=infrastructure.stdout.strip())
+        except Exception as error:
+            report('error', error=type(error).__name__ + ' ' + str(error))
+            raise
+
+
+if sys.argv[1:] == ['start']:
+    start()
+else:
+    verify()

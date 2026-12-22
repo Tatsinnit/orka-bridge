@@ -102,6 +102,27 @@ def task_evidence(task, jobs, pods, worker_digests, init_digests):
             "podUID": pod["metadata"]["uid"], "worker": worker, "initContainers": evidence}
 
 
+def verify_k3s_node(env, context, node_id, seed, journal, bundle, manifest):
+    import lifecycle
+
+    state = STATE.parent
+    if bundle != lifecycle.BUNDLE or state != Path("/var/lib/bridge"):
+        raise ValueError("fixture K3s bundle or state refused")
+    lock = lifecycle.load_lock(bundle / "inputs.json")
+    if lifecycle.guest_engine(lock) != "k3s-host" or journal.get("inputIdentity") != lifecycle.input_identity(lock):
+        raise ValueError("fixture K3s inputs refused")
+    identity = json.loads((state / "identity.json").read_bytes())["installationId"]
+    if identity != seed.get("installationId") or identity != journal.get("installationId"):
+        raise ValueError("fixture K3s installation refused")
+    target = lifecycle.cluster_descriptor(state, identity, "k3s-host")
+    actual = lifecycle.existing_cluster(state, target)
+    if actual is None or context != actual["context"] or env != lifecycle.environment(state, actual):
+        raise ValueError("fixture K3s context refused")
+    nodes = lifecycle.node_inventory(env, manifest)
+    if len(nodes) != 1 or nodes[0]["Id"] != node_id or nodes[0]["State"]["Running"] is not True:
+        raise ValueError("fixture K3s node ownership refused")
+
+
 def run(env, context, node_id, seed_archive: Path, expected_sha256: str, bundle: Path) -> dict:
     """Execute only from the fixed disposable guest proof, never the build host."""
     state = STATE.parent
@@ -109,10 +130,11 @@ def run(env, context, node_id, seed_archive: Path, expected_sha256: str, bundle:
         raise ValueError("fixture requires owned disposable guest")
     seed = json.loads(Path("/run/bridge/reference.json").read_bytes())
     journal = json.loads((state / "bootstrap.json").read_bytes())
+    k3s = "KMX_CLUSTER_DESCRIPTOR" in env
     if (seed.get("caseId") != "offline-tasks" or seed.get("fixtureSha256") != expected_sha256
             or journal.get("phase") != "infrastructure-ready" or journal.get("nodeIds") != [node_id]
             or not re.fullmatch(r"[0-9a-f]{64}", node_id)
-            or context != "kind-" + env.get("KIND_CLUSTER", "")):
+            or not k3s and (not env.get("KIND_CLUSTER") or context != "kind-" + env["KIND_CLUSTER"])):
         raise ValueError("fixture guest/node/context ownership refused")
     names = seed_members(seed_archive, expected_sha256)
     if not {"repo/HEAD", "repo/info/refs", "repo/refs/heads/main"} <= set(names):
@@ -168,11 +190,13 @@ def run(env, context, node_id, seed_archive: Path, expected_sha256: str, bundle:
         value.update(fields)
         return value
 
-    # Check exact Docker ownership before copying; all Docker calls are inside run.
-    node = json.loads(command(["docker", "inspect", node_id]))[0]
-    if (node.get("Id") != node_id or node.get("Config", {}).get("Labels", {}).get(
-            "io.x-k8s.kind.cluster") != env["KIND_CLUSTER"]):
-        raise ValueError("fixture Docker node ownership refused")
+    if k3s:
+        verify_k3s_node(env, context, node_id, seed, journal, bundle, manifest)
+    else:
+        node = json.loads(command(["docker", "inspect", node_id]))[0]
+        if (node.get("Id") != node_id or node.get("Config", {}).get("Labels", {}).get(
+                "io.x-k8s.kind.cluster") != env["KIND_CLUSTER"]):
+            raise ValueError("fixture Docker node ownership refused")
     STATE.mkdir(mode=0o755)  # Exclusive: never merge fixture state from an earlier run.
     with tarfile.open(seed_archive, "r:") as archive:
         for name in names:
@@ -183,8 +207,9 @@ def run(env, context, node_id, seed_archive: Path, expected_sha256: str, bundle:
             with source, target.open("xb") as dest:
                 dest.write(source.read(MAX_SEED + 1))
             target.chmod(0o755 if name == "model-server" else 0o644)
-    command(["docker", "exec", node_id, "mkdir", "-p", str(STATE)])
-    command(["docker", "cp", str(STATE) + "/.", node_id + ":" + str(STATE)])
+    if not k3s:
+        command(["docker", "exec", node_id, "mkdir", "-p", str(STATE)])
+        command(["docker", "cp", str(STATE) + "/.", node_id + ":" + str(STATE)])
     create(obj("Namespace", "fixture-local"))
     create(obj('ServiceAccount', 'fixture', namespace='fixture-local'))
     endpoint = "http://fixture.fixture-local.svc.cluster.local:8080"

@@ -1,0 +1,17 @@
+[Unit]
+Description=Disposable reference case
+Requires=bridge-state.service bridge-guest.service
+Wants=bridge-infrastructure.service
+After=bridge-state.service bridge-guest.service bridge-infrastructure.service
+
+[Service]
+Type=oneshot
+UMask=0077
+LimitCORE=0
+ExecStart=/usr/lib/bridge/reference-check
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/ttyS0
+
+[Install]
+WantedBy=multi-user.target

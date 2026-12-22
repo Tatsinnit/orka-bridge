@@ -134,6 +134,18 @@ jobs:
           mkdir -p "$WORK/runs"
           docker run --rm --network none --device /dev/kvm --volume "$PWD:/src:ro" --volume "$WORK:/work" bridge-guest-builder:ci \
             python3 /src/images/guest/boot_test.py --case base --image /work/build/os.qcow2 --lock /work/inputs/inputs.json --out /work/runs/base
+      - name: Fetch the pinned K3s release
+        run: |
+          mkdir -p "$WORK/k3s"
+          version=$(jq -er .version images/guest/k3s-versions.json)
+          for asset in k3s k3s-airgap-images-amd64.tar.zst; do
+            curl --fail --silent --show-error --location --retry 3 --output "$WORK/k3s/$asset" \
+              "https://github.com/k3s-io/k3s/releases/download/${version/+/%2B}/$asset"
+          done
+      - name: Check K3s registry, listener and restart behavior without networking
+        run: |
+          docker run --rm --network none --device /dev/kvm --volume "$PWD:/src:ro" --volume "$WORK:/work" bridge-guest-builder:ci \
+            python3 /src/images/guest/k3s_boot_test.py --image /work/build/os.qcow2 --k3s /work/k3s --out /work/runs/k3s
       - if: github.event_name != 'pull_request' && steps.builder.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -159,3 +171,6 @@ jobs:
             ${{ env.WORK }}/runs/base/*/case.json
             ${{ env.WORK }}/runs/base/*/qemu.log
             ${{ env.WORK }}/runs/base/*/serial.log
+            ${{ env.WORK }}/runs/k3s/k3s.json
+            ${{ env.WORK }}/runs/k3s/qemu.log
+            ${{ env.WORK }}/runs/k3s/serial.log

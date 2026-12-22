@@ -16,6 +16,8 @@ if __package__ or TYPE_CHECKING:
         VERSIONS,
         checked_file,
         file_hash,
+        guest_engine,
+        guest_tool_names,
         load_lock,
         require,
         validate_lock,
@@ -26,6 +28,8 @@ else:
         VERSIONS,
         checked_file,
         file_hash,
+        guest_engine,
+        guest_tool_names,
         load_lock,
         require,
         validate_lock,
@@ -48,6 +52,12 @@ ROOTFS_FILES = {
     "/etc/systemd/network/80-bridge.network": "80-bridge.network",
     "/etc/systemd/system.conf.d/bridge.conf": "system.conf",
     "/etc/dpkg/dpkg.cfg.d/bridge-excludes": "dpkg-excludes",
+}
+K3S_ROOTFS_FILES = {
+    "/etc/systemd/system/bridge-k3s.service": "bridge-k3s.service",
+    "/etc/systemd/system/bridge-infrastructure.service": "bridge-infrastructure-k3s.service",
+    "/etc/rancher/k3s/registries.yaml": "k3s-registries.yaml",
+    "/usr/lib/bridge/k3s-listeners": "k3s-listeners",
 }
 # The same paths dpkg-excludes keeps out of selected packages, removed from the base too.
 UNREAD_PATHS = ("for d in /usr/share/man /usr/share/info; do if [ -d $d ]; then find $d -mindepth 1 -delete; fi; done; "
@@ -119,12 +129,29 @@ def verify_os_inputs(lock, *, source):
             "componentCacheVerified": False, "publicationReady": False}
 
 
+def stage_k3s_host(out):
+    """The K3s units, registry policy and listener filter; Docker's and Debian containerd's units are masked."""
+    hashes = {}
+    for dest, name in K3S_ROOTFS_FILES.items():
+        target = out / dest.lstrip("/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(Path(__file__).with_name("rootfs") / name, target)
+        target.chmod(0o755 if name == "k3s-listeners" else 0o644)
+        hashes[dest] = file_hash(target)
+    for service in ("docker.service", "docker.socket", "containerd.service"):
+        (out / "etc/systemd/system" / service).symlink_to("/dev/null")
+    return hashes
+
+
 def stage_rootfs(lock, *, source, out):
     require(not out.exists() and not out.is_symlink(), "output must not already exist")
     inputs = verify_os_inputs(lock, source=source)
     out.mkdir()
     hashes = {}
+    k3s = guest_engine(lock) == "k3s-host"
     for dest, name in ROOTFS_FILES.items():
+        if k3s and name in ("daemon-state.conf", "daemon.json", "containerd.toml"):
+            continue
         target = out / dest.lstrip("/")
         target.parent.mkdir(parents=True, exist_ok=True)
         data = (Path(__file__).with_name("rootfs") / name).read_bytes()
@@ -166,18 +193,23 @@ def stage_rootfs(lock, *, source, out):
         hashes.update({'/opt/bridge/bundle/' + name: digest for name, digest in stage_bundle(lock, source=source, out=bundle).items()})
         modules = out / 'opt/bridge/guest'
         modules.mkdir(parents=True)
-        for name in ('lifecycle.py', 'lock.py', 'cache.py', 'versions.json'):
+        files = ('lifecycle.py', 'lock.py', 'cache.py', 'versions.json')
+        if k3s:
+            files += ('k3s_host.py', 'k3s-versions.json')
+            hashes.update(stage_k3s_host(out))
+        for name in files:
             target = modules / name
             shutil.copyfile(Path(__file__).with_name(name), target)
             target.chmod(0o644)
             hashes['/opt/bridge/guest/' + name] = file_hash(target)
         # Each boot hashes these bundle copies before running anything, so the hashed bytes are the ones run.
-        for name in ('kind', 'kmx', 'kubectl', 'helm'):
+        for name in guest_tool_names(lock):
             (out / 'usr/local/bin' / name).symlink_to('/opt/bridge/bundle/tools/' + name)
         unit = out / 'etc/systemd/system/bridge-infrastructure.service'
-        shutil.copyfile(Path(__file__).with_name('rootfs') / unit.name, unit)
-        unit.chmod(0o644)
-        hashes['/etc/systemd/system/' + unit.name] = file_hash(unit)
+        if not k3s:
+            shutil.copyfile(Path(__file__).with_name('rootfs') / unit.name, unit)
+            unit.chmod(0o644)
+            hashes['/etc/systemd/system/' + unit.name] = file_hash(unit)
         (enabled / unit.name).symlink_to('../' + unit.name)
     return {"rootfsStaged": True, "diskBuilt": False, "bootVerified": False, "publicationReady": False, "files": hashes}
 
@@ -225,6 +257,12 @@ def root_esp(filesystems, root):
 def stage_package(source, target, expected):
     shutil.copyfile(source, target)
     require(file_hash(target) == expected, "package changed during staging")
+
+
+def include_package(lock, name):
+    if name == "debian-base":
+        return False
+    return guest_engine(lock) == "kind" or name not in {"containerd", "docker.io", "runc"}
 
 
 def customize_commands(packages, architecture):
@@ -298,7 +336,10 @@ def build(lock, out, *, source):
     base_info = image_info(snapshot)
     require(base_info["virtual-size"] <= OS_BYTES, "base exceeds OS capacity")
     # Reject initialized installations rather than attempting to sanitize one.
-    for path in ("/etc/kubernetes", "/var/lib/kubelet", "/var/lib/bridge"):
+    protected = ("/etc/kubernetes", "/var/lib/kubelet", "/var/lib/bridge")
+    if guest_engine(lock) == "k3s-host":
+        protected += ("/var/lib/rancher/k3s", "/etc/rancher", "/etc/cni/net.d", "/var/lib/cni")
+    for path in protected:
         require(run(["guestfish", "--ro", "-a", inputs["base"], "-i", "is-dir", path]) == "false", "base contains installation state")
     root = run(["guestfish", "--ro", "-a", inputs["base"], "run", ":", "inspect-os"]).splitlines()
     require(len(root) == 1 and root[0].startswith("/dev/"), "expected one Linux root filesystem")
@@ -308,7 +349,7 @@ def build(lock, out, *, source):
         rootfs_archive(stage / "rootfs", stage / "rootfs.tar")
         packages = []
         for index, (name, path) in enumerate(inputs["packages"].items()):
-            if name != "debian-base":
+            if include_package(lock, name):
                 copied = stage / ("package-" + str(index) + ".deb")
                 stage_package(path, copied, expected_packages[name])
                 packages.append(copied)

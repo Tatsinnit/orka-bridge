@@ -7,6 +7,9 @@
     "schemaVersion": {
       "enum": ["bridge-guest-inputs/v1", "bridge-guest-inputs/v2"]
     },
+    "engine": {
+      "enum": ["kind", "k3s-host"]
+    },
     "architecture": {
       "enum": [
         "amd64",
@@ -216,6 +219,46 @@
     "kmxProfileSha256"
   ],
   "additionalProperties": false,
+  "if": {
+    "required": ["engine"],
+    "properties": {"engine": {"const": "k3s-host"}}
+  },
+  "then": {
+    "properties": {
+      "schemaVersion": {"const": "bridge-guest-inputs/v2"},
+      "orka": {"properties": {"mode": {"const": "source"}}},
+      "kmxProfileSha256": {"type": "string"},
+      "tools": {
+        "maxItems": 17,
+        "items": {
+          "properties": {
+            "name": {
+              "enum": [
+                "kmx", "kind", "helm", "kubectl", "kmx-offline-manifest", "orka-images", "k3s", "k3s-airgap",
+                "bridge-guest", "bridge-guest-provenance", "qemu-img", "guestfish", "virt-resize", "virt-customize",
+                "unmkinitramfs", "readelf", "dpkg-query"
+              ]
+            }
+          }
+        },
+        "allOf": [
+          {"contains": {"properties": {"name": {"const": "kind"}}}},
+          {"contains": {"properties": {"name": {"const": "k3s"}}}},
+          {"contains": {"properties": {"name": {"const": "k3s-airgap"}}}},
+          {"contains": {"properties": {"name": {"const": "kmx"}}}},
+          {"contains": {"properties": {"name": {"const": "helm"}}}},
+          {"contains": {"properties": {"name": {"const": "kubectl"}}}},
+          {"contains": {"properties": {"name": {"const": "kmx-offline-manifest"}}}},
+          {"contains": {"properties": {"name": {"const": "orka-images"}}}}
+        ]
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "tools": {"not": {"contains": {"properties": {"name": {"enum": ["k3s", "k3s-airgap"]}}}}}
+    }
+  },
   "oneOf": [
     {"properties": {"schemaVersion": {"const": "bridge-guest-inputs/v1"}, "components": {"maxItems": 9}}},
     {"properties": {"schemaVersion": {"const": "bridge-guest-inputs/v2"}, "components": {

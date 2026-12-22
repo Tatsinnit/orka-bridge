@@ -90,6 +90,34 @@ class ReferenceTests(unittest.TestCase):
             self.assertEqual(1, result.get('externalIpv4TcpPackets', result.get('externalTcpPackets')))
             self.assertIn('externalIpv4TcpPackets', result)
 
+    def test_network_receipt_counts_external_udp_and_ipv6_but_not_link_traffic(self):
+        import struct
+        import tempfile
+        api = self.module('infrastructure_test')
+        def ipv4(protocol, destination):
+            return b'\x00' * 12 + b'\x08\x00' + b'\x45' + b'\x00' * 8 + protocol + b'\x00' * 2 + b'\x0a\x00\x02\x0f' + destination + b'\x00' * 20
+        def ipv6(destination):
+            return b'\x00' * 12 + b'\x86\xdd' + b'\x60' + b'\x00' * 7 + b'\x00' * 16 + destination
+        def capture(*frames):
+            body = b''.join(struct.pack('<IIII', 0, 0, len(f), len(f)) + f for f in frames)
+            with tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / 'network.pcap'
+                path.write_bytes(struct.pack('<IHHIIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1) + body)
+                return api.network_evidence(path)
+        local = capture(ipv4(b'\x11', b'\x0a\x00\x02\x02'), ipv4(b'\x11', b'\xff\xff\xff\xff'), ipv6(bytes.fromhex('ff020000000000000000000000000001')),
+                        ipv6(bytes.fromhex('fe800000000000000000000000000001')), ipv6(bytes.fromhex('fec00000000000000000000000000002')))
+        self.assertEqual((0, 0, 0), (local['externalIpv4TcpPackets'], local['externalIpv4Packets'], local['externalIpv6Packets']))
+        ntp = capture(ipv4(b'\x11', b'\x08\x08\x08\x08'))
+        self.assertEqual((0, 1, 0), (ntp['externalIpv4TcpPackets'], ntp['externalIpv4Packets'], ntp['externalIpv6Packets']))
+        remote = capture(ipv6(bytes.fromhex('20010db8000000000000000000000001')))
+        self.assertEqual(1, remote['externalIpv6Packets'])
+        def lookup(*labels):
+            question = b''.join(bytes([len(label)]) + label for label in labels) + b'\x00\x00\x01\x00\x01'
+            return ipv4(b'\x11', b'\x0a\x00\x02\x03')[:34] + b'\x10\x00\x00\x35\x00\x00\x00\x00' + b'\x00' * 12 + question
+        self.assertEqual(['1.2.arpa', 'example.com'], capture(lookup(b'example', b'com'), lookup(b'1', b'2', b'arpa'))['dnsQueries'])
+        # CoreDNS's own loop probe.
+        self.assertEqual([], capture(lookup(b'1076658966173551132', b'2334146414425063897'))['dnsQueries'])
+
     def checker_helpers(self):
         import ast
         import json
@@ -186,7 +214,7 @@ class ReferenceTests(unittest.TestCase):
                         result['orkaServing'] = orka
                     serial = 'BRIDGE_BASE ' + json.dumps({**base, 'installationId': installation, 'stateUuid': installation}) + '\nBRIDGE_INFRA ' + json.dumps(result)
                     return {'serial': serial, 'runtimeFrames': [{}] * 6}
-                with self.subTest(name), patch.object(api, 'load_lock', return_value=lock), patch.object(api, 'image_info', return_value={'virtual-size': 16 * 1024**3}), patch.object(api, 'boot_case', side_effect=boot), patch.object(api, 'network_evidence', return_value={'externalIpv4TcpPackets': 0, 'dnsQueries': []}):
+                with self.subTest(name), patch.object(api, 'load_lock', return_value=lock), patch.object(api, 'image_info', return_value={'virtual-size': 16 * 1024**3}), patch.object(api, 'boot_case', side_effect=boot), patch.object(api, 'network_evidence', return_value={'externalIpv4TcpPackets': 0, 'externalIpv4Packets': 0, 'externalIpv6Packets': 0, 'dnsQueries': []}):
                     if name == 'both':
                         self.assertTrue(api.infrastructure(image, root / 'unused', root / name, 'restart')['second']['result']['orkaServing'])
                     else:
@@ -213,7 +241,7 @@ class ReferenceTests(unittest.TestCase):
                 api.infrastructure(image, root / 'unused', root / 'reuse', 'restart', from_receipt=prior)
             boot.assert_not_called()
             self.assertFalse((root / 'reuse').exists())
-            with patch.object(api, 'load_lock', return_value=lock), patch.object(api, 'image_info', return_value={'virtual-size': 16 * 1024**3}), patch.object(api, 'boot_case', return_value={'serial': 'not reached'}), patch.object(api, 'network_evidence', return_value={'externalIpv4TcpPackets': 0, 'dnsQueries': ['registry.example.com']}), self.assertRaisesRegex(ValueError, 'DNS'):
+            with patch.object(api, 'load_lock', return_value=lock), patch.object(api, 'image_info', return_value={'virtual-size': 16 * 1024**3}), patch.object(api, 'boot_case', return_value={'serial': 'not reached'}), patch.object(api, 'network_evidence', return_value={'externalIpv4TcpPackets': 0, 'externalIpv4Packets': 0, 'externalIpv6Packets': 0, 'dnsQueries': ['registry.example.com']}), self.assertRaisesRegex(ValueError, 'DNS'):
                 api.infrastructure(image, root / 'unused', root / 'dns', 'infrastructure')
 
     def test_base_receipt_is_rejected_before_boot_or_output_creation(self):

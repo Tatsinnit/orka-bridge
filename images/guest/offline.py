@@ -11,10 +11,10 @@ from typing import TYPE_CHECKING
 
 if __package__ or TYPE_CHECKING:
     from .cache import encoded, inspect_archive, write_archive
-    from .lock import checked_file, file_hash, read_json, relative_path, require, validate_source_offline, model_images
+    from .lock import checked_file, file_hash, guest_engine, guest_tool_names, model_images, read_json, relative_path, require, validate_lock, validate_source_offline
 else:
     from cache import encoded, inspect_archive, write_archive
-    from lock import checked_file, file_hash, read_json, relative_path, require, validate_source_offline, model_images
+    from lock import checked_file, file_hash, guest_engine, guest_tool_names, model_images, read_json, relative_path, require, validate_lock, validate_source_offline
 
 NATIVE = {'kind-node', 'controller', 'ai-worker', 'general-worker', 'publisher', 'session-loader'}
 NODE_ARCHIVE = 'node.docker.tar'
@@ -66,8 +66,14 @@ def docker_archive(component, source, output, reference):
 
 
 def stage_bundle(lock, *, source, out):
+    validate_lock(lock, production=False)
+    k3s = guest_engine(lock) == 'k3s-host'
+    executables = guest_tool_names(lock)
+    required = (*executables, 'kmx-offline-manifest', 'orka-images')
+    if k3s:
+        required += ('kind', 'k3s-airgap')
     tools = {t['name']: t for t in lock['tools']}
-    paths = {name: checked_file(source, tools[name]['path'], tools[name]['sha256']) for name in ('kmx', 'kind', 'helm', 'kubectl', 'kmx-offline-manifest', 'orka-images')}
+    paths = {name: checked_file(source, tools[name]['path'], tools[name]['sha256']) for name in required}
     original = paths['kmx-offline-manifest'].read_bytes()
     manifest = read_json(original)
     validate_source_offline(lock, manifest)
@@ -87,9 +93,8 @@ def stage_bundle(lock, *, source, out):
     model_names = {c['name'] for c in models}
     for component in models:
         inspect_archive(component, source, lock['architecture'])
-    # The node ships once, as the Docker-save archive Docker loads. kmx reads only its index,
-    # manifest and config files; nothing imports an OCI copy of the node.
-    destinations = ['install.json', 'inputs.json', NODE_ARCHIVE, manifest['chart']['path'], manifest['artifacts']['path'], *['tools/' + name for name in ('kmx', 'kind', 'helm', 'kubectl')]]
+    payload = 'k3s/k3s-airgap-images-' + lock['architecture'] + '.tar.zst' if k3s else NODE_ARCHIVE
+    destinations = ['install.json', 'inputs.json', payload, manifest['chart']['path'], manifest['artifacts']['path'], *['tools/' + name for name in executables]]
     for name, row in rows:
         destinations += [row[key] for key in ('manifestPath', 'configPath', 'indexPath')]
         if name != 'kind-node':
@@ -101,6 +106,9 @@ def stage_bundle(lock, *, source, out):
     for name in destinations:
         relative_path(name)
     require(len(destinations) == len(set(destinations)), 'bundle destination collision')
+    if k3s:
+        require(not {NODE_ARCHIVE, 'tools/kind', 'components/kind-node.oci.tar'}.intersection(destinations),
+                'kind payload in K3s bundle')
     require(not out.exists(), 'bundle output already exists')
     out.mkdir(parents=True)
     (out / 'components').mkdir()
@@ -148,23 +156,28 @@ def stage_bundle(lock, *, source, out):
     copy(checked_file(source, lock['orka']['chartPath'], lock['orka']['chartSha256']), manifest['chart']['path'], lock['orka']['chartSha256'])
     copy(paths['orka-images'], manifest['artifacts']['path'], tools['orka-images']['sha256'])
     copy(paths['kmx-offline-manifest'], 'install.json', tools['kmx-offline-manifest']['sha256'])
-    for name in ('kmx', 'kind', 'helm', 'kubectl'):
+    for name in executables:
         dest = 'tools/' + name
         copy(paths[name], dest, tools[name]['sha256'])
         require(hashes[dest] == tools[name]['sha256'], 'tool changed during staging')
         (out / dest).chmod(0o755)
         next(t for t in runtime['tools'] if t['name'] == name)['path'] = dest
-    docker_archive(components['kind-node'], source, out / NODE_ARCHIVE, lock['nodeLocalRef'])
-    hashes[NODE_ARCHIVE] = file_hash(out / NODE_ARCHIVE)
-    runtime['tools'].append({'name': 'kind-node-docker', 'version': components['kind-node']['manifestDigest'], 'path': NODE_ARCHIVE, 'sha256': hashes[NODE_ARCHIVE]})
-    # The node's component names the one node archive shipped, which is not an OCI layout.
-    selected['kind-node'].update(archive=NODE_ARCHIVE, archiveSha256=hashes[NODE_ARCHIVE])
+    if k3s:
+        copy(paths['k3s-airgap'], payload, tools['k3s-airgap']['sha256'])
+        (out / payload).chmod(0o644)
+        next(t for t in runtime['tools'] if t['name'] == 'k3s-airgap')['path'] = payload
+    else:
+        docker_archive(components['kind-node'], source, out / NODE_ARCHIVE, lock['nodeLocalRef'])
+        hashes[NODE_ARCHIVE] = file_hash(out / NODE_ARCHIVE)
+        runtime['tools'].append({'name': 'kind-node-docker', 'version': components['kind-node']['manifestDigest'], 'path': NODE_ARCHIVE, 'sha256': hashes[NODE_ARCHIVE]})
+        selected['kind-node'].update(archive=NODE_ARCHIVE, archiveSha256=hashes[NODE_ARCHIVE])
     runtime['orka']['chartPath'] = manifest['chart']['path']
     next(t for t in runtime['tools'] if t['name'] == 'kmx-offline-manifest')['path'] = 'install.json'
     next(t for t in runtime['tools'] if t['name'] == 'orka-images')['path'] = manifest['artifacts']['path']
     for component in runtime['components']:
         if component['name'] in NATIVE - {'kind-node'} or component['name'] in model_names:
             inspect_archive(component, out, lock['architecture'])
+    validate_lock(runtime, production=False)
     (out / 'inputs.json').write_bytes(encoded(runtime) + b'\n')
     hashes['inputs.json'] = file_hash(out / 'inputs.json')
     return hashes

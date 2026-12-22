@@ -1,4 +1,5 @@
 """Fixed reference-host exchange for the delivered endpoint, not an app backend."""
+import itertools
 import json
 import socket
 import time
@@ -14,7 +15,7 @@ INFRASTRUCTURE_PHASES = (None, "identity-prepared", "cluster-ready", "cache-veri
 INFRASTRUCTURE_SERVICES = ("starting", "ready", "failed")
 
 
-def runtime_exchange(channel, boot, before_shutdown=None):
+def runtime_exchange(channel, boot, before_shutdown=None, *, during=None):
     frames = []
     with channel.makefile("rb") as reader:
         def receive():
@@ -46,13 +47,22 @@ def runtime_exchange(channel, boot, before_shutdown=None):
                 return frames
         # Reference host proves storage/endpoint only; the image verifier owns infrastructure
         # success, so this validates the finite observation (kept in frames) without gating on it.
-        observation = request(3, {"op": "readiness", "body": {}}, ("infrastructure",))["body"]
-        require(isinstance(observation, dict) and set(observation) == {"phase", "service"}
-                and observation["phase"] in INFRASTRUCTURE_PHASES and observation["service"] in INFRASTRUCTURE_SERVICES,
-                "invalid infrastructure observation")
-        if before_shutdown is not None:
-            before_shutdown()
-            require(request(4, {"op": "shutdown", "body": {}})["op"] == "ready", "runtime shutdown refused")
+        ids = itertools.count(3)
+
+        def readiness():
+            observation = request(next(ids), {"op": "readiness", "body": {}}, ("infrastructure",))["body"]
+            require(isinstance(observation, dict) and set(observation) == {"phase", "service"}
+                    and observation["phase"] in INFRASTRUCTURE_PHASES and observation["service"] in INFRASTRUCTURE_SERVICES,
+                    "invalid infrastructure observation")
+            return observation
+
+        readiness()
+        if during is not None:
+            during(readiness)
+        if before_shutdown is not None or during is not None:
+            if before_shutdown is not None:
+                before_shutdown()
+            require(request(next(ids), {"op": "shutdown", "body": {}})["op"] == "ready", "runtime shutdown refused")
     return frames
 
 

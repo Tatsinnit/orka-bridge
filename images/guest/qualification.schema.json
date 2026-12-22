@@ -42,7 +42,6 @@
                 "stateBeforeDaemons",
                 "machineIdBeforeSystemd",
                 "credentialsType",
-                "dockerRoot",
                 "containerdRoot",
                 "controlPort"
               ],
@@ -54,6 +53,21 @@
                 "machineIdBeforeSystemd": {"const":true},
                 "credentialsType": {"const":"tmpfs"},
                 "controlPort": {"const":true}
+              },
+              "if": {"required":["engine"],"properties":{"engine":{"const":"k3s-host"}}},
+              "then": {
+                "required": ["k3sRoot","runtimeSocket","runtimeVerified"],
+                "properties": {
+                  "k3sRoot": {"const":"/var/lib/bridge/k3s"},
+                  "containerdRoot": {"const":"/var/lib/bridge/k3s/agent/containerd"},
+                  "runtimeSocket": {"const":"/run/k3s/containerd/containerd.sock"},
+                  "runtimeVerified": {"const":true}
+                },
+                "not": {"required":["dockerRoot"]}
+              },
+              "else": {
+                "required": ["dockerRoot"],
+                "properties": {"dockerRoot":{"const":"/var/lib/bridge/docker"},"containerdRoot":{"const":"/var/lib/bridge/containerd"}}
               }
             }
           }
@@ -137,7 +151,6 @@
                 "stateBeforeDaemons",
                 "machineIdBeforeSystemd",
                 "credentialsType",
-                "dockerRoot",
                 "containerdRoot",
                 "controlPort"
               ],
@@ -149,6 +162,21 @@
                 "machineIdBeforeSystemd": {"const":true},
                 "credentialsType": {"const":"tmpfs"},
                 "controlPort": {"const":true}
+              },
+              "if": {"required":["engine"],"properties":{"engine":{"const":"k3s-host"}}},
+              "then": {
+                "required": ["k3sRoot","runtimeSocket","runtimeVerified"],
+                "properties": {
+                  "k3sRoot": {"const":"/var/lib/bridge/k3s"},
+                  "containerdRoot": {"const":"/var/lib/bridge/k3s/agent/containerd"},
+                  "runtimeSocket": {"const":"/run/k3s/containerd/containerd.sock"},
+                  "runtimeVerified": {"const":true}
+                },
+                "not": {"required":["dockerRoot"]}
+              },
+              "else": {
+                "required": ["dockerRoot"],
+                "properties": {"dockerRoot":{"const":"/var/lib/bridge/docker"},"containerdRoot":{"const":"/var/lib/bridge/containerd"}}
               }
             },
             "result": {
@@ -166,6 +194,8 @@
                 "captureSha256": {"$ref":"#/$defs/hash"},
                 "externalTcpPackets": {"const":0,"description":"Legacy IPv4-only count"},
                 "externalIpv4TcpPackets": {"const":0},
+                "externalIpv4Packets": {"const":0},
+                "externalIpv6Packets": {"const":0},
                 "dnsQueries": {"type":"array","maxItems":0},
                 "qemuRestrictedUserNet": {"const":true}
               }

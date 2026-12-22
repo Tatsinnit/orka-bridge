@@ -1,4 +1,5 @@
 //! Fixed-purpose Linux guest operations; never called by filesystem unit adapters.
+use crate::cluster::{Backend, IMAGE_INPUTS};
 use crate::diagnostics::{self, Context};
 use crate::early::{invalid, validate, BootSystem, Disk, Identity};
 use bridge_runtime_protocol::*;
@@ -590,19 +591,30 @@ impl BootSystem for Linux {
         Ok(())
     }
     fn infrastructure(&mut self, b: &BootDescriptor) -> io::Result<InfrastructureState> {
-        let unit = checked(
-            self.stage(),
-            "/usr/bin/systemctl",
-            &[
-                "show",
-                "bridge-infrastructure.service",
-                "--property=LoadState,ActiveState,SubState,Result,Job",
-            ],
-        )?;
+        let show = |unit| {
+            checked(
+                self.stage(),
+                "/usr/bin/systemctl",
+                &[
+                    "show",
+                    unit,
+                    "--property=LoadState,ActiveState,SubState,Result,Job",
+                ],
+            )
+        };
+        let unit = show("bridge-infrastructure.service")?;
+        let k3s = match Backend::of_image(Path::new(IMAGE_INPUTS)) {
+            Ok(Backend::K3sHost) => Some(show("bridge-k3s.service")?),
+            Ok(Backend::Kind) => None,
+            // The base reference image carries no bundle, so it has no cluster to stop.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
         crate::infrastructure::observe(
             &self.state().join("bootstrap.json"),
             b.installation_id,
             &unit,
+            k3s.as_deref(),
         )
     }
     fn shutdown(&mut self) -> io::Result<()> {

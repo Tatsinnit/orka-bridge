@@ -12,7 +12,7 @@ use std::{
 
 const STATE: &str = "/var/lib/bridge";
 const DESCRIPTOR: &str = "/var/lib/bridge/cluster.json";
-const IMAGE_INPUTS: &str = "/opt/bridge/bundle/inputs.json";
+pub(crate) const IMAGE_INPUTS: &str = "/opt/bridge/bundle/inputs.json";
 const LIMIT: u64 = 4096;
 const IMAGE_INPUTS_LIMIT: u64 = 1024 * 1024;
 
@@ -30,7 +30,7 @@ impl Backend {
 
     /// The backend this image was built for, from its own input lock. Omitting `engine` means kind,
     /// as in the lifecycle's lock validator.
-    fn of_image(inputs: &Path) -> io::Result<Self> {
+    pub(crate) fn of_image(inputs: &Path) -> io::Result<Self> {
         #[derive(Deserialize)]
         struct Inputs {
             #[serde(default = "Backend::kind")]

@@ -110,9 +110,48 @@ def artifact_list(value):
         relative_path(item["path"])
 
 
+def guest_engine(lock):
+    engine = lock.get("engine", "kind")
+    require(engine in ("kind", "k3s-host"), "unsupported guest engine")
+    return engine
+
+
+def guest_tool_names(lock):
+    return ("kmx", "k3s" if guest_engine(lock) == "k3s-host" else "kind", "helm", "kubectl")
+
+
+def k3s_policy():
+    return read_json(Path(__file__).with_name("k3s-versions.json").read_bytes())
+
+
+def validate_k3s_tools(lock, tools):
+    required = {*guest_tool_names(lock), "kind", "k3s-airgap", "kmx-offline-manifest", "orka-images"}
+    build = {"bridge-guest", "bridge-guest-provenance", "qemu-img", "guestfish", "virt-resize",
+             "virt-customize", "unmkinitramfs", "readelf", "dpkg-query"}
+    require(required <= tools.keys() <= required | build, "K3s offline tool closure differs")
+    policy = k3s_policy()
+    architecture = lock["architecture"]
+    platform = policy["platforms"][architecture]
+    require(tools["kind"]["sha256"] == platform["kindSha256"], "build-only kind binary differs")
+    for name in ("k3s", "k3s-airgap"):
+        require(tools[name]["version"] == policy["version"] and tools[name]["sha256"] == platform[name]["sha256"],
+                "K3s platform pins differ")
+    kmx = policy["localKmx"].get(architecture)
+    require(kmx is not None, "no local K3s kmx build pinned for " + architecture)
+    shape(kmx, ("revision", "version", "sha256"))
+    require(matches(kmx["revision"], r"[0-9a-f]{40}")
+            and kmx["revision"] != VERSIONS["sourceOfflineProfile"]["kmxSourceCommit"]
+            and kmx["sha256"] != platform["kindOnlyKmxSha256"]
+            and tools["kmx"]["version"] == tools["kmx-offline-manifest"]["version"] == kmx["version"]
+            and tools["kmx"]["sha256"] == kmx["sha256"], "local K3s kmx pins differ")
+    return kmx["revision"]
+
+
 def input_identity(lock: dict) -> str:
     """Identity policy excludes storage paths/tar headers, not selected software."""
     identity = {key: lock[key] for key in ("architecture", "sourceCommit", "nodeLocalRef", "kmxProfileSha256")}
+    if guest_engine(lock) != "kind":
+        identity["engine"] = lock["engine"]
     identity["orka"] = {key: lock["orka"][key] for key in ("mode", "identity", "chartSha256")}
     identity["components"] = sorted(
         [{key: item.get(key) for key in ("name", "repository", "manifestDigest", "configDigest", "indexDigest")} for item in lock["components"]],
@@ -155,19 +194,24 @@ def validate_source_offline(lock, manifest=None):
     require(lock['kmxProfileSha256'] == selected['profileSha256']
             and lock['orka']['chartSha256'] == selected['chartSha256']
             and tools['orka-images']['sha256'] == selected['artifactsSha256'], 'source offline profile pins differ')
+    revision = validate_k3s_tools(lock, tools) if guest_engine(lock) == 'k3s-host' else selected['kmxSourceCommit']
     if manifest is not None:
         require(manifest['profile'] == selected['profile']
-                and manifest['kmx']['revision'] == selected['kmxSourceCommit'], 'source offline profile or kmx revision differs')
+                and manifest['kmx']['revision'] == revision, 'source offline profile or kmx revision differs')
 
 
 def validate_lock(lock: dict, *, production: bool, source_previews=None) -> None:
-    shape(lock, ("schemaVersion", "architecture", "sourceCommit", "orka", "components", "packages", "tools", "nodeLocalRef", "kmxProfileSha256"))
+    shape(lock, ("schemaVersion", "architecture", "sourceCommit", "orka", "components", "packages", "tools", "nodeLocalRef", "kmxProfileSha256"), ("engine",))
     require(lock["schemaVersion"] in ("bridge-guest-inputs/v1", "bridge-guest-inputs/v2"), "unsupported input schema")
     roles = ROLES if lock["schemaVersion"] == "bridge-guest-inputs/v1" else ROLES | {"model-launcher"}
     require(lock["architecture"] in ("amd64", "arm64"), "unsupported architecture")
     require(matches(lock["sourceCommit"], r"[0-9a-f]{40}"), "invalid source commit")
     orka = lock["orka"]
     shape(orka, ("mode", "identity", "chartPath", "chartSha256"))
+    engine = guest_engine(lock)
+    if engine == "k3s-host":
+        require(not production and orka["mode"] == "source" and lock["schemaVersion"] == "bridge-guest-inputs/v2",
+                "K3s requires local v2 source inputs")
     require(matches(orka["chartSha256"], HEX), "invalid chart checksum")
     relative_path(orka["chartPath"])
     profile = lock["kmxProfileSha256"]
@@ -206,9 +250,11 @@ def validate_lock(lock: dict, *, production: bool, source_previews=None) -> None
     artifact_list(lock["tools"])
     tools = {t["name"]: t for t in lock["tools"]}
     require("kind" in tools and tools["kind"]["version"] == VERSIONS["kind"], "kind version mismatch")
+    if engine == "kind":
+        require(not {"k3s", "k3s-airgap"}.intersection(tools), "K3s tools require k3s-host")
     bases = [p for p in lock["packages"] if p["name"] == "debian-base"]
     require(len(bases) == 1 and bases[0]["version"] == VERSIONS["debianBase"], "Debian base version mismatch")
-    if orka["mode"] == "source" and "kmx-offline-manifest" in tools:
+    if orka["mode"] == "source" and (engine == "k3s-host" or "kmx-offline-manifest" in tools):
         validate_source_offline(lock)
     if orka["mode"] == "source" and production:
         require((source_previews or {}).get(orka["identity"], {}).get(lock["architecture"]) == input_identity(lock),

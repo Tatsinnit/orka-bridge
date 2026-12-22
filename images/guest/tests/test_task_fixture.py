@@ -58,6 +58,12 @@ class FixtureTests(unittest.TestCase):
             api.task_evidence(task, [job], [pod], {"sha256:" + "a" * 64}, {})
 
     def test_run_submits_once_and_returns_uid_linked_actual_status(self):
+        self.run_tasks(False)
+
+    def test_k3s_submits_on_the_owned_node_without_docker_commands(self):
+        self.run_tasks(True)
+
+    def run_tasks(self, k3s):
         api = self.api()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -86,6 +92,9 @@ class FixtureTests(unittest.TestCase):
                 return original_read(path)
 
             def command(args, **kw):
+                if k3s:
+                    self.assertNotIn("docker", args)
+                    self.assertIn("k3s-owned", args)
                 if args[:2] == ["docker", "inspect"]:
                     result = [{"Id": "d" * 64, "Config": {"Labels": {"io.x-k8s.kind.cluster": "owned"}}}]
                 elif args[0] == "docker":
@@ -118,11 +127,28 @@ class FixtureTests(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout=json.dumps(result).encode())
 
             with patch.object(Path, "read_bytes", read), patch.object(Path, "exists", lambda p: str(p) == "/dev/disk/by-id/virtio-bridge-test" or original_exists(p)), patch.object(api.os, "geteuid", return_value=0), patch.object(api.subprocess, "run", side_effect=command):
-                result = api.run({"KIND_CLUSTER": "owned"}, "kind-owned", "d" * 64, archive, digest, bundle)
+                if k3s:
+                    with patch.object(api, "verify_k3s_node") as verify:
+                        result = api.run({"KMX_CLUSTER_DESCRIPTOR": "owned"}, "k3s-owned", "d" * 64, archive, digest, bundle)
+                    verify.assert_called_once()
+                else:
+                    result = api.run({"KIND_CLUSTER": "owned"}, "kind-owned", "d" * 64, archive, digest, bundle)
             self.assertEqual(3, len([d for d in created if d["kind"] == "Task"]))
             self.assertEqual(3, len(result["tasks"]))
             self.assertEqual("prepare-workspace", result["tasks"][2]["initContainers"][0]["name"])
             self.assertNotIn("unused-offline-fixture", json.dumps(result))
+            if k3s:
+                from guest.infrastructure_test import check_tasks
+                lock = {"components": [dict(row, name=row["component"]) for row in rows]}
+                check_tasks({"tasks": result}, archive, lock)
+                with self.assertRaisesRegex(ValueError, "fixture mismatch"):
+                    check_tasks({"tasks": dict(result, fixtureSha256="0" * 64)}, archive, lock)
+                result["tasks"][2]["initContainers"][0]["imageID"] = "sha256:" + "b" * 64
+                with self.assertRaisesRegex(ValueError, "task image"):
+                    check_tasks({"tasks": result}, archive, lock)
+                result["tasks"][2]["initContainers"] = []
+                with self.assertRaisesRegex(ValueError, "init container"):
+                    check_tasks({"tasks": result}, archive, lock)
 
     def test_run_refuses_host_before_any_command(self):
         api = self.api()
