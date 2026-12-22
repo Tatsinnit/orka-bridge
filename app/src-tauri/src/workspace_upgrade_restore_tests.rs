@@ -497,3 +497,7 @@ fn restore_does_not_resurrect_metadata_after_acknowledged_slot_removal() {
     assert!(!s.data.join("setup-v1/model-v1").exists());
     assert!(!s.data.join("setup-v1/model-account-v1").exists());
 }
+
+#[cfg(desktop)]
+#[path = "workspace_upgrade_host_tests.rs"]
+mod host;

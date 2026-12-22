@@ -21,6 +21,16 @@ pub fn verified_with_identity(
     compatibility: Option<&str>,
     image_id: Option<&str>,
 ) -> VerifiedImageSet {
+    verified_with_manifest(path, target, compatibility, image_id, |_| {})
+}
+/// `edit` changes the manifest before it is hashed, so the result is still a verified image.
+pub fn verified_with_manifest(
+    path: &Path,
+    target: ImageTarget,
+    compatibility: Option<&str>,
+    image_id: Option<&str>,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> VerifiedImageSet {
     let disk = b"private synthetic disk";
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(disk).unwrap();
@@ -71,6 +81,7 @@ pub fn verified_with_identity(
         value["directBoot"][name]["sha256"] = hash(data).into();
     }
     value["directBoot"]["initrd"]["compression"] = "cpio-prefix".into();
+    edit(&mut value);
     let raw = serde_json::to_vec(&value).unwrap();
     let pin = ImagePin {
         release_id: "synthetic".into(),

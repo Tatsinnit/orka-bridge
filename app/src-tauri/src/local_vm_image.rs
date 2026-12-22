@@ -1,6 +1,97 @@
 //! Native-owned source selection. A catalog entry is a reviewed release input,
 //! never a renderer URL or a development environment override.
 use crate::runtime::image_types::*;
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum LocalEngine {
+    Kind,
+    K3s,
+}
+
+const K3S_STATE: &str = "bridge-k3s-host-v1";
+
+impl LocalEngine {
+    fn matches(self, profile: &ReleaseImage) -> bool {
+        if format!("{:x}", Sha256::digest(&profile.manifest)) != profile.pin.manifest_sha256 {
+            return false;
+        }
+        let Ok(m) = serde_json::from_slice::<serde_json::Value>(&profile.manifest) else {
+            return false;
+        };
+        let (platform, arch) = match profile.pin.target {
+            ImageTarget::MacosArm64 => ("macos", "arm64"),
+            ImageTarget::WindowsAmd64 => ("windows", "amd64"),
+        };
+        let components = &m["components"];
+        let Some(tools) = components["tools"].as_array() else {
+            return false;
+        };
+        if m["schemaVersion"] != "bridge-image/v2"
+            || m["publicationReady"] != false
+            || m["imageId"] != profile.image_id
+            || m["stateCompatibilityId"] != profile.state_compatibility_id
+            || m["target"]["platform"] != platform
+            || m["target"]["architecture"] != arch
+        {
+            return false;
+        }
+        let tool = |name: &str| tools.iter().find(|row| row["name"] == name);
+        if !tool("kind").is_some_and(|row| {
+            row["version"] == components["kind"]["version"]
+                && row["sha256"] == components["kind"]["sha256"]
+        }) {
+            return false;
+        }
+        match self {
+            Self::Kind => {
+                !profile.state_compatibility_id.starts_with("bridge-k3s-")
+                    && tool("k3s").is_none()
+                    && tool("k3s-airgap").is_none()
+                    && components["kubernetes"]["version"]
+                        .as_str()
+                        .is_some_and(|v| !v.contains("+k3s"))
+            }
+            Self::K3s => {
+                let Ok(pins) = serde_json::from_slice::<serde_json::Value>(include_bytes!(
+                    "../../../images/guest/k3s-versions.json"
+                )) else {
+                    return false;
+                };
+                let platform = &pins["platforms"][arch];
+                profile.state_compatibility_id == K3S_STATE
+                    && components["inputSchemaVersion"] == "bridge-guest-inputs/v2"
+                    && components["kubernetes"]["version"] == pins["version"]
+                    && components["kind"]["sha256"] == platform["kindSha256"]
+                    && tool("kind-node-docker").is_none()
+                    && ["k3s", "k3s-airgap"].iter().all(|name| {
+                        tool(name).is_some_and(|row| {
+                            row["version"] == pins["version"]
+                                && row["sha256"] == platform[*name]["sha256"]
+                        })
+                    })
+            }
+        }
+    }
+}
+
+pub(super) fn for_engine(target: ImageTarget, engine: LocalEngine) -> Option<ReleaseImage> {
+    #[cfg(test)]
+    let fixture = retention_tests::catalog(target, engine);
+    #[cfg(not(test))]
+    let fixture = None;
+    let candidate = match engine {
+        _ if fixture.is_some() => fixture,
+        LocalEngine::Kind => kind_image(target),
+        LocalEngine::K3s => None,
+    }?;
+    engine.matches(&candidate).then_some(candidate)
+}
+
+pub(super) fn shipping_image(target: ImageTarget) -> Option<ReleaseImage> {
+    for_engine(target, LocalEngine::Kind)
+}
 
 #[derive(Clone)]
 pub(crate) struct ReleaseImage {
@@ -61,9 +152,47 @@ impl ReleaseImage {
         }
         Err(ImageError::WorkspaceVersionUnsupported)
     }
+    #[cfg(any(
+        test,
+        all(windows, target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    fn route_installed(
+        &mut self,
+        image: &crate::runtime::image_install::InstalledImageSet,
+        host: &HostTarget,
+    ) -> Result<(), ImageError> {
+        if self.pin.manifest_sha256 != image.identity().manifest_sha256 {
+            // An unreviewed selection must not open, even as the other engine's reviewed image.
+            self.validate_host(host)?;
+            let other = if LocalEngine::Kind.matches(self) {
+                LocalEngine::K3s
+            } else if LocalEngine::K3s.matches(self) {
+                LocalEngine::Kind
+            } else {
+                return Err(ImageError::Integrity);
+            };
+            if let Some(retained) = for_engine(host.target, other)
+                .filter(|p| p.pin.manifest_sha256 == image.identity().manifest_sha256)
+            {
+                retained.validate_installed(image, host)?;
+                *self = retained;
+                return Ok(());
+            }
+        }
+        self.validate_installed(image, host)
+    }
+
     pub(super) fn validate_host(&self, host: &HostTarget) -> Result<ResolvedImage, ImageError> {
         let resolved = crate::runtime::manifest::resolve_image(&self.pin, &self.manifest, host)?;
         self.validate(resolved.identity(), resolved.target())?;
+        if !LocalEngine::Kind.matches(self) {
+            let approved = for_engine(host.target, LocalEngine::K3s)
+                .ok_or(ImageError::WorkspaceVersionUnsupported)?;
+            if approved.pin.manifest_sha256 != self.pin.manifest_sha256 {
+                return Err(ImageError::Integrity);
+            }
+        }
         Ok(resolved)
     }
     pub fn validate(
@@ -84,7 +213,7 @@ impl ReleaseImage {
 
 /// The URLs stay fixed across the draft walks and app publication. Missing
 /// public images are a download error, never a request for operator credentials.
-pub(super) fn shipping_image(target: ImageTarget) -> Option<ReleaseImage> {
+fn kind_image(target: ImageTarget) -> Option<ReleaseImage> {
     let (manifest, digest) = match target {
         ImageTarget::MacosArm64 => (
             include_bytes!("../../../images/release/macos-arm64.json").as_slice(),
@@ -347,7 +476,7 @@ pub(super) fn open_selected(
     }
     let image = opened?;
     match source {
-        ImageSource::Pinned { profile, host } => profile.validate_installed(&image, host)?,
+        ImageSource::Pinned { profile, host } => profile.route_installed(&image, host)?,
         #[cfg(debug_assertions)]
         ImageSource::Development => {}
     }
@@ -559,5 +688,124 @@ pub(super) fn native_host_target(target: ImageTarget) -> Result<HostTarget, Imag
     {
         let _ = target;
         Err(ImageError::Unsupported)
+    }
+}
+
+#[cfg(test)]
+#[path = "local_vm_image_retention_tests.rs"]
+mod retention_tests;
+
+#[cfg(test)]
+mod engine_catalog_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn edit(profile: &ReleaseImage, change: impl FnOnce(&mut Value)) -> ReleaseImage {
+        let mut profile = profile.clone();
+        let mut data: Value = serde_json::from_slice(&profile.manifest).unwrap();
+        change(&mut data);
+        profile.state_compatibility_id = data["stateCompatibilityId"].as_str().unwrap().into();
+        profile.manifest = serde_json::to_vec(&data).unwrap();
+        profile.pin.manifest_sha256 = format!("{:x}", Sha256::digest(&profile.manifest));
+        profile
+    }
+
+    #[test]
+    fn only_reviewed_kind_is_selectable_for_both_hosts() {
+        for target in [ImageTarget::WindowsAmd64, ImageTarget::MacosArm64] {
+            let selected = for_engine(target, LocalEngine::Kind).unwrap();
+            assert_eq!(
+                shipping_image(target).unwrap().pin.manifest_sha256,
+                selected.pin.manifest_sha256
+            );
+            assert_eq!(selected.state_compatibility_id, "engineering-3ba375ba");
+            assert!(LocalEngine::Kind.matches(&selected));
+            assert!(!LocalEngine::K3s.matches(&selected));
+            assert!(for_engine(target, LocalEngine::K3s).is_none());
+            let mut altered = selected.clone();
+            altered.manifest.push(b' ');
+            assert!(!LocalEngine::Kind.matches(&altered));
+            altered = selected;
+            altered.pin.target = match target {
+                ImageTarget::WindowsAmd64 => ImageTarget::MacosArm64,
+                ImageTarget::MacosArm64 => ImageTarget::WindowsAmd64,
+            };
+            assert!(!LocalEngine::Kind.matches(&altered));
+        }
+    }
+
+    #[test]
+    fn engine_names_are_closed_and_do_not_accept_image_locations() {
+        assert_eq!(
+            serde_json::from_str::<LocalEngine>(r#""kind""#).unwrap(),
+            LocalEngine::Kind
+        );
+        assert_eq!(
+            serde_json::from_str::<LocalEngine>(r#""k3s""#).unwrap(),
+            LocalEngine::K3s
+        );
+        for invalid in [
+            r#""k3s-host""#,
+            r#""development""#,
+            r#""file:///tmp/test""#,
+            r#"{"url":"custom"}"#,
+        ] {
+            assert!(serde_json::from_str::<LocalEngine>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn k3s_shape_is_neither_a_release_pin_nor_a_kind_workspace() {
+        let pins: Value =
+            serde_json::from_slice(include_bytes!("../../../images/guest/k3s-versions.json"))
+                .unwrap();
+        for (target, arch) in [
+            (ImageTarget::WindowsAmd64, "amd64"),
+            (ImageTarget::MacosArm64, "arm64"),
+        ] {
+            let selected = shipping_image(target).unwrap();
+            let host = HostTarget {
+                target,
+                host_version: "14.0".into(),
+                app_version: "1.0.0".into(),
+            };
+            let state_only = edit(&selected, |m| m["stateCompatibilityId"] = K3S_STATE.into());
+            assert!(!LocalEngine::Kind.matches(&state_only));
+            assert!(!LocalEngine::K3s.matches(&state_only));
+            assert!(state_only.validate_host(&host).is_err());
+            let trial = edit(&state_only, |m| {
+                let c = &mut m["components"];
+                c["kubernetes"]["version"] = pins["version"].clone();
+                let tools = c["tools"].as_array_mut().unwrap();
+                for name in ["k3s", "k3s-airgap"] {
+                    tools.push(json!({"name":name,"version":pins["version"],"sha256":pins["platforms"][arch][name]["sha256"]}));
+                }
+                tools.sort_by_key(|t| t["name"].as_str().unwrap().to_owned());
+            });
+            assert!(LocalEngine::K3s.matches(&trial));
+            assert!(!LocalEngine::Kind.matches(&trial));
+            assert!(matches!(
+                trial.validate_host(&host),
+                Err(ImageError::WorkspaceVersionUnsupported)
+            ));
+            for name in ["k3s", "k3s-airgap"] {
+                let wrong = edit(&trial, |m| {
+                    let row = m["components"]["tools"]
+                        .as_array_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|t| t["name"] == name)
+                        .unwrap();
+                    row["sha256"] = "c".repeat(64).into();
+                });
+                assert!(!LocalEngine::K3s.matches(&wrong));
+                assert!(!LocalEngine::Kind.matches(&wrong));
+            }
+            let aliased = edit(&trial, |m| {
+                m["stateCompatibilityId"] = selected.state_compatibility_id.clone().into()
+            });
+            assert!(!LocalEngine::Kind.matches(&aliased));
+            assert!(!LocalEngine::K3s.matches(&aliased));
+        }
     }
 }
