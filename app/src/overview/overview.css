@@ -86,6 +86,12 @@
 .overview-activity-details { display: grid; gap: var(--space-2); margin: 0 0 var(--space-3) var(--space-6); padding: var(--space-3); border-radius: var(--radius-row); background: var(--color-chrome); }
 .overview-activity-tools { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; font: var(--type-small); color: var(--color-text-secondary); }
 @media (max-width: 820px) { .overview-activity-filter { margin-left: 0; } .overview-activity-details { margin-left: 0; } }
+.overview-transcript { display: grid; gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
+.overview-transcript li { display: grid; gap: var(--space-1); }
+.overview-transcript p { margin: 0; }
+.overview-transcript-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.overview-transcript-user .overview-transcript-text { padding-left: var(--space-3); border-left: 2px solid var(--color-border); }
+.overview-transcript code { font-family: var(--font-mono); font-variant-ligatures: none; }
 .overview-empty p { font: var(--type-reading); max-width: 60ch; }
 .overview-empty .overview-card-actions { margin-top: var(--space-2); }
 .overview-card-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-3); }

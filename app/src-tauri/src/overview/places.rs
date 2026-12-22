@@ -60,9 +60,9 @@ pub struct Place {
     /// The Orka installation, apart from the context that reaches it: two places with the same
     /// one are the same Orka through two contexts. Opaque; never a capability.
     pub installation: String,
-    /// `connected`, `denied`, `revoked` or `disconnected`, as Activity would see it.
+    /// `connected`, `denied`, `revoked` or `disconnected`, as Activity and Sessions would see it.
     pub access: &'static str,
-    /// The place's connection revision, as Activity reports it.
+    /// The place's connection revision, as Activity and Sessions report it.
     pub connection: Option<u64>,
     #[serde(skip)]
     identity: Identity,

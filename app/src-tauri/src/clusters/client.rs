@@ -564,6 +564,87 @@ impl RemoteAccess {
         .await
         .unwrap_or(Err(ClusterError::Unavailable))
     }
+    /// Overview Sessions: a bounded GET-only Session list. Orka pages Sessions newest created
+    /// first; Bridge then orders them by last update, so a partial list leaves out Sessions
+    /// created earlier even when they were updated recently.
+    pub async fn sessions(&self) -> Result<crate::overview_sessions::SessionList, ClusterError> {
+        use crate::overview_sessions::{newest, session, Listed, MAX_SESSIONS};
+        if self.expired() {
+            return Err(ClusterError::Denied);
+        }
+        tokio::time::timeout(OPERATION_LIMIT, async {
+            let mut entries = Vec::new();
+            let mut after = None;
+            let mut cursors = HashSet::new();
+            let mut names = HashSet::new();
+            let mut unsupported = 0;
+            // Empty or all-gateway pages with fresh cursors cannot extend the read past this
+            // many pages.
+            for _ in 0..MAX_SESSIONS.div_ceil(super::forward::SESSION_PAGE) {
+                let page = self
+                    .read(OrkaResource::Sessions, after.as_deref())
+                    .await
+                    .map_err(cluster_error)?;
+                for item in items(&page).map_err(cluster_error)? {
+                    // Orka hides gateway Sessions from this list; skip any an older Orka returns.
+                    let entry = match session(item, &self.binding.watched_namespace)? {
+                        Listed::Shown(entry) => entry,
+                        Listed::Gateway => continue,
+                        Listed::Unsupported => {
+                            unsupported += 1;
+                            continue;
+                        }
+                    };
+                    if !names.insert(entry.name.clone()) {
+                        return Err(ClusterError::Unavailable);
+                    }
+                    entries.push(entry);
+                }
+                after = continuation(&page).map_err(cluster_error)?;
+                if after.is_none() {
+                    return Ok(newest(entries, true, unsupported));
+                }
+                if entries.len() >= MAX_SESSIONS {
+                    return Ok(newest(entries, false, unsupported));
+                }
+                if !cursors.insert(after.clone()) {
+                    return Err(ClusterError::Unavailable);
+                }
+            }
+            Ok(newest(entries, false, unsupported))
+        })
+        .await
+        .unwrap_or(Err(ClusterError::Unavailable))
+    }
+    /// Overview Sessions: one Session's transcript. The transcript is JSONL inside the reply, so
+    /// an escaped bearer such as `\u0073…` passes `item`'s check and is only decoded here. Every
+    /// line is checked whole, before any message is cut: a bearer across the text limit would
+    /// otherwise survive as a prefix no check matches. Orka gives a Session no UID, so its
+    /// creation time stands in for one: `None` when no Session has the name now, or the one that
+    /// has it was created at another time than `created_at`, the one the caller listed.
+    pub(crate) async fn transcript(
+        &self,
+        name: &str,
+        created_at: u64,
+    ) -> Result<Option<crate::overview_sessions::ParsedTranscript>, ClusterError> {
+        let value = self.item(OrkaItem::Session, name).await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        let lines = value["transcript"].as_str().unwrap_or_default().lines();
+        if lines
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|line| {
+                self.bearer.echo_guard().iter().any(|t| echoed(&line, t))
+                    || echoed(&line, &self.creator_bearer)
+            })
+        {
+            return Err(ClusterError::Unavailable);
+        }
+        let read =
+            crate::overview_sessions::transcript(&value, &self.binding.watched_namespace, name)?;
+        Ok((crate::overview_sessions::created(&value) == Some(created_at)).then_some(read))
+    }
     /// Overview Activity: completed and failed tool calls for the Task named `name` whose UID is
     /// `uid`, oldest first. Orka keys a Task's events by name, so the Task is read before and
     /// after its events: if the name now belongs to another Task, or did during the read, the

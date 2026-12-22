@@ -28,7 +28,7 @@ const sourceKey = (s: { agent: string; tests: string }) => `${s.agent}/${s.tests
 const fileTitle = (f: SavedFile) => f.summary?.name || f.name;
 // Context name alone when unique, then with namespace, then with the service, so two installations never look alike.
 type CachedPlace = { key: string; state: string; observedAt: number | null; entries: unknown[]; connection: number | null };
-/** Cached Activity rows as the latest places read allows them, even from a Send poll that doesn't rescan.
+/** Cached Activity or Sessions rows as the latest places read allows them, even from a Send poll that doesn't rescan.
  * A refusal, a revocation or a new connection drops a place's rows; callers also store that result (`settle`), so a
  * later inventory read can't bring the rows back before the section's own read succeeds. A cluster that is
  * unreachable on the same connection keeps its rows, shown as `disconnected` until it is reachable again, and keeps

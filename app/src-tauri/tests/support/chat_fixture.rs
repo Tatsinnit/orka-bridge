@@ -346,6 +346,7 @@ impl LocalFactory for Factory {
                 guest_nonce: Uuid::new_v4(),
                 accepted_boot_nonce: Some(nonce),
                 run_cleanup: false,
+                sessions: false,
                 navigator_chat: navigator,
             };
             let client = VmClient::established_with_hello(

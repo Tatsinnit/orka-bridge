@@ -273,6 +273,7 @@ async fn live_with_support(vm: Arc<LocalVm>, run: Arc<ExampleRun>, supported: bo
     if vm.status() != LocalVmStatus::Ready {
         return LiveAgents::unavailable(Some("stopped"), false);
     }
+    let _turn = vm.overview_turn().await;
     match vm.with_client(read).await {
         Ok(Ok((installation, output))) => project(
             installation,

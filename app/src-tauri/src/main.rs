@@ -222,6 +222,32 @@ async fn overview_tool_calls(
     Ok(bridge_engine::overview_activity::tool_calls(&session, &key, &task, &uid).await)
 }
 #[tauri::command]
+async fn overview_sessions(
+    session: tauri::State<'_, bridge_engine::clusters::commands::ClusterSession>,
+    vm: tauri::State<'_, Arc<LocalVm>>,
+) -> Result<bridge_engine::overview_sessions::Sessions, &'static str> {
+    Ok(bridge_engine::overview_sessions::read_all(&session, vm.inner().as_ref()).await)
+}
+#[tauri::command]
+async fn overview_transcript(
+    session: tauri::State<'_, bridge_engine::clusters::commands::ClusterSession>,
+    vm: tauri::State<'_, Arc<LocalVm>>,
+    key: String,
+    name: String,
+    created_at: u64,
+    connection: Option<u64>,
+) -> Result<bridge_engine::overview_sessions::Transcript, &'static str> {
+    Ok(bridge_engine::overview_sessions::read_transcript_at(
+        &session,
+        vm.inner().as_ref(),
+        &key,
+        &name,
+        created_at,
+        connection,
+    )
+    .await)
+}
+#[tauri::command]
 async fn overview_places(
     session: tauri::State<'_, bridge_engine::clusters::commands::ClusterSession>,
     send: tauri::State<'_, Arc<SendOwner>>,

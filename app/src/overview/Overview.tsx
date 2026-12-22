@@ -5,6 +5,7 @@ import { agentRows, buildCards, clusterGroups, type CompleteAgents, type Inputs,
 import { PlaceNotes } from './places';
 import { AgentListRow } from './card';
 import { RecentActivity } from './Activity';
+import { SessionList } from './Sessions';
 import { type AgentFocus, sendAgentCheck } from '../clusters/send-api';
 import './overview.css';
 import { rovingIndex, rovingKeyDown } from '../components/roving';
@@ -57,7 +58,7 @@ export default function Overview({ onNewAgent, active, runBusy, localAiConnected
   const showAgent = (key: string) => { setPlaceFilter('all'); setNameFilter(''); setReveal(key); setShown({ key }); };
   const [places, setPlaces] = useState<Places>();
   const [placeError, setPlaceError] = useState(false);
-  // Counts visits and checks, not Send polls, so Recent activity scans Tasks once per pass.
+  // Counts visits and checks, not Send polls, so Recent activity and Conversations scan once per pass.
   const [activityRevision, setActivityRevision] = useState(0);
   useEffect(() => {
     if (!active || focusPending || focus?.target) return;
@@ -106,16 +107,18 @@ export default function Overview({ onNewAgent, active, runBusy, localAiConnected
     const { target, sendId } = focus;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let targetFound = false;
-    async function list(navigate = false, resolveAbsence = false) {
+    async function list(navigate = false, resolveAbsence = false, first = false) {
       const value = target ? await readPlaces(target.key) : undefined;
       if (request !== focusEpoch.current) return;
       if (navigate) autofocus.completed = true;
+      // This effect's first read, not a Send poll, starts a new Recent activity and Conversations pass.
+      if (target && first) setActivityRevision(v => v + 1);
       if (target) setPlaceError(!value);
       const seen = value?.places.find(p => p.key === target?.key);
       // Other places were not queried by this refresh, so keep their cached freshness.
       setPlaces(previous => value ?? (target && previous && { ...previous, places: previous.places.map(p => p.key === target.key ? unreached(p) : p) }) ?? previous);
-      // A navigation is a new Overview pass for Recent activity; the scoped polls that follow are not.
-      if (navigate && target) setActivityRevision(v => v + 1);
+      // Navigation is a visit: rescan Recent activity and Conversations once, never on its polls.
+      if (target && navigate) setActivityRevision(v => v + 1);
       // Scoped reads include other places' cached records; only this destination or Send can keep them polling.
       if (target && (seen?.agents.some(a => a.record?.verdict === 'running') || value?.unobserved.some(a => a.id === sendId && a.verdict === 'running'))) timer = setTimeout(() => { void list(); }, 500);
       // Presence supersedes the initial check; polling still preserves disclosure and focus choices.
@@ -129,7 +132,7 @@ export default function Overview({ onNewAgent, active, runBusy, localAiConnected
       if (request === focusEpoch.current && !targetFound) { absencePending.current = false; setFocusNote(focusNotes[check]); }
     }
     // Resume either unfinished step without repeating navigation's initialization resets.
-    void list(!autofocus.completed, absencePending.current);
+    void list(!autofocus.completed, absencePending.current, true);
     return () => { focusEpoch.current++; clearTimeout(timer); };
   }, [active, focus, focusRetry, focusPending, placesRevision]);
   useEffect(() => {
@@ -236,5 +239,7 @@ export default function Overview({ onNewAgent, active, runBusy, localAiConnected
       <div className={rows.length ? 'overview-list overview-table' : 'overview-list'}>{rows.map(row => <AgentListRow key={row.key} row={row} actions={actions} reveal={reveal} onToggle={() => setReveal(undefined)} />)}{!rows.length && built.cards.length > 0 && <p className="empty-state">No agents match these filters.</p>}</div>
       <RecentActivity active={active} places={places} revision={activityRevision} onShowAgent={showAgent} onCheck={actions.onCheck} />
     </>}
+    {/* Conversations stay reachable without agents: this computer's workspace can keep them after its agents are gone. */}
+    <SessionList active={active} places={places} revision={activityRevision} workspace={workspaceKey} onCheck={actions.onCheck} />
   </section>;
 }

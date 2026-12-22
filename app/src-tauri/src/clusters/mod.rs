@@ -218,19 +218,25 @@ pub enum OrkaResource {
     Tools,
     /// Overview Activity: one bounded page of the Task list, in Orka's name order.
     Tasks,
+    /// Overview Sessions: one bounded page of the Session list, newest first.
+    Sessions,
 }
 /// One named object read by Overview.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OrkaItem {
-    /// A Task, read to confirm which Task a reused name belongs to.
+    /// A Session with its transcript.
+    Session,
+    /// A Task: to name the Agent of a Session's running Task, or to confirm which Task a
+    /// reused name belongs to.
     Task,
 }
 impl OrkaResource {
     pub(crate) fn check(self) -> Check {
         match self {
             Self::WhoAmI => Check::OrkaIdentity,
-            // Activity reports only whether a place could be read, so Tasks share the Agents label.
-            Self::Agents | Self::AgentInventory | Self::Tasks => Check::Agents,
+            // Activity and Sessions report only whether a place could be read, so they share
+            // the Agents label.
+            Self::Agents | Self::AgentInventory | Self::Tasks | Self::Sessions => Check::Agents,
             Self::Tools => Check::Tools,
             Self::Providers => Check::Providers,
         }

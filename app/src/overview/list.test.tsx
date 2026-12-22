@@ -23,7 +23,7 @@ function ipc(saved = [file()], places = [place()], activity?: unknown) {
 }
 const row = () => screen.findByRole('article', { name: 'reader' });
 
-test('Send polling rereads places without rescanning Recent activity', async () => {
+test('Send polling rereads places without rescanning Recent activity or Conversations', async () => {
   const calls: string[] = [];
   const running = place('team', 'running');
   mockIPC(command => {
@@ -36,6 +36,28 @@ test('Send polling rereads places without rescanning Recent activity', async () 
   render(<Overview {...props} />);
   await waitFor(() => expect(calls.filter(c => c === 'overview_places').length).toBeGreaterThanOrEqual(3), { timeout: 3000 });
   expect(calls.filter(c => c === 'overview_activity')).toHaveLength(1);
+  expect(calls.filter(c => c === 'overview_sessions')).toHaveLength(1);
+});
+
+test('See in Overview after a visit rescans Recent activity and Conversations once, not on its polls', async () => {
+  const calls: string[] = [];
+  const running = place('team', 'running');
+  mockIPC(command => {
+    calls.push(command);
+    return command === 'overview_activity' ? { places: [{ key: 'team', state: 'complete', observedAt: 9500, connection: 1, entries: [] }] }
+      : command === 'overview_files' ? { state: 'complete', files: [file()], historyState: 'complete', runAgents: [], runActive: false }
+        : command === 'overview_places' ? { places: [running], historyState: 'complete', unobserved: [] }
+          : { state: 'complete', installation: id, observedAt: 1000, agents: [], observation: null, runActive: false, reason: null };
+  });
+  const view = render(<Overview {...props} />);
+  await waitFor(() => expect(calls.filter(c => c === 'overview_activity')).toHaveLength(1));
+  await waitFor(() => expect(calls.filter(c => c === 'overview_sessions')).toHaveLength(1));
+  view.rerender(<Overview {...props} active={false} />);
+  const placesBefore = calls.filter(c => c === 'overview_places').length;
+  view.rerender(<Overview {...props} focus={{ id: 1, sendId: id, target: { key: 'team', name: 'remote-reader', namespace: 'agents', uid: 'team-uid' } }} />);
+  await waitFor(() => expect(calls.filter(c => c === 'overview_places').length).toBeGreaterThanOrEqual(placesBefore + 3), { timeout: 3000 });
+  expect(calls.filter(c => c === 'overview_activity')).toHaveLength(2);
+  expect(calls.filter(c => c === 'overview_sessions')).toHaveLength(2);
 });
 
 test('Show agent in Recent activity clears the filters, expands the agent row and focuses its card', async () => {

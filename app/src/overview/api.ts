@@ -4,7 +4,7 @@ import { isDocumentId, isSourceId, type SourceId } from '../designer/agent-api';
 export type RecordedAttempt = AttemptSummary & { documentId?: string | null; detailState?: 'saved' | 'legacy' | 'omitted' | 'removed' | 'unavailable'; report?: { verdict: 'passed' | 'failed'; passed: number; total: number } | null };
 export type RemoteAgent = Agent & { agentType: string | null; model: string | null; tools: string[] | null; record: RecordedAttempt | null };
 // `installation` identifies the Orka apart from the context reaching it: equal for one Orka added through two contexts.
-/** `access` and `connection` match what Activity reports for the place, so any places read, including a Send poll,
+/** `access` and `connection` match what Activity and Sessions report for the place, so any places read, including a Send poll,
  * shows lost access or a new connection. `connection` also changes when the place refuses a read, so rows read before
  * the refusal are never shown again under it. */
 export type PlaceAccess = 'connected' | 'denied' | 'revoked' | 'disconnected';
