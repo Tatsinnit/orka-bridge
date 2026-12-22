@@ -113,6 +113,17 @@ test('a revoked place asks to connect again, and its conversations read the same
   expect(await screen.findByText('Connect to this cluster again to read the conversation.')).toBeTruthy();
 });
 
+test('a conversation read that finds access revoked rereads places once', async () => {
+  ipc({ places: [read('one', [entry('bridge-chat-1')])] }, () => ({ state: 'revoked', messages: [] }));
+  const check = vi.fn();
+  render(<SessionList revision={rev} onCheck={check} active places={places} />);
+  await screen.findByRole('listitem');
+  await userEvent.click(screen.getByRole('button', { name: /Conversation/ }));
+  expect(await screen.findByText('Connect to this cluster again to read the conversation.')).toBeTruthy();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(check).toHaveBeenCalledTimes(1);
+});
+
 test('without a ready workspace or a connected cluster the section says where conversations come from', async () => {
   ipc({ places: [read('one', [], { state: 'disconnected', observedAt: null, connection: null })] });
   render(<SessionList revision={rev} onCheck={noop} active places={places} />);
