@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { SAMPLE_DOCUMENT_ID } from '../designer/agent-api';
@@ -97,6 +97,23 @@ test('a starter fills and focuses the composer without sending, then explicit Se
   await waitFor(() => expect(calls.find(call => call.command === 'navigator_send')?.args).toEqual({
     message: 'I’m new to Orka. What is a Task, and how is it different from an agent? Please keep it short.',
   }));
+});
+
+test('holding Enter on a starter only fills the composer; a fresh Enter sends it', async () => {
+  const user = userEvent.setup(); home();
+  const starter = await screen.findByRole('button', { name: 'Explain Orka to me' });
+  await waitFor(() => expect(starter.matches(':disabled')).toBe(false));
+  starter.focus();
+  await user.keyboard('{Enter>}');
+  const field = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Message' });
+  const message = 'I’m new to Orka. What is a Task, and how is it different from an agent?';
+  expect(document.activeElement).toBe(field);
+  // The held key repeats in the field it moved to: it neither sends nor adds a line.
+  expect(fireEvent.keyDown(field, { key: 'Enter', repeat: true })).toBe(false);
+  expect(field.value).toBe(message);
+  expect(calls.some(call => call.command === 'navigator_send')).toBe(false);
+  await user.keyboard('{/Enter}{Enter}');
+  await waitFor(() => expect(calls.filter(call => call.command === 'navigator_send').map(call => call.args)).toEqual([{ message }]));
 });
 
 test('a reply that failed says nothing changed and can be asked again', async () => {

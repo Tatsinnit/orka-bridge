@@ -254,7 +254,11 @@ function Navigator({ active, revision, gate, onOpenPage, onOpenAgent, onAgentCre
       onChange={event => setDraft(event.target.value)}
       onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }}
       onKeyDown={event => {
-        if (event.key === 'Enter' && !event.shiftKey && !composing.current && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); void send(submitted()); }
+        if (event.key === 'Enter' && !event.shiftKey && !composing.current && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+          event.preventDefault();
+          // Enter still held from choosing a starter repeats here; only a fresh press sends.
+          if (!event.repeat) void send(submitted());
+        }
       }} />
     <div className="nav-composer-foot">
       <span className="nav-line" title={`Navigator · runs on ${place ? place.name : 'this computer'}${model ? ` · thinks with ${model}` : ''}`}><span className="nav-line-lead">Navigator · </span>{line}</span>

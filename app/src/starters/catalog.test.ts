@@ -33,7 +33,8 @@ test('first-job entry points contain complete native-valid prompts and capabilit
       expect(starter.firstJob.expectedDraft).toEqual({ tools: ['web_fetch'], check: { kind: 'toolCalled', tool: 'web_fetch' } });
     } else {
       expect(starter.firstJob.expectedDraft.tools).toEqual([]);
-      expect(starter.firstJob.expectedDraft.check.kind).toBe('contains');
+      // Native draft validation rejects an empty check.
+      expect(starter.firstJob.expectedDraft.check).toEqual({ kind: 'contains', value: expect.stringMatching(/\S/) });
     }
   }
 });
@@ -46,6 +47,8 @@ test('Navigator entry points stay bounded and map to supported ordinary response
   for (const starter of navigatorStarters) expect(Object.keys(starter).sort()).toEqual(['id', 'label', 'message']);
   for (const starter of starterCatalog as readonly StarterDefinition[]) {
     if (!starter.navigator) continue;
+    // An empty message would leave Send disabled.
+    expect(starter.navigator.message).toMatch(/\S/);
     expect(starter.navigator.message.trim()).toBe(starter.navigator.message);
     expect(bytes(starter.navigator.message)).toBeLessThanOrEqual(64 * 1024);
     expect(['task', 'agent', 'explanation']).toContain(starter.navigator.expected);

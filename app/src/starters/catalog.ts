@@ -65,7 +65,7 @@ export const starterCatalog = [
     title: 'Turn notes into a to-do list',
     summary: 'Turn a short set of launch notes into assigned, dated tasks.',
     outcome: 'A to-do list with an owner and due day for every supplied item.',
-    proof: 'A run can show the answer, its drafted text check and the model review.',
+    proof: 'A run can show the answer and the model review.',
     capabilities: ['model'],
     firstJob: {
       prompt: 'Turn these notes into a to-do list with an owner and a due day for each item: Priya sends the launch email on Tuesday. Sam fixes the sign-up bug before Monday. Lee books the venue by Friday and shares the budget with Priya.',
